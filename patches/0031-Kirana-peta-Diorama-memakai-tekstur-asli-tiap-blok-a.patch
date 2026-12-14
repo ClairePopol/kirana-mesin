@@ -1,0 +1,389 @@
+From c81af14043e338dce441563f2c179c215a7aebf8 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:00:15 +0700
+Subject: [PATCH] Kirana: peta Diorama memakai tekstur asli tiap blok (atas dan
+ samping, 8x8, tint biome, ikut resource pack)
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 127 ++++++++++++++++--
+ .../src/game/interface/extras.rs              |  13 ++
+ .../src/game/modding/native_block_sprites.rs  |  87 ++++++++++++
+ 3 files changed, 218 insertions(+), 9 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index eeed5e8..a189d0a 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -94,6 +94,8 @@ struct Tile {
+     height: [i16; 256],
+     /// Water depth below the surface, for the map's water shading.
+     depth: [u8; 256],
++    /// The block state id at the top of each column (its textures colour the diorama).
++    state: [u32; 256],
+     revision: u64,
+     layer: Layer,
+     scanned: Instant,
+@@ -162,6 +164,7 @@ fn scan_tile(chunk: &Chunk, palette: &Palette, air: u32, layer: Layer, revision:
+         color: [0; 256],
+         height: [chunk.min_y() as i16; 256],
+         depth: [0; 256],
++        state: [0; 256],
+         revision,
+         layer,
+         scanned: Instant::now(),
+@@ -173,6 +176,7 @@ fn scan_tile(chunk: &Chunk, palette: &Palette, air: u32, layer: Layer, revision:
+             tile.color[i] = c;
+             tile.height[i] = h;
+             tile.depth[i] = d;
++            tile.state[i] = chunk.get(x, i32::from(h), z);
+         }
+     }
+     tile
+@@ -308,13 +312,43 @@ pub struct Minimap {
+     pub image: Vec<u8>,
+     /// When the diorama was last composed (it is redrawn at most every few frames).
+     last_diorama: Option<Instant>,
++    /// What each block state looks like from the top and the side, as its textures draw it.
++    textures: FxHashMap<u32, MapPatch>,
++    /// Block states seen but not yet given a look, with a position they stand at (their tint).
++    wanted: FxHashMap<u32, [i32; 3]>,
++    /// Block states already asked for.
++    asked: std::collections::HashSet<u32>,
++}
++
++/// A block's texture seen from above and from the side, each 8 x 8 texels of RGB, and the top's
++/// average.
++#[derive(Clone)]
++pub struct MapPatch {
++    pub top: [[u8; 3]; 64],
++    pub side: [[u8; 3]; 64],
++    pub avg: [u8; 3],
++}
++impl MapPatch {
++    /// A patch from two 8 x 8 grids.
++    pub fn new(top: [[u8; 3]; 64], side: [[u8; 3]; 64]) -> Self {
++        let mut sum = [0u32; 3];
++        for p in &top {
++            for (s, c) in sum.iter_mut().zip(p) {
++                *s += u32::from(*c);
++            }
++        }
++        Self { top, side, avg: [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8] }
++    }
+ }
+ impl Minimap {
+     /// Forget everything (a new world or dimension, or the minimap turned off).
+     pub fn clear(&mut self) {
+         let palette = self.palette.take();
++        let (textures, asked) = (std::mem::take(&mut self.textures), std::mem::take(&mut self.asked));
+         *self = Self {
+             palette,
++            textures,
++            asked,
+             ..Self::default()
+         };
+     }
+@@ -394,7 +428,8 @@ impl Minimap {
+         let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
+         let half = SIZE as f64 / 2.0;
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+-        let mut column = |x: i32, z: i32| -> Option<(u8, i16, u8)> {
++        let textures = &self.textures;
++        let mut column = |x: i32, z: i32| -> Option<(u8, i16, u8, u32)> {
+             let key = (x >> 4, z >> 4);
+             let tile = match cached {
+                 Some((k, t)) if k == key => t,
+@@ -405,7 +440,7 @@ impl Minimap {
+                 }
+             };
+             let i = ((z & 15) * 16 + (x & 15)) as usize;
+-            Some((tile.color[i], tile.height[i], tile.depth[i]))
++            Some((tile.color[i], tile.height[i], tile.depth[i], tile.state[i]))
+         };
+         for j in 0..SIZE {
+             for i in 0..SIZE {
+@@ -429,10 +464,17 @@ impl Minimap {
+                 let wz = view.z + bpp * (u * r[1] - v * f[1]);
+                 let (x, z) = (wx.floor() as i32, wz.floor() as i32);
+                 let rgba = match column(x, z) {
+-                    Some((color, height, depth)) if color & !WALL != 0 => {
++                    Some((color, height, depth, state)) if color & !WALL != 0 => {
+                         let north = column(x, z - 1).filter(|c| c.0 & !WALL != 0).map(|c| c.1);
+                         let b = brightness(color, height, north, depth, x + z);
+-                        packed_rgba(color & !WALL, b)
++                        match textures.get(&state) {
++                            // the block's own texture, lit as the map item lights its colour
++                            Some(p) if color & WALL == 0 && color != WATER => {
++                                let m = [180u32, 220, 255, 135][usize::from(b & 3)];
++                                [(u32::from(p.avg[0]) * m / 255) as u8, (u32::from(p.avg[1]) * m / 255) as u8, (u32::from(p.avg[2]) * m / 255) as u8, 255]
++                            }
++                            _ => packed_rgba(color & !WALL, b),
++                        }
+                     }
+                     _ => UNKNOWN,
+                 };
+@@ -441,6 +483,26 @@ impl Minimap {
+         }
+         true
+     }
++    /// The block states the map met and has no look for yet (at most `max`), each with a position
++    /// it stands at.
++    pub fn take_wanted(&mut self, max: usize) -> Vec<(u32, [i32; 3])> {
++        let take: Vec<u32> = self.wanted.keys().copied().take(max).collect();
++        take.into_iter().filter_map(|k| self.wanted.remove(&k).map(|p| (k, p))).collect()
++    }
++    /// Give block states their looks; the next compose uses them.
++    pub fn set_textures(&mut self, items: Vec<(u32, MapPatch)>) {
++        for (state, patch) in items {
++            self.textures.insert(state, patch);
++        }
++        self.changed = true;
++    }
++    /// Forget the looks (the resources changed: a resource pack turned on or off).
++    pub fn forget_textures(&mut self) {
++        self.textures.clear();
++        self.asked.clear();
++        self.wanted.clear();
++        self.changed = true;
++    }
+     pub fn tile_count(&self) -> usize {
+         self.tiles.len()
+     }
+@@ -494,6 +556,38 @@ fn fill_quad(image: &mut [u8], p: [(f32, f32); 4], rgba: [u8; 4]) {
+     }
+ }
+ 
++/// Fills the parallelogram `o + u * e1 + v * e2` (u, v in 0..1) from an 8 x 8 texture, times
++/// `shade`; `repeat` tiles the texture along v (a tall side shows one texture per block).
++fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32), tex: &[[u8; 3]; 64], shade: f32, repeat: f32) {
++    let det = e1.0 * e2.1 - e1.1 * e2.0;
++    if det.abs() < 1e-3 {
++        return;
++    }
++    let xs = [o.0, o.0 + e1.0, o.0 + e2.0, o.0 + e1.0 + e2.0];
++    let ys = [o.1, o.1 + e1.1, o.1 + e2.1, o.1 + e1.1 + e2.1];
++    let (x_lo, x_hi) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
++    let (y_lo, y_hi) = (ys.iter().cloned().fold(f32::MAX, f32::min), ys.iter().cloned().fold(f32::MIN, f32::max));
++    let (x0, x1) = ((x_lo - 0.5).ceil().max(0.0) as i32, (x_hi - 0.5).floor().min(SIZE as f32 - 1.0) as i32);
++    let (y0, y1) = ((y_lo - 0.5).ceil().max(0.0) as i32, (y_hi - 0.5).floor().min(SIZE as f32 - 1.0) as i32);
++    for y in y0..=y1 {
++        for x in x0..=x1 {
++            let (dx, dy) = (x as f32 + 0.5 - o.0, y as f32 + 0.5 - o.1);
++            let u = (dx * e2.1 - dy * e2.0) / det;
++            let v = (e1.0 * dy - e1.1 * dx) / det;
++            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
++                continue;
++            }
++            let t = (v * repeat).fract();
++            let c = tex[(((t * 8.0) as usize).min(7)) * 8 + ((u * 8.0) as usize).min(7)];
++            let o = (y as usize * SIZE + x as usize) * 4;
++            image[o] = (f32::from(c[0]) * shade).min(255.0) as u8;
++            image[o + 1] = (f32::from(c[1]) * shade).min(255.0) as u8;
++            image[o + 2] = (f32::from(c[2]) * shade).min(255.0) as u8;
++            image[o + 3] = 255;
++        }
++    }
++}
++
+ impl Minimap {
+     /// The map as a diorama: every column a block of its colour standing at its height, seen
+     /// from a corner, so towers stand up and cliffs show their faces. Far columns are drawn
+@@ -507,7 +601,7 @@ impl Minimap {
+         let side = (2 * n + 1) as usize;
+         let at = |a: i32, b: i32| ((b + n) as usize) * side + (a + n) as usize;
+         // what stands in each cell of the grid
+-        let mut grid: Vec<Option<(u8, i16, u8, u8)>> = vec![None; side * side];
++        let mut grid: Vec<Option<(u8, i16, u8, u8, u32)>> = vec![None; side * side];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+         for b in -n..=n {
+             for a in -n..=n {
+@@ -522,7 +616,10 @@ impl Minimap {
+                     let i = ((z & 15) * 16 + (x & 15)) as usize;
+                     if t.color[i] & !WALL != 0 {
+                         let var = ((x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)) as u32 >> 7 & 255) as u8;
+-                        grid[at(a, b)] = Some((t.color[i] & !WALL, t.height[i], t.depth[i], var));
++                        grid[at(a, b)] = Some((t.color[i] & !WALL, t.height[i], t.depth[i], var, t.state[i]));
++                        if !self.textures.contains_key(&t.state[i]) && self.asked.insert(t.state[i]) {
++                            self.wanted.insert(t.state[i], [x, i32::from(t.height[i]), z]);
++                        }
+                     }
+                 }
+             }
+@@ -535,7 +632,8 @@ impl Minimap {
+         for sum in (-2 * n..=2 * n).rev() {
+             for a in (sum - n).max(-n)..=(sum + n).min(n) {
+                 let b = sum - a;
+-                let Some((color, h, depth, var)) = grid[at(a, b)] else { continue };
++                let Some((color, h, depth, var, state)) = grid[at(a, b)] else { continue };
++                let patch = if color == WATER { None } else { self.textures.get(&state) };
+                 let (fa, fb, fh) = (a as f32, b as f32, f32::from(h));
+                 // off the image: nothing to draw
+                 let (cx, cy) = project(fa, fb, fh);
+@@ -556,6 +654,12 @@ impl Minimap {
+                         }
+                         let _ = face;
+                         let corner = |t: f32, along: f32| if x_edge { project(fa + along, fb - 0.5, fh - t) } else { project(fa - 0.5, fb + along, fh - t) };
++                        if let Some(p) = patch {
++                            let o = corner(0.0, -0.5);
++                            let (e1, e2) = ((corner(0.0, 0.5).0 - o.0, corner(0.0, 0.5).1 - o.1), (corner(d, -0.5).0 - o.0, corner(d, -0.5).1 - o.1));
++                            fill_textured(&mut self.image, o, e1, e2, &p.side, if b_idx == 1 { 0.86 } else { 0.70 }, d);
++                            continue;
++                        }
+                         let col = packed_rgba(color, b_idx);
+                         let mid = (d * 0.5).max(0.5);
+                         // lighter up high, darker toward the foot: the block stands on something
+@@ -568,7 +672,12 @@ impl Minimap {
+                 let mut f = 0.95 + f32::from(var) / 255.0 * 0.10 + ((fh - f32::from(ground)) * 0.0025).clamp(-0.06, 0.06);
+                 let tall = [height_of(a + 1, b), height_of(a - 1, b), height_of(a, b + 1), height_of(a, b - 1)].into_iter().filter(|nh| nh.is_some_and(|nh| nh >= h + 2)).count();
+                 f -= 0.07 * tall.min(2) as f32;
+-                fill_quad(&mut self.image, top, shaded(packed_rgba(color, top_b), f));
++                if let Some(p) = patch {
++                    let o = top[0];
++                    fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, f, 1.0);
++                } else {
++                    fill_quad(&mut self.image, top, shaded(packed_rgba(color, top_b), f));
++                }
+             }
+         }
+         // the rim: round for the small map, a square frame for the big one
+@@ -892,7 +1001,7 @@ mod diorama_tests {
+         let mut m = Minimap::default();
+         for cz in -2..=2 {
+             for cx in -2..=2 {
+-                let mut tile = Tile { color: [0; 256], height: [0; 256], depth: [0; 256], revision: 0, layer: Layer::Surface, scanned: Instant::now() };
++                let mut tile = Tile { color: [0; 256], height: [0; 256], depth: [0; 256], state: [0; 256], revision: 0, layer: Layer::Surface, scanned: Instant::now() };
+                 for z in 0..16 {
+                     for x in 0..16 {
+                         let (wx, wz) = (cx * 16 + x, cz * 16 + z);
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 1b9cc39..c28bfec 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -29,6 +29,8 @@ pub(super) struct ExtrasState {
+     minimap: Minimap,
+     /// The dimension the minimap's tiles belong to.
+     minimap_dim: Option<Dim>,
++    /// The resources generation the minimap's block looks were made for.
++    minimap_generation: Option<u64>,
+     /// Auto-reconnect's attempts at the current server.
+     reconnect: Tracker,
+     /// Captured before pre listeners; shared by the draw and post listeners.
+@@ -186,6 +188,17 @@ impl Game<'_> {
+             layer,
+             MINIMAP_BUDGET,
+         );
++        // block looks from the real textures, for the states the map has met (a pack change redoes them)
++        let generation = self.minimap_generation();
++        if self.extras.minimap_generation != Some(generation) {
++            self.extras.minimap_generation = Some(generation);
++            self.extras.minimap.forget_textures();
++        }
++        let wanted = self.extras.minimap.take_wanted(96);
++        if !wanted.is_empty() {
++            let looks = self.minimap_looks(&wanted);
++            self.extras.minimap.set_textures(looks);
++        }
+         if !self.extras.minimap.compose(view) {
+             return;
+         }
+diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+index 84363b5..6969ab3 100644
+--- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
++++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+@@ -139,6 +139,93 @@ impl Game<'_> {
+             mob.cape.as_deref(),
+         )
+     }
++    /// The minimap's diorama: what each block state looks like from above and from the side, as
++    /// 8 x 8 texels of RGB from the sprites the world is drawn with (a resource pack's included),
++    /// multiplied by the tint the mesher gives that block at the position it was seen.
++    pub(in crate::game) fn minimap_looks(&self, wanted: &[(u32, [i32; 3])]) -> Vec<(u32, horizon_client::minimap::MapPatch)> {
++        use horizon_core::geometry::Direction;
++        let states: Vec<BlockStateId> = wanted.iter().map(|(s, _)| BlockStateId(*s)).collect();
++        let blocks = self.block_sprites(&states);
++        // a face of the first side that has one (a plain face over a translucent one)
++        let choose = |b: &BlockSprites, dirs: &[Direction]| -> Option<(SpriteRef, i32)> {
++            for d in dirs {
++                let faces = &b.sides[*d as usize];
++                if let Some(f) = faces.iter().find(|f| !f.translucent).or(faces.first()) {
++                    return Some((f.sprite, f.tint_index));
++                }
++            }
++            b.particle.map(|s| (s, -1))
++        };
++        let mut refs: Vec<SpriteRef> = Vec::new();
++        let mut slot = |s: SpriteRef| -> usize {
++            refs.iter().position(|r| *r == s).unwrap_or_else(|| {
++                refs.push(s);
++                refs.len() - 1
++            })
++        };
++        let picks: Vec<Option<((usize, i32), (usize, i32))>> = blocks
++            .iter()
++            .map(|b| {
++                let b = b.as_ref()?;
++                let top = choose(b, &[Direction::Up, Direction::North, Direction::South])?;
++                let side = choose(b, &[Direction::North, Direction::South, Direction::East, Direction::West, Direction::Up])?;
++                Some(((slot(top.0), top.1), (slot(side.0), side.1)))
++            })
++            .collect();
++        let pixels = self.sprite_pixels(&refs).unwrap_or_default();
++        // 8 x 8 texels of a sprite: opaque pixels averaged, holes (leaves) dark
++        let patch = |i: usize, tint: Option<u32>| -> Option<[[u8; 3]; 64]> {
++            let px = pixels.get(i)?.as_ref()?;
++            let side = ((px.len() / 4) as f64).sqrt() as usize;
++            if side == 0 {
++                return None;
++            }
++            let cell = (side / 8).max(1);
++            let (mut all, mut n) = ([0u64; 3], 0u64);
++            let mut texel: [([u64; 3], u64); 64] = [([0; 3], 0); 64];
++            for y in 0..side {
++                for x in 0..side {
++                    let o = (y * side + x) * 4;
++                    let a = u64::from(px[o + 3]);
++                    if a < 128 {
++                        continue;
++                    }
++                    let t = &mut texel[(y / cell).min(7) * 8 + (x / cell).min(7)];
++                    for c in 0..3 {
++                        t.0[c] += u64::from(px[o + c]);
++                        all[c] += u64::from(px[o + c]);
++                    }
++                    t.1 += 1;
++                    n += 1;
++                }
++            }
++            let mean = if n == 0 { [90u8, 90, 90] } else { [(all[0] / n) as u8, (all[1] / n) as u8, (all[2] / n) as u8] };
++            let tint = tint.map(|t| [(t >> 16 & 255) as u32, (t >> 8 & 255) as u32, (t & 255) as u32]);
++            let mut out = [[0u8; 3]; 64];
++            for (o, (sum, count)) in out.iter_mut().zip(texel) {
++                let c = if count == 0 { mean.map(|v| (u32::from(v) * 55 / 100) as u8) } else { [(sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8] };
++                *o = match tint {
++                    Some(t) => [(u32::from(c[0]) * t[0] / 255) as u8, (u32::from(c[1]) * t[1] / 255) as u8, (u32::from(c[2]) * t[2] / 255) as u8],
++                    None => c,
++                };
++            }
++            Some(out)
++        };
++        wanted
++            .iter()
++            .zip(picks)
++            .filter_map(|((state, pos), pick)| {
++                let (top, side) = pick?;
++                let tint = |idx: i32| (idx >= 0).then(|| self.block_tint_color(BlockStateId(*state), idx, *pos)).flatten();
++                Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tint(top.1))?, patch(side.0, tint(side.1))?)))
++            })
++            .collect()
++    }
++    /// Changes each time the resources load (a resource pack turned on or off): the minimap's looks
++    /// are made again then.
++    pub(in crate::game) fn minimap_generation(&self) -> u64 {
++        self.pack.context.render.generation
++    }
+     fn native_sprite_lookup(&self) -> Lookup<'_> {
+         // (no renderer, no arrays: every layer counts as array 0's)
+         let split = self
+-- 
+2.56.1
+
