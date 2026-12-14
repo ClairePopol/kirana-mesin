@@ -1,0 +1,185 @@
+From 07bbe7cb44836e9cecccb1ab727ac83985883d7b Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:16:04 +0700
+Subject: [PATCH] Kirana: peta Diorama lebih detail (512 px, variasi warna,
+ bayangan, sisi bergradasi), peta besar tanpa layar gelap dan dengan petunjuk
+ kontrol
+
+---
+ crates/horizon-client-render/src/minimap.rs | 64 +++++++++++++++------
+ crates/horizon-client/src/extras_hud.rs     |  8 ++-
+ 2 files changed, 53 insertions(+), 19 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index ff4b18a..eeed5e8 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -15,7 +15,7 @@ use crate::{
+ use std::time::{Duration, Instant};
+ 
+ /// The image's side in texels.
+-pub const SIZE: usize = 256;
++pub const SIZE: usize = 512;
+ /// The side the flat map was designed at: its blocks-per-pixel are measured against this.
+ const FLAT_SIZE: f64 = 128.0;
+ /// Marks a column the map cuts through (a wall at the player's height).
+@@ -306,6 +306,8 @@ pub struct Minimap {
+     changed: bool,
+     /// The composed image, `SIZE` x `SIZE` RGBA.
+     pub image: Vec<u8>,
++    /// When the diorama was last composed (it is redrawn at most every few frames).
++    last_diorama: Option<Instant>,
+ }
+ impl Minimap {
+     /// Forget everything (a new world or dimension, or the minimap turned off).
+@@ -374,10 +376,17 @@ impl Minimap {
+         {
+             return false;
+         }
++        if view.diorama
++            && self.composed.is_some_and(|c| c.diorama)
++            && self.last_diorama.is_some_and(|t| t.elapsed() < DIORAMA_EVERY)
++        {
++            return false;
++        }
+         self.changed = false;
+         self.composed = Some(view);
+         self.image.resize(SIZE * SIZE * 4, 0);
+         if view.diorama {
++            self.last_diorama = Some(Instant::now());
+             self.compose_diorama(view);
+             return true;
+         }
+@@ -440,10 +449,18 @@ impl Minimap {
+ /// The diorama's scale for a zoom: the cell (blocks per column drawn), the pixels a cell is wide
+ /// and the pixels a block of height is tall.
+ fn diorama_scale(bpp: f32) -> (i32, f32, f32) {
+-    let cell = ((bpp * 0.75).round() as i32).max(1);
+-    (cell, 3.0 * cell as f32 / bpp, (2.4 / bpp).max(0.6))
++    let cell = ((bpp * 0.6).round() as i32).max(1);
++    (cell, 5.0 * cell as f32 / bpp, (4.0 / bpp).max(1.0))
+ }
+ const DIORAMA_BACK: [u8; 4] = [16, 14, 24, 215];
++/// The diorama is redrawn at most this often: it is the heaviest image to compose.
++const DIORAMA_EVERY: Duration = Duration::from_millis(60);
++
++/// `rgba` with its colour times `f`.
++fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
++    let ch = |v: u8| (f32::from(v) * f).clamp(0.0, 255.0) as u8;
++    [ch(rgba[0]), ch(rgba[1]), ch(rgba[2]), rgba[3]]
++}
+ 
+ /// Fills a quad (convex, any winding) with `rgba`, pixel centres inside it.
+ fn fill_quad(image: &mut [u8], p: [(f32, f32); 4], rgba: [u8; 4]) {
+@@ -490,7 +507,7 @@ impl Minimap {
+         let side = (2 * n + 1) as usize;
+         let at = |a: i32, b: i32| ((b + n) as usize) * side + (a + n) as usize;
+         // what stands in each cell of the grid
+-        let mut grid: Vec<Option<(u8, i16, u8)>> = vec![None; side * side];
++        let mut grid: Vec<Option<(u8, i16, u8, u8)>> = vec![None; side * side];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+         for b in -n..=n {
+             for a in -n..=n {
+@@ -504,7 +521,8 @@ impl Minimap {
+                 if let Some(t) = tile {
+                     let i = ((z & 15) * 16 + (x & 15)) as usize;
+                     if t.color[i] & !WALL != 0 {
+-                        grid[at(a, b)] = Some((t.color[i] & !WALL, t.height[i], t.depth[i]));
++                        let var = ((x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)) as u32 >> 7 & 255) as u8;
++                        grid[at(a, b)] = Some((t.color[i] & !WALL, t.height[i], t.depth[i], var));
+                     }
+                 }
+             }
+@@ -517,7 +535,7 @@ impl Minimap {
+         for sum in (-2 * n..=2 * n).rev() {
+             for a in (sum - n).max(-n)..=(sum + n).min(n) {
+                 let b = sum - a;
+-                let Some((color, h, depth)) = grid[at(a, b)] else { continue };
++                let Some((color, h, depth, var)) = grid[at(a, b)] else { continue };
+                 let (fa, fb, fh) = (a as f32, b as f32, f32::from(h));
+                 // off the image: nothing to draw
+                 let (cx, cy) = project(fa, fb, fh);
+@@ -527,18 +545,30 @@ impl Minimap {
+                 let water = color == WATER;
+                 let top_b = if water { brightness(color, h, None, depth, a + b) } else { 2 };
+                 let top = [project(fa - 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh), project(fa + 0.5, fb + 0.5, fh), project(fa - 0.5, fb + 0.5, fh)];
++                let height_of = |a: i32, b: i32| if a.abs() > n || b.abs() > n { None } else { grid[at(a, b)].map(|c| c.1) };
+                 if !water {
+                     // the faces toward the viewer, down to the neighbour's top (or a short skirt)
+-                    let drop = |n: Option<(u8, i16, u8)>| n.map_or(3.0, |c| (fh - f32::from(c.1)).clamp(0.0, 48.0));
+-                    let (db, da) = (drop(if b > -n { grid[at(a, b - 1)] } else { None }), drop(if a > -n { grid[at(a - 1, b)] } else { None }));
+-                    if db > 0.0 {
+-                        fill_quad(&mut self.image, [project(fa - 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh - db), project(fa - 0.5, fb - 0.5, fh - db)], packed_rgba(color, 1));
+-                    }
+-                    if da > 0.0 {
+-                        fill_quad(&mut self.image, [project(fa - 0.5, fb - 0.5, fh), project(fa - 0.5, fb + 0.5, fh), project(fa - 0.5, fb + 0.5, fh - da), project(fa - 0.5, fb - 0.5, fh - da)], packed_rgba(color, 0));
++                    let drop = |n: Option<i16>| n.map_or(3.0, |nh| (fh - f32::from(nh)).clamp(0.0, 48.0));
++                    let (db, da) = (drop(height_of(a, b - 1)), drop(height_of(a - 1, b)));
++                    for (d, face, b_idx, x_edge) in [(db, 0u8, 1u8, true), (da, 1, 0, false)] {
++                        if d <= 0.0 {
++                            continue;
++                        }
++                        let _ = face;
++                        let corner = |t: f32, along: f32| if x_edge { project(fa + along, fb - 0.5, fh - t) } else { project(fa - 0.5, fb + along, fh - t) };
++                        let col = packed_rgba(color, b_idx);
++                        let mid = (d * 0.5).max(0.5);
++                        // lighter up high, darker toward the foot: the block stands on something
++                        fill_quad(&mut self.image, [corner(0.0, -0.5), corner(0.0, 0.5), corner(mid, 0.5), corner(mid, -0.5)], shaded(col, 1.0 + (f32::from(var) - 128.0) / 2600.0));
++                        fill_quad(&mut self.image, [corner(mid, -0.5), corner(mid, 0.5), corner(d, 0.5), corner(d, -0.5)], shaded(col, 0.82));
+                     }
+                 }
+-                fill_quad(&mut self.image, top, packed_rgba(color, top_b));
++                // the top: each block a little different, higher ground lighter, a hollow between
++                // taller neighbours darker
++                let mut f = 0.95 + f32::from(var) / 255.0 * 0.10 + ((fh - f32::from(ground)) * 0.0025).clamp(-0.06, 0.06);
++                let tall = [height_of(a + 1, b), height_of(a - 1, b), height_of(a, b + 1), height_of(a, b - 1)].into_iter().filter(|nh| nh.is_some_and(|nh| nh >= h + 2)).count();
++                f -= 0.07 * tall.min(2) as f32;
++                fill_quad(&mut self.image, top, shaded(packed_rgba(color, top_b), f));
+             }
+         }
+         // the rim: round for the small map, a square frame for the big one
+@@ -817,18 +847,18 @@ mod tests {
+         assert!(map.compose(view));
+         assert!(!map.compose(view), "the same view is not recomposed");
+         // North up: the stone is 10 pixels above the centre.
+-        assert_eq!(pixel(&map, SIZE / 2, SIZE / 2 - 20), stone);
++        assert_eq!(pixel(&map, SIZE / 2, SIZE / 2 - 10 * (SIZE / 128)), stone);
+         // Turning with the player facing east (yaw -90): north is to the left.
+         view.rotate = true;
+         view.yaw = -90.0;
+         assert!(map.compose(view));
+-        assert_eq!(pixel(&map, SIZE / 2 - 20, SIZE / 2 - 1), stone);
++        assert_eq!(pixel(&map, SIZE / 2 - 10 * (SIZE / 128), SIZE / 2 - 1), stone);
+         let (nx, ny) = view.north();
+         assert!((nx + 1.0).abs() < 1e-5 && ny.abs() < 1e-5, "{nx} {ny}");
+         // Facing north, north is up.
+         view.yaw = 180.0;
+         map.compose(view);
+-        assert_eq!(pixel(&map, SIZE / 2, SIZE / 2 - 20), stone);
++        assert_eq!(pixel(&map, SIZE / 2, SIZE / 2 - 10 * (SIZE / 128)), stone);
+         // Round maps are transparent in the corners, framed at the edge.
+         view.round = true;
+         map.compose(view);
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index c764c28..4c2bf9a 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -39,9 +39,13 @@ pub fn draw_minimap(
+         centered,
+     } = *look;
+     let (x, y) = if centered {
+-        let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0).round());
+-        batch.fill(atlas, 0.0, 0.0, batch.width, batch.height, 0x8010_0d15);
++        // A framed card over the game, the world left as it is (a dimmed screen looks like a pause).
++        let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0 - 6.0).round());
+         batch.fill(atlas, x - 2.0, y - 2.0, size + 4.0, size + 4.0, 0xFF3d_3446);
++        let hint = "Roda mouse atau - / =  zoom   N  diorama / datar   M  tutup";
++        let tw = HudBatch::text_width(atlas, hint);
++        batch.fill(atlas, ((batch.width - tw) / 2.0 - 6.0).round(), y + size + 8.0, tw + 12.0, 14.0, 0x9010_0d15);
++        batch.text(atlas, hint, ((batch.width - tw) / 2.0).round(), y + size + 11.0, rgba(235, 228, 215, 255), true);
+         (x, y)
+     } else {
+         corners.place(corner, size, size)
+-- 
+2.56.1
+
