@@ -1,9 +1,9 @@
 From d32e556eb5180760419cedf3a889d47324df212b Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:26:04 +0700
-Subject: [PATCH 2/2] Kirana: kompas di bawah bar musik (hari, waktu & cuaca di
- sampingnya, lirik di bawahnya), editor HUD pilih banyak dan ubah ukuran dari
- sudut, widget FPS/ping/CPS/kombo/server/koordinat PvP dihapus
+Subject: [PATCH 34/34] Kirana: kompas di bawah bar musik (hari, waktu & cuaca
+ di sampingnya, lirik di bawahnya), editor HUD pilih banyak dan ubah ukuran
+ dari sudut, widget FPS/ping/CPS/kombo/server/koordinat PvP dihapus
 
 ---
  crates/horizon-client/src/game.rs             |  3 +++

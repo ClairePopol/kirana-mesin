@@ -1,0 +1,449 @@
+From 361ccce7bf4cbe2407a89efb098926381d856c36 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 20:37:55 +0700
+Subject: [PATCH 32/34] Kirana: peta Diorama menggambar sisi blok demi blok
+ dari 24 blok teratas, tanaman jadi kubus kecil di atas tanah, tint tanaman
+ diperbaiki
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 185 +++++++++++++-----
+ crates/horizon-client/src/game.rs             |   1 +
+ .../src/game/interface/kirana_hud.rs          |   9 +-
+ .../src/game/interface/kirana_music.rs        |  75 +++++++
+ .../src/game/modding/native_block_sprites.rs  |   5 +-
+ 5 files changed, 227 insertions(+), 48 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index a189d0a..8ec1266 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -46,6 +46,12 @@ pub struct Palette {
+ const FLUID: u8 = 3;
+ const AIR: u8 = 4;
+ const STURDY_TOP: u8 = 8;
++/// A plant, flower or the like: hardness 0 and nothing solid (or replaceable): the diorama draws it as a
++/// tuft on the ground below, not as a block.
++const DECOR: u8 = 16;
++/// Blocks kept below each column's top (the diorama's sides show them one by one), and the mark of air.
++const DEPTH: usize = 24;
++const AIR_MARK: u16 = 0xFFFF;
+ impl Palette {
+     pub fn new(facts: &BlockFacts) -> Self {
+         let mut color = Vec::with_capacity(facts.states.len());
+@@ -65,6 +71,9 @@ impl Palette {
+             if f.sturdy_full >> 1 & 1 != 0 {
+                 b |= STURDY_TOP;
+             }
++            if b & (FLUID | AIR) == 0 && ((f.hardness == 0.0 && !f.can_occlude && !f.solid_render) || f.replaceable) {
++                b |= DECOR;
++            }
+             flags.push(b);
+         }
+         Self { color, flags }
+@@ -96,6 +105,12 @@ struct Tile {
+     depth: [u8; 256],
+     /// The block state id at the top of each column (its textures colour the diorama).
+     state: [u32; 256],
++    /// The `DEPTH` blocks from the top of each column down (`AIR_MARK` for air): `column * DEPTH + k`.
++    below: Vec<u16>,
++    /// How many plants stand on top of each column (0 to 3), and what the ground under them shows.
++    decor: [u8; 256],
++    ground_color: [u8; 256],
++    ground_depth: [u8; 256],
+     revision: u64,
+     layer: Layer,
+     scanned: Instant,
+@@ -165,6 +180,10 @@ fn scan_tile(chunk: &Chunk, palette: &Palette, air: u32, layer: Layer, revision:
+         height: [chunk.min_y() as i16; 256],
+         depth: [0; 256],
+         state: [0; 256],
++        below: vec![AIR_MARK; 256 * DEPTH],
++        decor: [0; 256],
++        ground_color: [0; 256],
++        ground_depth: [0; 256],
+         revision,
+         layer,
+         scanned: Instant::now(),
+@@ -177,6 +196,37 @@ fn scan_tile(chunk: &Chunk, palette: &Palette, air: u32, layer: Layer, revision:
+             tile.height[i] = h;
+             tile.depth[i] = d;
+             tile.state[i] = chunk.get(x, i32::from(h), z);
++            let base = i * DEPTH;
++            for k in 0..DEPTH {
++                let y = i32::from(h) - k as i32;
++                tile.below[base + k] = if y < chunk.min_y() {
++                    AIR_MARK
++                } else {
++                    let id = chunk.get(x, y, z);
++                    if palette.get(id).1 & AIR != 0 { AIR_MARK } else { id.min(0xFFFE) as u16 }
++                };
++            }
++            // plants on top: the diorama draws the ground under them, and the plants as a tuft
++            let mut k = 0;
++            if c & WALL == 0 {
++                while k < 3 && tile.below[base + k] != AIR_MARK && palette.get(u32::from(tile.below[base + k])).1 & DECOR != 0 {
++                    k += 1;
++                }
++            }
++            let (mut gc, mut gd) = (c, d);
++            if k > 0 {
++                let id = tile.below[base + k];
++                let (col, fl) = if id == AIR_MARK { (0, AIR) } else { palette.get(u32::from(id)) };
++                match fl & FLUID {
++                    1 => (gc, gd) = (WATER, 2),
++                    2 => (gc, gd) = (LAVA, 2),
++                    _ if col != 0 => (gc, gd) = (col, 0),
++                    _ => k = 0,
++                }
++            }
++            tile.decor[i] = k as u8;
++            tile.ground_color[i] = gc;
++            tile.ground_depth[i] = gd;
+         }
+     }
+     tile
+@@ -388,8 +438,17 @@ impl Minimap {
+                     continue;
+                 }
+                 let tile = scan_tile(chunk, palette, air, layer, world.revision);
++                // block states the map has not seen: their looks are asked for
++                for i in 0..256 {
++                    for k in 0..DEPTH {
++                        let id = tile.below[i * DEPTH + k];
++                        if id != AIR_MARK && !self.textures.contains_key(&u32::from(id)) && self.asked.insert(u32::from(id)) {
++                            self.wanted.insert(u32::from(id), [key.0 * 16 + (i % 16) as i32, i32::from(tile.height[i]) - k as i32, key.1 * 16 + (i / 16) as i32]);
++                        }
++                    }
++                }
+                 if self.tiles.get(&key).is_none_or(|t| {
+-                    t.color != tile.color || t.height != tile.height || t.depth != tile.depth
++                    t.color != tile.color || t.height != tile.height || t.depth != tile.depth || t.below != tile.below
+                 }) {
+                     self.changed = true;
+                 }
+@@ -600,8 +659,20 @@ impl Minimap {
+         let n = ((SIZE as f32 * 0.75 / s).ceil() as i32 + 2).max(4);
+         let side = (2 * n + 1) as usize;
+         let at = |a: i32, b: i32| ((b + n) as usize) * side + (a + n) as usize;
+-        // what stands in each cell of the grid
+-        let mut grid: Vec<Option<(u8, i16, u8, u8, u32)>> = vec![None; side * side];
++        /// What stands in one cell of the grid: its ground (under any plants), and the blocks below.
++        #[derive(Clone, Copy)]
++        struct Spot<'t> {
++            color: u8,
++            h: i16,
++            depth: u8,
++            var: u8,
++            /// The blocks from the ground's top down (`AIR_MARK` for air).
++            stack: &'t [u16],
++            top: u16,
++            /// The plant standing on the ground, if any.
++            tuft: Option<u16>,
++        }
++        let mut grid: Vec<Option<Spot>> = vec![None; side * side];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+         for b in -n..=n {
+             for a in -n..=n {
+@@ -612,71 +683,93 @@ impl Minimap {
+                     Some((k, t)) if k == key => Some(t),
+                     _ => self.tiles.get(&key).inspect(|t| cached = Some((key, t))),
+                 };
+-                if let Some(t) = tile {
+-                    let i = ((z & 15) * 16 + (x & 15)) as usize;
+-                    if t.color[i] & !WALL != 0 {
+-                        let var = ((x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)) as u32 >> 7 & 255) as u8;
+-                        grid[at(a, b)] = Some((t.color[i] & !WALL, t.height[i], t.depth[i], var, t.state[i]));
+-                        if !self.textures.contains_key(&t.state[i]) && self.asked.insert(t.state[i]) {
+-                            self.wanted.insert(t.state[i], [x, i32::from(t.height[i]), z]);
+-                        }
+-                    }
++                let Some(t) = tile else { continue };
++                let i = ((z & 15) * 16 + (x & 15)) as usize;
++                if t.color[i] & !WALL == 0 {
++                    continue;
+                 }
++                let k = usize::from(t.decor[i]);
++                let stack: &[u16] = t.below.get(i * DEPTH + k..(i + 1) * DEPTH).unwrap_or(&[]);
++                let var = ((x.wrapping_mul(73_856_093) ^ z.wrapping_mul(19_349_663)) as u32 >> 7 & 255) as u8;
++                let ground = if k > 0 { (t.ground_color[i], t.ground_depth[i]) } else { (t.color[i] & !WALL, t.depth[i]) };
++                grid[at(a, b)] = Some(Spot {
++                    color: ground.0 & !WALL,
++                    h: t.height[i] - k as i16,
++                    depth: ground.1,
++                    var,
++                    stack,
++                    top: stack.first().copied().unwrap_or(t.state[i] as u16),
++                    tuft: (k > 0).then(|| t.below[i * DEPTH]),
++                });
+             }
+         }
+-        let ground = grid[at(0, 0)].map_or(64, |c| c.1);
++        let ground = grid[at(0, 0)].map_or(64, |c| c.h);
+         for px in self.image.chunks_exact_mut(4) {
+             px.copy_from_slice(&DIORAMA_BACK);
+         }
+         let project = |a: f32, b: f32, h: f32| (half + (a - b) * s, half - (a + b) * s * 0.5 - (h - f32::from(ground)) * hs);
++        let height_of = |a: i32, b: i32| if a.abs() > n || b.abs() > n { None } else { grid[at(a, b)].map(|c| c.h) };
+         for sum in (-2 * n..=2 * n).rev() {
+             for a in (sum - n).max(-n)..=(sum + n).min(n) {
+                 let b = sum - a;
+-                let Some((color, h, depth, var, state)) = grid[at(a, b)] else { continue };
+-                let patch = if color == WATER { None } else { self.textures.get(&state) };
+-                let (fa, fb, fh) = (a as f32, b as f32, f32::from(h));
++                let Some(spot) = grid[at(a, b)] else { continue };
++                let (fa, fb, fh) = (a as f32, b as f32, f32::from(spot.h));
+                 // off the image: nothing to draw
+                 let (cx, cy) = project(fa, fb, fh);
+                 if cx < -2.0 * s || cx > SIZE as f32 + 2.0 * s || cy < -2.0 * s || cy > SIZE as f32 + 40.0 * hs {
+                     continue;
+                 }
+-                let water = color == WATER;
+-                let top_b = if water { brightness(color, h, None, depth, a + b) } else { 2 };
++                let water = spot.color == WATER;
++                let top_b = if water { brightness(spot.color, spot.h, None, spot.depth, a + b) } else { 2 };
+                 let top = [project(fa - 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh), project(fa + 0.5, fb + 0.5, fh), project(fa - 0.5, fb + 0.5, fh)];
+-                let height_of = |a: i32, b: i32| if a.abs() > n || b.abs() > n { None } else { grid[at(a, b)].map(|c| c.1) };
+                 if !water {
+-                    // the faces toward the viewer, down to the neighbour's top (or a short skirt)
+-                    let drop = |n: Option<i16>| n.map_or(3.0, |nh| (fh - f32::from(nh)).clamp(0.0, 48.0));
++                    // the faces toward the viewer, down to the neighbour's top (or a short skirt), a
++                    // block at a time: a wall shows its stone, a trunk its bark, air shows what is behind
++                    let drop = |n: Option<i16>| n.map_or(3, |nh| (i32::from(spot.h) - i32::from(nh)).clamp(0, 48));
+                     let (db, da) = (drop(height_of(a, b - 1)), drop(height_of(a - 1, b)));
+-                    for (d, face, b_idx, x_edge) in [(db, 0u8, 1u8, true), (da, 1, 0, false)] {
+-                        if d <= 0.0 {
+-                            continue;
+-                        }
+-                        let _ = face;
+-                        let corner = |t: f32, along: f32| if x_edge { project(fa + along, fb - 0.5, fh - t) } else { project(fa - 0.5, fb + along, fh - t) };
+-                        if let Some(p) = patch {
+-                            let o = corner(0.0, -0.5);
+-                            let (e1, e2) = ((corner(0.0, 0.5).0 - o.0, corner(0.0, 0.5).1 - o.1), (corner(d, -0.5).0 - o.0, corner(d, -0.5).1 - o.1));
+-                            fill_textured(&mut self.image, o, e1, e2, &p.side, if b_idx == 1 { 0.86 } else { 0.70 }, d);
+-                            continue;
++                    for (rows, b_idx, x_edge) in [(db, 1u8, true), (da, 0, false)] {
++                        for row in 0..rows {
++                            let st = spot.stack.get(row as usize).copied().or(spot.stack.last().copied()).unwrap_or(spot.top);
++                            if st == AIR_MARK {
++                                continue;
++                            }
++                            let corner = |t: f32, along: f32| if x_edge { project(fa + along, fb - 0.5, fh - t) } else { project(fa - 0.5, fb + along, fh - t) };
++                            let (t0, t1) = (row as f32, row as f32 + 1.0);
++                            let deep = (1.0 - 0.012 * row as f32).max(0.7);
++                            match self.textures.get(&u32::from(st)) {
++                                Some(p) => {
++                                    let o = corner(t0, -0.5);
++                                    let (e1, e2) = ((corner(t0, 0.5).0 - o.0, corner(t0, 0.5).1 - o.1), (corner(t1, -0.5).0 - o.0, corner(t1, -0.5).1 - o.1));
++                                    fill_textured(&mut self.image, o, e1, e2, &p.side, (if b_idx == 1 { 0.86 } else { 0.70 }) * deep, 1.0);
++                                }
++                                None => {
++                                    let col = packed_rgba(spot.color, b_idx);
++                                    fill_quad(&mut self.image, [corner(t0, -0.5), corner(t0, 0.5), corner(t1, 0.5), corner(t1, -0.5)], shaded(col, deep));
++                                }
++                            }
+                         }
+-                        let col = packed_rgba(color, b_idx);
+-                        let mid = (d * 0.5).max(0.5);
+-                        // lighter up high, darker toward the foot: the block stands on something
+-                        fill_quad(&mut self.image, [corner(0.0, -0.5), corner(0.0, 0.5), corner(mid, 0.5), corner(mid, -0.5)], shaded(col, 1.0 + (f32::from(var) - 128.0) / 2600.0));
+-                        fill_quad(&mut self.image, [corner(mid, -0.5), corner(mid, 0.5), corner(d, 0.5), corner(d, -0.5)], shaded(col, 0.82));
+                     }
+                 }
+                 // the top: each block a little different, higher ground lighter, a hollow between
+                 // taller neighbours darker
+-                let mut f = 0.95 + f32::from(var) / 255.0 * 0.10 + ((fh - f32::from(ground)) * 0.0025).clamp(-0.06, 0.06);
+-                let tall = [height_of(a + 1, b), height_of(a - 1, b), height_of(a, b + 1), height_of(a, b - 1)].into_iter().filter(|nh| nh.is_some_and(|nh| nh >= h + 2)).count();
+-                f -= 0.07 * tall.min(2) as f32;
+-                if let Some(p) = patch {
+-                    let o = top[0];
+-                    fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, f, 1.0);
+-                } else {
+-                    fill_quad(&mut self.image, top, shaded(packed_rgba(color, top_b), f));
++                let mut shade = 0.95 + f32::from(spot.var) / 255.0 * 0.10 + ((fh - f32::from(ground)) * 0.0025).clamp(-0.06, 0.06);
++                let tall = [height_of(a + 1, b), height_of(a - 1, b), height_of(a, b + 1), height_of(a, b - 1)].into_iter().filter(|nh| nh.is_some_and(|nh| nh >= spot.h + 2)).count();
++                shade -= 0.07 * tall.min(2) as f32;
++                match if water { None } else { self.textures.get(&u32::from(spot.top)) } {
++                    Some(p) => {
++                        let o = top[0];
++                        fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, shade, 1.0);
++                    }
++                    None => fill_quad(&mut self.image, top, shaded(packed_rgba(spot.color, top_b), shade)),
++                }
++                // a plant: a small block on the ground
++                if let Some(p) = spot.tuft.and_then(|t| self.textures.get(&u32::from(t))) {
++                    let ht = fh + 0.5;
++                    let o = project(fa - 0.25, fb - 0.25, ht);
++                    let rel = |p: (f32, f32)| (p.0 - o.0, p.1 - o.1);
++                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa + 0.25, fb - 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.86, 1.0);
++                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa - 0.25, fb + 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.70, 1.0);
++                    fill_textured(&mut self.image, o, rel(project(fa + 0.25, fb - 0.25, ht)), rel(project(fa - 0.25, fb + 0.25, ht)), &p.top, shade, 1.0);
+                 }
+             }
+         }
+@@ -1001,7 +1094,7 @@ mod diorama_tests {
+         let mut m = Minimap::default();
+         for cz in -2..=2 {
+             for cx in -2..=2 {
+-                let mut tile = Tile { color: [0; 256], height: [0; 256], depth: [0; 256], state: [0; 256], revision: 0, layer: Layer::Surface, scanned: Instant::now() };
++                let mut tile = Tile { color: [0; 256], height: [0; 256], depth: [0; 256], state: [0; 256], below: Vec::new(), decor: [0; 256], ground_color: [0; 256], ground_depth: [0; 256], revision: 0, layer: Layer::Surface, scanned: Instant::now() };
+                 for z in 0..16 {
+                     for x in 0..16 {
+                         let (wx, wz) = (cx * 16 + x, cz * 16 + z);
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 4ffa0ac..58306db 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5646,6 +5646,7 @@ impl Game<'_> {
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
++                self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+             }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index f27beec..b9c1a02 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 20] = [
++pub(super) const MOVABLE: [(&str, &str); 21] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -30,6 +30,7 @@ pub(super) const MOVABLE: [(&str, &str); 20] = [
+     (MUSIC, "Musik & lirik"),
+     (INFO, "Info posisi"),
+     (LIRIK, "Lirik"),
++    (KOMPAS, "Kompas"),
+     (SISTEM, "Info sistem"),
+     (JAM, "Jam"),
+     (STAT, "Ping & FPS"),
+@@ -38,6 +39,7 @@ pub(super) const JAM: &str = "kirana:jam";
+ pub(super) const STAT: &str = "kirana:stat";
+ pub(super) const SISTEM: &str = "kirana:sistem";
+ pub(super) const LIRIK: &str = "kirana:lirik";
++pub(super) const KOMPAS: &str = "kirana:kompas";
+ pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
+ 
+@@ -76,6 +78,11 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+             let k = r[2] / 300.0;
+             [r[0] + r[2] + 8.0 * k, r[1] + 8.0 * k, 124.0 * k, 30.0 * k]
+         }
++        KOMPAS => {
++            let r = super::kirana_music::default_rect((w, h));
++            let k = r[2] / 300.0;
++            [r[0], r[1] + 54.0 * k + 38.0 * k, r[2], 30.0 * k]
++        }
+         SISTEM => [6.0, 6.0, 150.0, 64.0],
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 24a863c..eb87ac8 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -557,6 +557,81 @@ impl Game<'_> {
+         self.kirana_layer(STAT, batch, |g, b| g.draw_kirana_music(b, Part::Stat));
+     }
+ 
++    /// Where the compass starts (dp): right under the music row, so under the lyric when one
++    /// shows and straight under the bar when the lyrics are off (or nothing plays), and up at
++    /// the top when the music is off. Follows the card as it opens.
++    fn kompas_top(&self) -> f32 {
++        let m = &self.kirana_music;
++        let editing = self.hud_editing();
++        let mut y = 18.0;
++        if m.on || editing {
++            let lyric = m.lyrics && (editing || m.song().and_then(|s| s.lyrics).is_some_and(|l| !l.is_empty()));
++            let card = if m.tab == 1 { CARD_H_STAT } else { CARD_H } - PILL_H;
++            y += PILL_H + card * m.open_value() + GAP;
++            if lyric {
++                y += (if m.lines == 3 { LYR3 } else { LYR1 }) + GAP;
++            }
++        }
++        y
++    }
++
++    /// The compass: a glass strip of the way the player faces, ticks sliding past a mark in the
++    /// middle, with the cardinal points lettered (`kirana:kompas`).
++    pub(super) fn draw_kirana_kompas(&mut self, batch: &mut HudBatch) {
++        if !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        let top = self.kompas_top();
++        let heading = (self.yaw + 180.0).rem_euclid(360.0);
++        let accent = 0xe8708f;
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let ga = super::kirana_hud::glass_alpha();
++        let (w, h) = (PILL_W, 30.0f32);
++        let (x, y) = (((ui.w - w) / 2.0).round(), top);
++        ui.rounded(x, y, w, h, h / 2.0, col(INK, 0.74 * ga));
++        ui.rounded(x, y, w, h / 2.0, h / 2.0, col(0xffffff, 0.04));
++        ui.border(x, y, w, h, h / 2.0, col(0xffffff, 0.17));
++        ui.rounded(x + h / 2.0, y + 1.0, w - h, 1.0, 0.0, col(0xffffff, 0.28));
++        // ticks and letters, fading toward the ends
++        let (ppd, half) = (2.6f32, w / 2.0 - 16.0);
++        let first = (heading / 5.0).round() as i32;
++        for k in -30..=30 {
++            let tick = first + k;
++            let angle = tick * 5;
++            let dx = (angle as f32 - heading) * ppd;
++            if dx.abs() > half {
++                continue;
++            }
++            let fade = 1.0 - (dx.abs() / half).powi(2);
++            let deg = angle.rem_euclid(360);
++            let cx = x + w / 2.0 + dx;
++            if deg % 45 == 0 {
++                let name = match deg {
++                    0 => "U",
++                    45 => "TL",
++                    90 => "T",
++                    135 => "TG",
++                    180 => "S",
++                    225 => "BD",
++                    270 => "B",
++                    _ => "BL",
++                };
++                let big = deg % 90 == 0;
++                let size = if big { 12.0 } else { 9.5 };
++                let tw = ui.measure(Face::SemiBold, size, name);
++                let c = if deg == 0 { accent } else { CREAM };
++                ui.text(Face::SemiBold, size, cx - tw / 2.0, y + 3.0 + if big { 0.0 } else { 1.5 }, col(c, fade * if big { 1.0 } else { 0.7 }), name);
++            } else {
++                let tall = deg % 15 == 0;
++                let th = if tall { 6.0 } else { 3.0 };
++                ui.rounded(cx - 0.5, y + h - 7.0 - th, 1.0, th, 0.5, col(CREAM, fade * if tall { 0.55 } else { 0.28 }));
++            }
++        }
++        // the mark the heading is read at, and the heading itself
++        ui.rounded(x + w / 2.0 - 1.0, y + h - 7.0, 2.0, 5.0, 1.0, col(accent, 0.95));
++        ui.finish();
++    }
++
+     fn draw_kirana_music(&mut self, batch: &mut HudBatch, part: Part) {
+         if !horizon_client::level_loading::kirana_mode() {
+             return;
+diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+index 6969ab3..e4e159d 100644
+--- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
++++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+@@ -154,7 +154,10 @@ impl Game<'_> {
+                     return Some((f.sprite, f.tint_index));
+                 }
+             }
+-            b.particle.map(|s| (s, -1))
++            // a plant without a face on these sides: its particle sprite, tinted as its faces are
++            // (grass and ferns are grey textures the biome colours)
++            let tint = b.sides.iter().flatten().find(|f| f.tint_index >= 0).map_or(-1, |f| f.tint_index);
++            b.particle.map(|s| (s, tint))
+         };
+         let mut refs: Vec<SpriteRef> = Vec::new();
+         let mut slot = |s: SpriteRef| -> usize {
+-- 
+2.56.1
+

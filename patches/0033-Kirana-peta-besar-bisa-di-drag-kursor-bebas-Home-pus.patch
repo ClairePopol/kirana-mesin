@@ -1,7 +1,7 @@
 From 0df2bfa40c7907e9cce6af7971ebc3c8e934ba9e Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:06:33 +0700
-Subject: [PATCH 1/2] Kirana: peta besar bisa di-drag (kursor bebas, Home
+Subject: [PATCH 33/34] Kirana: peta besar bisa di-drag (kursor bebas, Home
  pusatkan), lantai di bawah kanopi/atap, panah pemain di posisi asli, saklar
  fitur bawaan (peta, diorama, panel sistem) dari kirana.txt
 
