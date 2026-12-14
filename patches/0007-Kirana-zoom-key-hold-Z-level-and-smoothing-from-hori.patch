@@ -1,0 +1,41 @@
+From a7642d6ee14438077f1a79f88b690f7421aaa949 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:10:38 +0700
+Subject: [PATCH 07/14] Kirana: zoom key (hold Z, level and smoothing from
+ horizon-extras.txt) through the engine's zoom path, so lodZoomDetail refines
+ the zoomed far terrain
+
+---
+ .../horizon-client/src/game/interface/extras.rs  | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index ebf04c7..2898d5d 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -189,9 +189,19 @@ impl Game<'_> {
+     /// A mod's zoom in effect (`native_zoom`): (factor, smooth, turning
+     /// scale); none is 1.
+     fn zoom_now(&self) -> (f32, bool, f64) {
+-        self.native_zoom_now().map_or((1.0, true, 1.0), |z| {
+-            (z.factor, z.smooth, f64::from(z.turn))
+-        })
++        if let Some(z) = self.native_zoom_now() {
++            return (z.factor, z.smooth, f64::from(z.turn));
++        }
++        // Kirana's own zoom (Horizon's is a separate mod): hold the extras' zoom key (Z), 4x
++        // and smooth, turning slower; far terrain in the zoomed cone refines (`lodZoomDetail`).
++        if horizon_client::level_loading::kirana_mode()
++            && self.screen == Screen::Playing
++            && horizon_client::keybinds::key_code(&self.settings.extras.zoom_key).is_some_and(|k| self.physical_keys.contains(&k))
++        {
++            let factor = (self.settings.extras.zoom_level as f32).clamp(2.0, 10.0);
++            return (factor, self.settings.extras.zoom_smooth, 1.0 / f64::from(factor).sqrt());
++        }
++        (1.0, true, 1.0)
+     }
+     /// The field-of-view modifier target, divided by a smooth zoom.
+     pub(super) fn zoomed_fov_target(&self, vanilla: f32) -> f32 {
+-- 
+2.56.1
+

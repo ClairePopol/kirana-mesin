@@ -1,0 +1,189 @@
+From 964b7cc73c47475523b34afa3241f6d3b88275fe Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:46:19 +0700
+Subject: [PATCH 20/21] Kirana: transparansi HUD bisa diatur, minimap besar di
+ tengah
+
+---
+ crates/horizon-client/src/extras_hud.rs       | 12 +++++++++-
+ .../src/game/interface/extras.rs              |  3 ++-
+ .../src/game/interface/kirana_hud.rs          | 24 ++++++++++++++++---
+ .../src/game/interface/kirana_music.rs        |  4 ++--
+ .../src/game/interface/kirana_settings.rs     |  4 ++++
+ .../src/game/interface/play_input.rs          |  6 +++++
+ 6 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index ce94cf0..c764c28 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -20,6 +20,8 @@ pub struct MinimapLook {
+     pub image: Rect,
+     pub arrow: f32,
+     pub north: Option<(f32, f32)>,
++    /// Kirana's big map: in the middle of the screen, over a veil, not in a corner.
++    pub centered: bool,
+ }
+ #[horizon_mod_api_macros::replaceable]
+ pub fn draw_minimap(
+@@ -34,8 +36,16 @@ pub fn draw_minimap(
+         image,
+         arrow,
+         north,
++        centered,
+     } = *look;
+-    let (x, y) = corners.place(corner, size, size);
++    let (x, y) = if centered {
++        let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0).round());
++        batch.fill(atlas, 0.0, 0.0, batch.width, batch.height, 0x8010_0d15);
++        batch.fill(atlas, x - 2.0, y - 2.0, size + 4.0, size + 4.0, 0xFF3d_3446);
++        (x, y)
++    } else {
++        corners.place(corner, size, size)
++    };
+     batch.rect_uv(x, y, size, size, image, u32::MAX);
+     let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+     if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index d965cad..8f7b25d 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -142,7 +142,7 @@ impl Game<'_> {
+         let m = &self.kirana_hud.map;
+         Some(mod_api::Minimap {
+             corner: if m.big { Corner::TopLeft } else { self.settings.extras.minimap_corner },
+-            size: if m.big { 220.0 } else { 100.0 },
++            size: if m.big { (self.gui_size().1 - 40.0).clamp(120.0, 400.0).floor() } else { 100.0 },
+             blocks_per_pixel: m.zoom * if m.big { 1.0 } else { 1.0 },
+             rotate: self.settings.extras.minimap_rotate,
+             round: !m.big,
+@@ -271,6 +271,7 @@ impl Game<'_> {
+                 image,
+                 arrow,
+                 north,
++                centered: horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.big,
+             };
+             extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
+         }
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 90b43ec..a648aff 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -58,6 +58,23 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+     }
+ }
+ 
++static HUD_ALPHA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
++static HUD_ALPHA_READ: std::sync::Once = std::sync::Once::new();
++
++/// How solid the HUD's glass is, 0.3..1 (`kirana.txt` `hudAlpha`, the HUD page's slider).
++pub(super) fn glass_alpha() -> f32 {
++    HUD_ALPHA_READ.call_once(|| {
++        let text = std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).unwrap_or_default();
++        if let Some(v) = text.lines().find_map(|l| l.strip_prefix("hudAlpha:")).and_then(|v| v.trim().parse::<f32>().ok()) {
++            set_glass_alpha(v);
++        }
++    });
++    f32::from_bits(HUD_ALPHA.load(std::sync::atomic::Ordering::Relaxed))
++}
++pub(super) fn set_glass_alpha(v: f32) {
++    HUD_ALPHA.store(v.clamp(0.3, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// The minimap: small in its corner or big, and how many blocks a pixel covers.
+ pub(super) struct MapState {
+     pub big: bool,
+@@ -189,7 +206,7 @@ impl Game<'_> {
+         let w = ui.measure(Face::SemiBold, size, &text) + 32.0;
+         let h = 24.0;
+         let (x, y) = (gw * d / 2.0 - w / 2.0, (gh - 41.0) * d - h);
+-        ui.rounded(x, y, w, h, h / 2.0, c(0x16131c, 0.72));
++        ui.rounded(x, y, w, h, h / 2.0, c(0x16131c, 0.72 * glass_alpha()));
+         ui.rounded(x, y, w, h / 2.0, h / 2.0, c(0xffffff, 0.04));
+         ui.border(x, y, w, h, h / 2.0, c(0xffffff, 0.16));
+         ui.rounded(x + h / 2.0, y + 1.0, w - h, 1.0, 0.0, c(0xffffff, 0.26));
+@@ -220,9 +237,10 @@ impl Game<'_> {
+         let k = batch.scale;
+         let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
+         let d = k / ui.density;
++        let ga = glass_alpha();
+         let c = |rgb: u32, a: f32| horizon_client::menu_style::hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
+         let glass = |ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32| {
+-            ui.rounded(x, y, w, h, r, c(0x16131c, 0.74));
++            ui.rounded(x, y, w, h, r, c(0x16131c, 0.74 * ga));
+             ui.rounded(x, y, w, h / 2.0, r, c(0xffffff, 0.045));
+             ui.border(x, y, w, h, r, c(0xffffff, 0.17));
+             ui.rounded(x + r, y + 1.0, (w - 2.0 * r).max(0.0), 1.0, 0.0, c(0xffffff, 0.28));
+@@ -257,7 +275,7 @@ impl Game<'_> {
+         let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
+         let d = k / ui.density;
+         let (x, y, w, h) = (x * d, y * d, w * d, h * d);
+-        let a = (alpha as f32 / 255.0).clamp(0.25, 1.0);
++        let a = (alpha as f32 / 255.0).clamp(0.25, 1.0) * glass_alpha();
+         let c = |rgb: u32, al: f32| horizon_client::menu_style::hud_colour(rgb, (al.clamp(0.0, 1.0) * 255.0) as u8);
+         let r = (h / 2.0).min(12.0);
+         ui.rounded(x, y, w, h, r, c(0x16131c, 0.78 * a));
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 4d304a8..8c6be4a 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -410,7 +410,7 @@ impl Game<'_> {
+         let accent = accent_of(&song.title, &song.artist);
+         // the bar: glass with the light on its top edge and a glow of the song's colour
+         ui.rounded(x - 3.0, y - 3.0, BAR_W + 6.0, BAR_H + 6.0, 27.0, col(accent, 0.10));
+-        ui.rounded(x, y, BAR_W, BAR_H, 24.0, col(INK, 0.72));
++        ui.rounded(x, y, BAR_W, BAR_H, 24.0, col(INK, 0.72 * super::kirana_hud::glass_alpha()));
+         ui.rounded(x, y, BAR_W, BAR_H / 2.0, 24.0, col(0xffffff, 0.04));
+         ui.rounded(x, y + BAR_H - 20.0, BAR_W, 20.0, 24.0, col(accent, 0.06));
+         ui.border(x, y, BAR_W, BAR_H, 24.0, col(0xffffff, 0.16));
+@@ -491,7 +491,7 @@ impl Game<'_> {
+             let ly = y + BAR_H + GAP;
+             let three = self.kirana_music.lines != 1;
+             let lh = if three { LYRIC_H } else { 48.0 };
+-            ui.rounded(x, ly, BAR_W, lh, 22.0, col(INK, 0.66));
++            ui.rounded(x, ly, BAR_W, lh, 22.0, col(INK, 0.66 * super::kirana_hud::glass_alpha()));
+             ui.rounded(x, ly, BAR_W, lh / 2.0, 22.0, col(0xffffff, 0.035));
+             ui.border(x, ly, BAR_W, lh, 22.0, col(0xffffff, 0.13));
+             ui.rounded(x + 22.0, ly + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.24));
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 7bed0d0..0bd5b62 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -331,6 +331,7 @@ macro_rules! pvp_toggle {
+ 
+ /// "HUD & musik": where everything on the HUD sits, the extra widgets and the music bar.
+ const HUD_ROWS: &[Row] = &[
++    Row { section: Some("TAMPILAN"), key: "kirana:hudAlpha", label: "Transparansi HUD", hint: "makin kecil makin bening (hotbar, bar musik, info, widget)", default: "1.0", control: Control::Float { min: 0.3, max: 1.0, step: 0.05, show: pct } },
+     Row { section: Some("POSISI"), key: "aksi:hudEditor", label: "Atur posisi HUD", hint: "seret hotbar, scoreboard, chat, bar bos, musik… ke mana saja", default: "", control: Control::Action("Atur") },
+     Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "false", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
+@@ -623,6 +624,9 @@ impl Game<'_> {
+         if let Some(k) = key.strip_prefix("kirana:") {
+             self.kirana_video.kirana_set(k, value);
+             self.kirana_music.set(k, value);
++            if k == "hudAlpha" {
++                super::kirana_hud::set_glass_alpha(value.parse().unwrap_or(1.0));
++            }
+             match k {
+                 "farSplit" => horizon_client::lod::kirana_set_far_split(value.parse().unwrap_or(1)),
+                 "farSmart" => horizon_client::lod::kirana_set_far_smart(value != "false"),
+diff --git a/crates/horizon-client/src/game/interface/play_input.rs b/crates/horizon-client/src/game/interface/play_input.rs
+index 09d451d..f64bd0b 100644
+--- a/crates/horizon-client/src/game/interface/play_input.rs
++++ b/crates/horizon-client/src/game/interface/play_input.rs
+@@ -444,6 +444,12 @@ impl Game<'_> {
+         if self.replay.playing() {
+             return;
+         }
++        // Kirana: with the big map open, the wheel zooms the map
++        if horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.big {
++            let m = &mut self.kirana_hud.map;
++            m.zoom = if wheel > 0 { (m.zoom / 1.25).max(0.25) } else { (m.zoom * 1.25).min(8.0) };
++            return;
++        }
+         // Kirana: holding the zoom key, the wheel zooms instead of turning the hotbar
+         if self.kirana_zoom_held() {
+             return self.kirana_zoom_wheel(wheel);
+-- 
+2.56.1
+

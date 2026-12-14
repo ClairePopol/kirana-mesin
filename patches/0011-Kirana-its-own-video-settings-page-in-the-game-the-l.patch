@@ -1,0 +1,982 @@
+From d281bc718990b31f8340fa809a6c221d281506a7 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:55:13 +0700
+Subject: [PATCH 11/14] Kirana: its own video settings page in the game (the
+ launcher's rows, labels and controls, drawn with the design system's fonts
+ and rounded panels) in place of the Video Settings page; far-detail factor,
+ smart far detail and Auto switch while playing
+
+---
+ crates/horizon-client-render/src/lod.rs       |  49 +-
+ crates/horizon-client/src/game.rs             |   3 +
+ .../src/game/interface/kirana_settings.rs     | 718 ++++++++++++++++++
+ .../src/game/interface/options.rs             |  20 +
+ crates/horizon-client/src/ui_theme.rs         |  16 +-
+ 5 files changed, 791 insertions(+), 15 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_settings.rs
+
+diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
+index b0d66b4..a18a360 100644
+--- a/crates/horizon-client-render/src/lod.rs
++++ b/crates/horizon-client-render/src/lod.rs
+@@ -266,10 +266,21 @@ impl ZoomAim {
+ }
+ 
+ /// Kirana's far-detail factor (`KIRANA_FAR_SPLIT`, 1 when unset): how many times farther than
+-/// stock a far tile splits into finer cells.
++/// stock a far tile splits into finer cells. Kirana's settings screen changes it while playing
++/// ([`kirana_set_far_split`]); the next update replans.
+ pub fn kirana_far_split() -> i64 {
+-    static FACTOR: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+-    *FACTOR.get_or_init(|| std::env::var("KIRANA_FAR_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16))
++    static FROM_ENV: std::sync::Once = std::sync::Once::new();
++    FROM_ENV.call_once(|| {
++        let v = std::env::var("KIRANA_FAR_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
++        KIRANA_SPLIT.store(i64::clamp(v, 1, 16), std::sync::atomic::Ordering::Relaxed);
++    });
++    KIRANA_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
++}
++static KIRANA_SPLIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
++/// Kirana's settings screen: a new far-detail factor, from the next update on.
++pub fn kirana_set_far_split(factor: i64) {
++    kirana_far_split();
++    KIRANA_SPLIT.store(factor.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
+ }
+ 
+ /// Kirana's smart far detail (`KIRANA_FAR_SMART`, on unless `0`): the far-detail factor only as
+@@ -280,8 +291,18 @@ pub fn kirana_far_split() -> i64 {
+ /// `SMART_FROM`, and climbing ramps up to the full factor at `SMART_FROM + SMART_STEPS * SMART_STEP`
+ /// (y 176). A zoomed view still refines whatever it magnifies ([`ZoomAim`]).
+ pub fn kirana_far_smart() -> bool {
+-    static SMART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *SMART.get_or_init(|| std::env::var("KIRANA_FAR_SMART").map_or(true, |v| v.trim() != "0"))
++    static FROM_ENV: std::sync::Once = std::sync::Once::new();
++    FROM_ENV.call_once(|| {
++        let on = std::env::var("KIRANA_FAR_SMART").map_or(true, |v| v.trim() != "0");
++        KIRANA_SMART.store(on, std::sync::atomic::Ordering::Relaxed);
++    });
++    KIRANA_SMART.load(std::sync::atomic::Ordering::Relaxed)
++}
++static KIRANA_SMART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++/// Kirana's settings screen: the smart far detail on or off, from the next update on.
++pub fn kirana_set_far_smart(on: bool) {
++    kirana_far_smart();
++    KIRANA_SMART.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+ /// Camera height where the smart far detail starts to rise (a few blocks above the usual ground).
+ const SMART_FROM: f64 = 80.0;
+@@ -315,8 +336,18 @@ fn kirana_split_sixths(y: f64, previous: Option<i32>, factor: i64, smart: bool)
+ /// detail follows the frame's work time toward the target frame rate (`targetFps`), a step at a
+ /// time, on top of the smart far detail (the lower of the two wins).
+ pub fn kirana_far_auto() -> bool {
+-    static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *AUTO.get_or_init(|| std::env::var("KIRANA_FAR_AUTO").is_ok_and(|v| v.trim() == "1"))
++    static FROM_ENV: std::sync::Once = std::sync::Once::new();
++    FROM_ENV.call_once(|| {
++        let on = std::env::var("KIRANA_FAR_AUTO").is_ok_and(|v| v.trim() == "1");
++        KIRANA_AUTO.store(on, std::sync::atomic::Ordering::Relaxed);
++    });
++    KIRANA_AUTO.load(std::sync::atomic::Ordering::Relaxed)
++}
++static KIRANA_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Kirana's settings screen: the Auto profile on or off, from the next update on.
++pub fn kirana_set_far_auto(on: bool) {
++    kirana_far_auto();
++    KIRANA_AUTO.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+ /// Auto's lowest step: cells half again as wide as factor 1's (the plan of Reduced far detail),
+ /// reached by replanning only: nothing sampled is thrown away.
+@@ -4403,6 +4434,10 @@ impl Lod {
+         let elevation =
+             (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
+                 * 32;
++        // Kirana: Auto switched on or off in the settings screen while playing.
++        if kirana_far_auto() != self.kirana_auto.is_some() {
++            self.kirana_auto = kirana_far_auto().then(FarAuto::new);
++        }
+         // Kirana: the far-detail factor for the camera's height (`kirana_split_sixths`).
+         let (mut split_sixths, smart_step) =
+             kirana_split_sixths(camera[1], self.smart_step, kirana_far_split(), kirana_far_smart());
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 71b8c3a..02f97f3 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1033,6 +1033,8 @@ struct Game<'a> {
+     world_biomes_base: Option<Arc<Biomes>>,
+     streaming: Streaming,
+     lod: Option<horizon_client::lod::Lod>,
++    /// Kirana's video settings page (`kirana_settings`).
++    kirana_video: kirana_settings::KiranaVideo,
+     lod_source_attempted: bool,
+     /// Whether the next far terrain created should arm its world-entry
+     /// first-load hold (`Lod::arm_first_load`).
+@@ -11660,6 +11662,7 @@ impl<'a> Game<'a> {
+             world,
+             streaming,
+             lod: None,
++            kirana_video: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+             far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+new file mode 100644
+index 0000000..904f328
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -0,0 +1,718 @@
++//! Kirana's video settings in the game: the launcher's "Pengaturan game" page drawn over the
++//! world with the design system's drawing (`ui_theme`: Kirana's fonts, rounded panels and
++//! chips), with the launcher's rows, labels, hints and controls, so a setting reads and works the
++//! same in both. It takes the place of the Video Settings page (`Page::Graphics`) when the Kirana
++//! launcher started the game. A change applies at once and is saved as the options screen saves
++//! (`Event::Changed`); a slider applies while dragged and saves when let go. Kirana's own keys
++//! (`kirana.txt`: the far-detail factor, the smart far detail, the Auto profile) also reach the
++//! far terrain at once (`lod::kirana_set_*`).
++use super::Game;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{
++    Result,
++    hud::HudBatch,
++    menu_style::hud_colour,
++    options_ui::{Event, Page},
++};
++use std::collections::HashMap;
++
++const INK: u32 = 0x16131c;
++const PANEL: u32 = 0x1d1924;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const GOLD: u32 = 0xf2c46d;
++
++const ROW_H: f32 = 50.0;
++const SECTION_H: f32 = 34.0;
++const PANEL_W: f32 = 680.0;
++const LIST_TOP: f32 = 104.0;
++/// Wheel lines to dp.
++const WHEEL_DP: f32 = 48.0;
++
++enum Control {
++    /// Auto, Hemat, Seimbang, Tinggi, Ultra or Kustom (`PROFILES`).
++    Profile,
++    /// Hemat (reduced), Penuh (full) or Ultra (full, Kirana's factor 2).
++    FarDetail,
++    Toggle,
++    /// (value, label): one chip each.
++    Choice(&'static [(&'static str, &'static str)]),
++    Int { min: i64, max: i64, step: i64, show: fn(i64) -> String },
++    /// One of a list of numbers, on a slider.
++    Steps(&'static [i64], fn(i64) -> String),
++    Float { min: f64, max: f64, step: f64, show: fn(f64) -> String },
++}
++
++struct Row {
++    section: Option<&'static str>,
++    /// `gfx:` horizon-graphics.txt, `kirana:` kirana.txt, else options.txt.
++    key: &'static str,
++    label: &'static str,
++    hint: &'static str,
++    default: &'static str,
++    control: Control,
++}
++
++fn chunks(n: i64) -> String {
++    format!("{n} chunk")
++}
++fn far(n: i64) -> String {
++    match n {
++        0 => "mati".into(),
++        n if n * 16 >= 1000 => format!("{n} chunk · {} km", n * 16 / 1000),
++        n => format!("{n} chunk · {} m", n * 16),
++    }
++}
++fn percent(v: f64) -> String {
++    if v <= 0.0 { "mati".into() } else { format!("{:.0}%", v * 100.0) }
++}
++
++/// The launcher's profiles (its `game_settings.rs`): (label, full detail, far terrain, far detail,
++/// far factor, simulation distance).
++const PROFILES: [(&str, i64, i64, &str, i64, i64); 4] = [
++    ("Hemat", 8, 1024, "reduced", 1, 8),
++    ("Seimbang", 12, 4096, "reduced", 1, 10),
++    ("Tinggi", 20, 4096, "full", 1, 12),
++    ("Ultra", 32, 4096, "full", 2, 12),
++];
++/// Rows a profile sets: changing one by hand while on Auto makes it Kustom.
++const PROFILE_KEYS: [&str; 5] = ["renderDistance", "gfx:lodDistance", "gfx:farDetail", "kirana:farSplit", "simulationDistance"];
++
++const ON_OFF_AUTO: &[(&str, &str)] = &[("auto", "Auto"), ("true", "Nyala"), ("false", "Mati")];
++const CULLING: &[(&str, &str)] = &[("off", "Mati"), ("sync", "Sinkron"), ("async", "Paralel")];
++
++const ROWS: &[Row] = &[
++    Row { section: Some("GRAFIS"), key: "kirana:profile", label: "Profil grafis", hint: "auto = ikut PC-mu", default: "", control: Control::Profile },
++    Row {
++        section: None,
++        key: "gfx:targetFps",
++        label: "Target FPS",
++        hint: "dikejar Auto dan resolusi dinamis",
++        default: "60",
++        control: Control::Steps(&[30, 45, 60, 75, 90, 120, 144, 165, 240], |n| format!("{n} FPS")),
++    },
++    Row { section: None, key: "renderDistance", label: "Detail penuh", hint: "blok asli di sekitarmu · 12 sudah cukup", default: "12", control: Control::Int { min: 2, max: 128, step: 1, show: chunks } },
++    Row { section: None, key: "simulationDistance", label: "Jarak simulasi", hint: "sejauh ini mob, tanaman, redstone bergerak", default: "12", control: Control::Int { min: 5, max: 32, step: 1, show: chunks } },
++    Row {
++        section: None,
++        key: "graphicsPreset",
++        label: "Kualitas grafis",
++        hint: "cepat = paling ringan",
++        default: "fancy",
++        control: Control::Choice(&[("fast", "Cepat"), ("fancy", "Indah"), ("fabulous", "Luar biasa"), ("custom", "Kustom")]),
++    },
++    Row {
++        section: Some("MEDAN JAUH"),
++        key: "gfx:lodDistance",
++        label: "Jarak pandang jauh",
++        hint: "medan jauh versi ringan sampai cakrawala",
++        default: "4096",
++        control: Control::Steps(&[0, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536], far),
++    },
++    Row { section: None, key: "gfx:farDetail", label: "Detail medan jauh", hint: "ultra = cakrawala tajam ala Voxy", default: "reduced", control: Control::FarDetail },
++    Row { section: None, key: "kirana:farSmart", label: "Ultra pintar", hint: "ultra penuh di ketinggian · ringan di darat", default: "true", control: Control::Toggle },
++    Row { section: Some("KUALITAS"), key: "renderClouds", label: "Awan", hint: "", default: "true", control: Control::Choice(&[("false", "Mati"), ("fast", "Cepat"), ("true", "Indah")]) },
++    Row { section: None, key: "cloudRange", label: "Jarak awan", hint: "", default: "128", control: Control::Int { min: 2, max: 128, step: 2, show: chunks } },
++    Row { section: None, key: "particles", label: "Partikel", hint: "asap, percikan, serpihan blok", default: "0", control: Control::Choice(&[("0", "Semua"), ("1", "Dikurangi"), ("2", "Minimal")]) },
++    Row { section: None, key: "ao", label: "Pencahayaan halus", hint: "bayangan lembut di sudut blok", default: "true", control: Control::Toggle },
++    Row { section: None, key: "entityShadows", label: "Bayangan makhluk", hint: "", default: "true", control: Control::Toggle },
++    Row {
++        section: None,
++        key: "biomeBlendRadius",
++        label: "Campuran warna bioma",
++        hint: "rumput & air menyatu antar bioma",
++        default: "2",
++        control: Control::Int { min: 0, max: 7, step: 1, show: |n| if n == 0 { "mati".into() } else { format!("{0}×{0}", 2 * n + 1) } },
++    },
++    Row { section: None, key: "mipmapLevels", label: "Mipmap", hint: "tekstur jauh tidak berkedip", default: "4", control: Control::Int { min: 0, max: 4, step: 1, show: |n| if n == 0 { "mati".into() } else { n.to_string() } } },
++    Row { section: None, key: "textureFiltering", label: "Penyaringan tekstur", hint: "anisotropik = lantai jauh tetap tajam", default: "0", control: Control::Choice(&[("0", "Biasa"), ("1", "RGSS"), ("2", "Anisotropik")]) },
++    Row { section: None, key: "maxAnisotropyBit", label: "Tingkat anisotropik", hint: "", default: "2", control: Control::Choice(&[("1", "2x"), ("2", "4x"), ("3", "8x")]) },
++    Row { section: None, key: "cutoutLeaves", label: "Daun berlubang", hint: "mati = daun padat, lebih ringan", default: "true", control: Control::Toggle },
++    Row { section: None, key: "improvedTransparency", label: "Transparansi lebih baik", hint: "kaca & air berlapis lebih benar", default: "false", control: Control::Toggle },
++    Row { section: None, key: "gfx:animatedTextures", label: "Tekstur bergerak", hint: "air, lava, api, portal", default: "true", control: Control::Toggle },
++    Row { section: None, key: "gfx:sky", label: "Langit", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "gfx:fog", label: "Kabut", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "gfx:weather", label: "Hujan & salju", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "weatherRadius", label: "Jarak hujan", hint: "", default: "10", control: Control::Int { min: 3, max: 10, step: 1, show: |n| format!("{n} blok") } },
++    Row { section: None, key: "gfx:opaqueIce", label: "Es buram", hint: "lebih ringan", default: "false", control: Control::Toggle },
++    Row {
++        section: None,
++        key: "entityDistanceScaling",
++        label: "Jarak tampil makhluk",
++        hint: "",
++        default: "1.0",
++        control: Control::Float { min: 0.5, max: 5.0, step: 0.25, show: |v| format!("{:.0}%", v * 100.0) },
++    },
++    Row {
++        section: None,
++        key: "chunkSectionFadeInTime",
++        label: "Chunk muncul perlahan",
++        hint: "",
++        default: "0.75",
++        control: Control::Float { min: 0.0, max: 2.0, step: 0.05, show: |v| if v <= 0.0 { "mati".into() } else { format!("{v:.2} dtk") } },
++    },
++    Row {
++        section: Some("LAYAR"),
++        key: "gamma",
++        label: "Kecerahan",
++        hint: "",
++        default: "0.5",
++        control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: |v| if v <= 0.0 { "suram".into() } else if v >= 1.0 { "terang".into() } else { format!("{:.0}%", v * 100.0) } },
++    },
++    Row { section: None, key: "fov", label: "Sudut pandang (FOV)", hint: "70 = normal", default: "70", control: Control::Int { min: 30, max: 110, step: 1, show: |n| if n == 70 { "70° normal".into() } else { format!("{n}°") } } },
++    Row { section: None, key: "guiScale", label: "Ukuran tampilan", hint: "hotbar, menu, tulisan", default: "0", control: Control::Choice(&[("0", "Otomatis"), ("2", "2"), ("3", "3"), ("4", "4")]) },
++    Row { section: None, key: "bobView", label: "Kamera goyang saat jalan", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "fovEffectScale", label: "Efek FOV", hint: "saat lari, terbang, efek ramuan", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
++    Row { section: None, key: "screenEffectScale", label: "Efek distorsi", hint: "mual & portal", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
++    Row { section: None, key: "darknessEffectScale", label: "Efek kegelapan", hint: "denyut warden", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
++    Row { section: None, key: "damageTiltStrength", label: "Kamera miring saat terluka", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
++    Row { section: None, key: "vignette", label: "Bayangan tepi layar", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "hideLightningFlashes", label: "Sembunyikan kilatan petir", hint: "nyaman untuk mata", default: "false", control: Control::Toggle },
++    Row { section: None, key: "menuBackgroundBlurriness", label: "Blur latar menu", hint: "", default: "5", control: Control::Int { min: 0, max: 10, step: 1, show: |n| if n == 0 { "mati".into() } else { n.to_string() } } },
++    Row {
++        section: Some("PERFORMA"),
++        key: "maxFps",
++        label: "Batas FPS",
++        hint: "140 = mulus, hemat ±60% daya GPU",
++        default: "260",
++        control: Control::Int { min: 10, max: 260, step: 10, show: |n| if n >= 260 { "tanpa batas".into() } else { format!("{n} FPS") } },
++    },
++    Row { section: None, key: "enableVsync", label: "VSync", hint: "anti gambar sobek, FPS terkunci", default: "false", control: Control::Toggle },
++    Row { section: None, key: "inactivityFpsLimit", label: "Hemat saat tidak aktif", hint: "AFK = 30 FPS setelah 1 menit diam", default: "afk", control: Control::Choice(&[("minimized", "Saat diminimalkan"), ("afk", "Saat AFK")]) },
++    Row {
++        section: None,
++        key: "gfx:presentMode",
++        label: "Mode tampil",
++        hint: "langsung = jeda input terkecil",
++        default: "auto",
++        control: Control::Choice(&[("auto", "Auto"), ("fifo", "VSync"), ("mailbox", "Mailbox"), ("immediate", "Langsung")]),
++    },
++    Row { section: None, key: "gfx:framePacing", label: "Ritme frame", hint: "presisi = lebih rata, sedikit lebih boros", default: "efficient", control: Control::Choice(&[("efficient", "Hemat"), ("precise", "Presisi")]) },
++    Row { section: None, key: "gfx:resolutionScale", label: "Resolusi dunia", hint: "di bawah 100% = lebih ringan", default: "100", control: Control::Int { min: 50, max: 200, step: 5, show: |n| format!("{n}%") } },
++    Row { section: None, key: "gfx:dynamicResolution", label: "Resolusi dinamis", hint: "turun sampai resolusi di atas saat berat", default: "false", control: Control::Toggle },
++    Row {
++        section: None,
++        key: "gfx:upscaling",
++        label: "Upscaling",
++        hint: "gambar dari resolusi lebih kecil",
++        default: "native",
++        control: Control::Choice(&[("native", "Asli"), ("quality", "Kualitas"), ("balanced", "Seimbang"), ("performance", "Performa")]),
++    },
++    Row { section: None, key: "gfx:fxaa", label: "FXAA", hint: "tepi halus, sangat ringan", default: "true", control: Control::Toggle },
++    Row { section: None, key: "gfx:taa", label: "TAA", hint: "tepi paling halus, sedikit buram", default: "false", control: Control::Toggle },
++    Row { section: None, key: "gfx:msaa4x", label: "MSAA 4x", hint: "tepi tajam, berat", default: "false", control: Control::Toggle },
++    Row { section: None, key: "gfx:gpuCulling", label: "GPU culling", hint: "kartu grafis memilih yang digambar", default: "auto", control: Control::Choice(ON_OFF_AUTO) },
++    Row { section: None, key: "gfx:caveCulling", label: "Lewati gua tak terlihat", hint: "", default: "true", control: Control::Toggle },
++    Row { section: None, key: "gfx:entityCulling", label: "Lewati makhluk tersembunyi", hint: "", default: "async", control: Control::Choice(CULLING) },
++    Row { section: None, key: "gfx:particleCulling", label: "Lewati partikel tersembunyi", hint: "", default: "async", control: Control::Choice(CULLING) },
++    Row {
++        section: None,
++        key: "gfx:leafCulling",
++        label: "Lewati daun di dalam pohon",
++        hint: "padat+ paling ringan",
++        default: "off",
++        control: Control::Choice(&[("off", "Mati"), ("hollow", "Berongga"), ("solid", "Padat"), ("solid_aggressive", "Padat+")]),
++    },
++    Row { section: None, key: "prioritizeChunkUpdates", label: "Update chunk", hint: "terdekat = blok baru langsung muncul", default: "0", control: Control::Choice(&[("0", "Latar"), ("1", "Pemain"), ("2", "Terdekat")]) },
++    Row { section: None, key: "gfx:workers", label: "Thread pekerja", hint: "memuat & membangun chunk", default: "0", control: Control::Int { min: 0, max: 16, step: 1, show: |n| if n == 0 { "otomatis".into() } else { n.to_string() } } },
++    Row { section: None, key: "gfx:batteryMode", label: "Mode baterai", hint: "lebih hemat daya di laptop", default: "false", control: Control::Toggle },
++];
++
++/// What a place on the screen does when clicked.
++#[derive(Clone, Copy, Debug)]
++enum Hit {
++    Close,
++    /// Scroll to a section.
++    Tab(f32),
++    /// A row's chip: the row and the chip's value index (profiles: -1 Auto, 0.. PROFILES, 99 Kustom).
++    Chip(usize, i64),
++    Toggle(usize),
++    /// A row's slider and its track (x, width) in dp.
++    Slider(usize, [f32; 2]),
++}
++
++/// The screen's state between frames: scroll, the places it drew (clicks are tested against the
++/// last frame's), the slider being dragged and `kirana.txt`.
++#[derive(Default)]
++pub(super) struct KiranaVideo {
++    open: bool,
++    scroll: f32,
++    max_scroll: f32,
++    /// GUI pixels to dp, as the last frame drew.
++    to_dp: f32,
++    hits: Vec<([f32; 4], Hit)>,
++    drag: Option<(usize, [f32; 2])>,
++    kirana: Vec<(String, String)>,
++}
++
++impl KiranaVideo {
++    fn kirana_path() -> std::path::PathBuf {
++        horizon_client::logging::player_dir().join("kirana.txt")
++    }
++    fn load_kirana(&mut self) {
++        let text = std::fs::read_to_string(Self::kirana_path()).unwrap_or_default();
++        self.kirana = text.lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())).collect();
++    }
++    fn kirana_get(&self, key: &str) -> Option<&str> {
++        self.kirana.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
++    }
++    fn kirana_set(&mut self, key: &str, value: &str) {
++        match self.kirana.iter_mut().find(|(k, _)| k == key) {
++            Some(entry) => entry.1 = value.to_owned(),
++            None => self.kirana.push((key.to_owned(), value.to_owned())),
++        }
++        let text: String = self.kirana.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
++        if let Err(e) = std::fs::write(Self::kirana_path(), text) {
++            log::warn!("Kirana: kirana.txt not saved: {e}");
++        }
++    }
++    fn hit(&self, cursor: (f32, f32)) -> Option<Hit> {
++        let (x, y) = (cursor.0 * self.to_dp, cursor.1 * self.to_dp);
++        self.hits.iter().rev().find(|([hx, hy, hw, hh], _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|(_, h)| *h)
++    }
++}
++
++/// The settings' current values by row key, read once a frame.
++struct Values {
++    file: horizon_client::options_file::OptionsFile,
++    gfx: HashMap<String, String>,
++}
++
++impl Values {
++    fn get(&self, video: &KiranaVideo, key: &str) -> Option<String> {
++        if let Some(k) = key.strip_prefix("kirana:") {
++            return video.kirana_get(k).map(str::to_owned);
++        }
++        if let Some(k) = key.strip_prefix("gfx:") {
++            return self.gfx.get(k).cloned();
++        }
++        let v = self.file.describe(key)?;
++        let v = v.get("value").unwrap_or(&v);
++        Some(match v {
++            serde_json::Value::String(s) => s.clone(),
++            serde_json::Value::Bool(b) => b.to_string(),
++            serde_json::Value::Number(n) => n.to_string(),
++            other => other.to_string(),
++        })
++    }
++}
++
++/// Whether this computer has a graphics card of its own (the launcher's `has_discrete_gpu`).
++fn discrete_gpu() -> bool {
++    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return true };
++    let mut seen = false;
++    for card in cards.flatten() {
++        let name = card.file_name().to_string_lossy().into_owned();
++        if !name.starts_with("card") || name.contains('-') {
++            continue;
++        }
++        let dev = card.path().join("device");
++        let Ok(vendor) = std::fs::read_to_string(dev.join("vendor")) else { continue };
++        seen = true;
++        let vram = std::fs::read_to_string(dev.join("mem_info_vram_total")).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
++        match vendor.trim() {
++            "0x10de" => return true,
++            "0x1002" if vram >= 2 << 30 => return true,
++            _ => {}
++        }
++    }
++    !seen
++}
++
++/// The Auto profile's start (the launcher's `engine::auto_base`).
++fn auto_base() -> (i64, i64, &'static str, i64, i64) {
++    let (mut rd, lod, far, split, mut sim) = if discrete_gpu() { (16, 4096, "full", 2, 12) } else { (8, 2048, "reduced", 1, 8) };
++    let ram_gib = std::fs::read_to_string("/proc/meminfo")
++        .ok()
++        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))
++        .map(|kib| kib / (1024.0 * 1024.0));
++    if ram_gib.is_some_and(|g| g < 8.5) {
++        rd = rd.min(10);
++        sim = sim.min(8);
++    }
++    (rd, lod, far, split, sim)
++}
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++/// A whole-number slider's position for `v`: logarithmic past 64, where the low end matters most
++/// (the launcher's render distance slider).
++fn int_position(v: i64, min: i64, max: i64) -> f32 {
++    if max > 64 {
++        ((v as f32 / min as f32).ln() / (max as f32 / min as f32).ln()).clamp(0.0, 1.0)
++    } else {
++        (v - min) as f32 / (max - min) as f32
++    }
++}
++/// The value at slider position `f`, before rounding to its step.
++fn int_at(f: f64, min: i64, max: i64) -> f64 {
++    if max > 64 {
++        min as f64 * (max as f64 / min as f64).powf(f)
++    } else {
++        min as f64 + f * (max - min) as f64
++    }
++}
++
++fn inside(cursor: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
++    cursor.0 >= x && cursor.0 < x + w && cursor.1 >= y && cursor.1 < y + h
++}
++
++impl Game<'_> {
++    /// Whether Kirana's page stands in for the Video Settings page now.
++    pub(super) fn kirana_video_shown(&self) -> bool {
++        horizon_client::level_loading::kirana_mode() && self.ui.options.page() == Page::Graphics
++    }
++
++    fn kirana_values(&self) -> Values {
++        let gfx = self.settings.horizon.serialize().lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
++        Values { file: self.settings.to_file(), gfx }
++    }
++
++    /// Set one row's key and apply it; `save` false while a slider is dragged.
++    fn kirana_apply(&mut self, key: &str, value: &str, save: bool) -> Result<()> {
++        if let Some(k) = key.strip_prefix("kirana:") {
++            self.kirana_video.kirana_set(k, value);
++            match k {
++                "farSplit" => horizon_client::lod::kirana_set_far_split(value.parse().unwrap_or(1)),
++                "farSmart" => horizon_client::lod::kirana_set_far_smart(value != "false"),
++                "profile" => horizon_client::lod::kirana_set_far_auto(value == "auto"),
++                _ => {}
++            }
++            return Ok(());
++        }
++        if let Some(k) = key.strip_prefix("gfx:") {
++            horizon_client::graphics_ui::set_key(&mut self.settings, k, value)?;
++        } else {
++            self.settings = self.settings.with_option(key, value)?;
++        }
++        self.handle_option_events(vec![if save { Event::Changed } else { Event::SliderDrag }])
++    }
++
++    /// A row of the profile set changed by hand: Auto stops, the profile shows Kustom.
++    fn kirana_left_profile(&mut self, key: &str) -> Result<()> {
++        if PROFILE_KEYS.contains(&key) && self.kirana_video.kirana_get("profile") == Some("auto") {
++            self.kirana_apply("kirana:profile", "custom", true)?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn draw_kirana_video(&mut self, batch: &mut HudBatch) {
++        if !self.kirana_video.open {
++            self.kirana_video.open = true;
++            self.kirana_video.scroll = 0.0;
++            self.kirana_video.load_kirana();
++        }
++        let values = self.kirana_values();
++        let scale = batch.scale;
++        let atlas = &self.gui.atlas;
++        let mut ui = Ui::new(atlas, batch, self.cursor);
++        let video = &mut self.kirana_video;
++        video.to_dp = scale / ui.density;
++        video.hits.clear();
++        let cursor = ui.cursor;
++        let (sw, sh) = (ui.w, ui.h);
++
++        // the world behind, dimmed as the launcher's evening
++        ui.rounded(0.0, 0.0, sw, sh, 0.0, col(INK, 0.62));
++        let ph = (sh - 40.0).clamp(420.0, 680.0);
++        let (px, py) = (((sw - PANEL_W) / 2.0).round(), ((sh - ph) / 2.0).round());
++        ui.rounded(px - 1.0, py - 1.0, PANEL_W + 2.0, ph + 2.0, 19.0, col(0xffffff, 0.08));
++        ui.rounded(px, py, PANEL_W, ph, 18.0, col(PANEL, 1.0));
++
++        // the list first; the header and the foot are drawn over what scrolls past them
++        let list = [px + 12.0, py + LIST_TOP, PANEL_W - 24.0, ph - LIST_TOP - 12.0];
++        let content: f32 = ROWS.iter().map(|r| ROW_H + if r.section.is_some() { SECTION_H } else { 0.0 }).sum();
++        video.max_scroll = (content - list[3] + 8.0).max(0.0);
++        video.scroll = video.scroll.clamp(0.0, video.max_scroll);
++        let mut sections = Vec::new();
++        let mut y = list[1] - video.scroll;
++        for (i, row) in ROWS.iter().enumerate() {
++            if let Some(section) = row.section {
++                sections.push((section, y + video.scroll - list[1]));
++                if y + SECTION_H > list[1] && y + SECTION_H <= list[1] + list[3] {
++                    ui.text(Face::Mono, 10.0, list[0] + 14.0, y + SECTION_H - 22.0, col(GOLD, 1.0), section);
++                }
++                y += SECTION_H;
++            }
++            let rect = [list[0] + 14.0, y, list[2] - 28.0, ROW_H];
++            y += ROW_H;
++            // past the top the header covers a row; at the foot a row shows whole or not at all
++            if rect[1] + ROW_H <= list[1] || rect[1] + ROW_H > list[1] + list[3] + 1.0 {
++                continue;
++            }
++            draw_row(&mut ui, video, &values, i, row, rect, cursor);
++        }
++        // what scrolls under the header fades into it
++        if video.scroll > 0.5 {
++            for k in 0..8 {
++                let a = 1.0 - k as f32 / 8.0;
++                ui.rounded(list[0], list[1] + k as f32 * 3.0, list[2], 3.0, 0.0, col(PANEL, a * 0.95));
++            }
++        }
++        // header over the list's top
++        ui.rounded(px, py, PANEL_W, LIST_TOP, 18.0, col(PANEL, 1.0));
++        ui.rounded(px, py + LIST_TOP - 20.0, PANEL_W, 20.0, 0.0, col(PANEL, 1.0));
++        ui.rounded(px, py + ph - 12.0, PANEL_W, 12.0, 0.0, col(PANEL, 1.0));
++        ui.rounded(px, py + ph - 18.0, PANEL_W, 18.0, 18.0, col(PANEL, 1.0));
++        let left = px + 26.0;
++        ui.text(Face::SemiBold, 17.0, left, py + 16.0, col(CREAM, 1.0), "Pengaturan video");
++        ui.text(Face::Mono, 10.5, left, py + 42.0, col(CREAM, 0.5), "berlaku langsung · tersimpan otomatis · sama dengan launcher Kirana");
++        // close
++        let close = [px + PANEL_W - 46.0, py + 16.0, 30.0, 30.0];
++        let over = inside(cursor, close);
++        ui.rounded(close[0], close[1], 30.0, 30.0, 15.0, col(0xffffff, if over { 0.16 } else { 0.07 }));
++        ui.text_centered(Face::Medium, 15.0, close[0] + 15.0, close[1] + 4.0, col(CREAM, 0.9), "×");
++        video.hits.push((close, Hit::Close));
++        // section tabs: the one in view is lit; a click scrolls to it
++        let current = if video.scroll >= video.max_scroll - 1.0 && video.max_scroll > 0.0 {
++            sections.len().saturating_sub(1)
++        } else {
++            sections.iter().rposition(|(_, top)| *top <= video.scroll + 12.0).unwrap_or(0)
++        };
++        let mut x = left;
++        for (i, (name, top)) in sections.iter().enumerate() {
++            let label = name.to_lowercase();
++            let w = ui.measure(Face::Medium, 11.0, &label) + 20.0;
++            let tab = [x, py + 66.0, w, 26.0];
++            x += w + 6.0;
++            let on = i == current;
++            let over = inside(cursor, tab);
++            ui.rounded(tab[0], tab[1], tab[2], tab[3], 13.0, if on { col(ROSE, 1.0) } else { col(0xffffff, if over { 0.13 } else { 0.05 }) });
++            ui.text_centered(Face::Medium, 11.0, tab[0] + w / 2.0, tab[1] + 5.0, if on { col(INK, 1.0) } else { col(CREAM, 0.8) }, &label);
++            video.hits.push((tab, Hit::Tab(*top)));
++        }
++        // the list scrolls on: a soft edge at its foot
++        if video.scroll < video.max_scroll - 1.0 {
++            for k in 0..8 {
++                let a = k as f32 / 8.0;
++                ui.rounded(list[0], list[1] + list[3] - 24.0 + k as f32 * 3.0, list[2], 3.0, 0.0, col(PANEL, a * 0.9));
++            }
++        }
++        ui.finish();
++    }
++
++    /// A press or a release of the mouse over Kirana's page.
++    pub(super) fn kirana_video_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
++        if !pressed {
++            if let Some((row, _)) = self.kirana_video.drag.take() {
++                // the dragged value is saved now
++                let key = ROWS[row].key;
++                let values = self.kirana_values();
++                if let Some(v) = values.get(&self.kirana_video, key) {
++                    self.kirana_apply(key, &v, true)?;
++                }
++            }
++            self.dragging = false;
++            return Ok(());
++        }
++        if right {
++            return Ok(());
++        }
++        let Some(hit) = self.kirana_video.hit(self.cursor) else { return Ok(()) };
++        match hit {
++            Hit::Close => {
++                self.audio.play_button_click();
++                self.kirana_video_close()?;
++            }
++            Hit::Tab(top) => {
++                self.audio.play_button_click();
++                self.kirana_video.scroll = top.min(self.kirana_video.max_scroll);
++            }
++            Hit::Toggle(row) => {
++                self.audio.play_button_click();
++                let r = &ROWS[row];
++                let values = self.kirana_values();
++                let on = values.get(&self.kirana_video, r.key).unwrap_or_else(|| r.default.to_owned()) == "true";
++                self.kirana_apply(r.key, if on { "false" } else { "true" }, true)?;
++            }
++            Hit::Chip(row, k) => {
++                self.audio.play_button_click();
++                self.kirana_chip(row, k)?;
++            }
++            Hit::Slider(row, track) => {
++                self.dragging = true;
++                self.kirana_video.drag = Some((row, track));
++                self.kirana_video_drag()?;
++            }
++        }
++        Ok(())
++    }
++
++    /// The mouse moved with a slider held.
++    pub(super) fn kirana_video_drag(&mut self) -> Result<()> {
++        let Some((row, [tx, tw])) = self.kirana_video.drag else { return Ok(()) };
++        let f = ((self.cursor.0 * self.kirana_video.to_dp - tx) / tw).clamp(0.0, 1.0) as f64;
++        let r = &ROWS[row];
++        let value = match &r.control {
++            Control::Int { min, max, step, .. } => {
++                let raw = int_at(f, *min, *max);
++                (((raw / *step as f64).round() as i64 * step).clamp(*min, *max)).to_string()
++            }
++            Control::Steps(values, _) => values[(f * (values.len() - 1) as f64).round() as usize].to_string(),
++            Control::Float { min, max, step, .. } => {
++                let n = ((min + f * (max - min)) / step).round() * step;
++                format!("{}", ((n * 1000.0).round() / 1000.0).clamp(*min, *max))
++            }
++            _ => return Ok(()),
++        };
++        let values = self.kirana_values();
++        if values.get(&self.kirana_video, r.key).as_deref() != Some(value.as_str()) {
++            self.kirana_apply(r.key, &value, false)?;
++            self.kirana_left_profile(r.key)?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn kirana_video_scroll(&mut self, amount: f32) {
++        let v = &mut self.kirana_video;
++        v.scroll = (v.scroll - amount * WHEEL_DP).clamp(0.0, v.max_scroll);
++    }
++
++    /// Back to the options screen.
++    pub(super) fn kirana_video_close(&mut self) -> Result<()> {
++        self.kirana_video.open = false;
++        self.kirana_video.drag = None;
++        let mut ui = std::mem::take(&mut self.ui.options);
++        let events = ui.back(&mut self.settings);
++        self.ui.options = ui;
++        self.handle_option_events(events)
++    }
++
++    fn kirana_chip(&mut self, row: usize, k: i64) -> Result<()> {
++        let r = &ROWS[row];
++        match &r.control {
++            Control::Profile => {
++                if k == 99 {
++                    return self.kirana_apply("kirana:profile", "custom", true);
++                }
++                let (rd, lod, far, split, sim) = if k < 0 {
++                    auto_base()
++                } else {
++                    let (_, rd, lod, far, split, sim) = PROFILES[k as usize];
++                    (rd, lod, far, split, sim)
++                };
++                self.kirana_apply("kirana:farSplit", &split.to_string(), true)?;
++                self.kirana_apply("kirana:profile", if k < 0 { "auto" } else { "" }, true)?;
++                self.kirana_apply("gfx:lodDistance", &lod.to_string(), true)?;
++                self.kirana_apply("gfx:farDetail", far, true)?;
++                self.kirana_apply("gfx:gpuCulling", "auto", true)?;
++                self.kirana_apply("simulationDistance", &sim.to_string(), true)?;
++                self.kirana_apply("renderDistance", &rd.to_string(), true)
++            }
++            Control::FarDetail => {
++                self.kirana_apply("gfx:farDetail", if k == 0 { "reduced" } else { "full" }, true)?;
++                self.kirana_apply("kirana:farSplit", if k == 2 { "2" } else { "1" }, true)?;
++                self.kirana_left_profile("gfx:farDetail")
++            }
++            Control::Choice(choices) => {
++                let value = choices[k as usize].0;
++                self.kirana_apply(r.key, value, true)?;
++                self.kirana_left_profile(r.key)
++            }
++            _ => Ok(()),
++        }
++    }
++}
++
++/// One row: its label and hint on the left, its control on the right; records where to click.
++fn draw_row(ui: &mut Ui<'_>, video: &mut KiranaVideo, values: &Values, i: usize, row: &Row, rect: [f32; 4], cursor: (f32, f32)) {
++    let [x, y, w, h] = rect;
++    let right = x + w;
++    let mid = y + h / 2.0;
++    if row.hint.is_empty() {
++        ui.text(Face::SemiBold, 13.0, x, mid - 9.5, col(CREAM, 1.0), row.label);
++    } else {
++        ui.text(Face::SemiBold, 13.0, x, y + 6.0, col(CREAM, 1.0), row.label);
++        ui.text(Face::Regular, 11.0, x, y + 26.0, col(CREAM, 0.5), row.hint);
++    }
++    let value = values.get(video, row.key).unwrap_or_else(|| row.default.to_owned());
++    match &row.control {
++        Control::Toggle => {
++            let on = value == "true";
++            let sw = [right - 40.0, mid - 11.0, 40.0, 22.0];
++            ui.rounded(sw[0], sw[1], sw[2], sw[3], 11.0, if on { col(ROSE, 1.0) } else { col(0xffffff, 0.16) });
++            let kx = if on { sw[0] + 21.0 } else { sw[0] + 3.0 };
++            ui.rounded(kx, sw[1] + 3.0, 16.0, 16.0, 8.0, col(CREAM, 1.0));
++            video.hits.push((rect, Hit::Toggle(i)));
++        }
++        Control::Choice(choices) => {
++            let current = choices.iter().position(|(v, _)| *v == value);
++            let chips: Vec<(i64, &str)> = choices.iter().enumerate().map(|(k, (_, label))| (k as i64, *label)).collect();
++            chip_row(ui, video, i, &chips, current.map(|c| c as i64), right, mid, cursor);
++        }
++        Control::Profile => {
++            let rd: i64 = values.get(video, "renderDistance").and_then(|v| v.parse().ok()).unwrap_or(12);
++            let lod: i64 = values.get(video, "gfx:lodDistance").and_then(|v| v.parse().ok()).unwrap_or(0);
++            let far = values.get(video, "gfx:farDetail").unwrap_or_else(|| "reduced".into());
++            let split: i64 = values.get(video, "kirana:farSplit").and_then(|v| v.parse().ok()).unwrap_or(1);
++            let current = match video.kirana_get("profile") {
++                Some("auto") => -1,
++                Some("custom") => 99,
++                _ => PROFILES.iter().position(|p| (p.1, p.2, p.3, p.4) == (rd, lod, far.as_str(), split)).map_or(99, |k| k as i64),
++            };
++            let chips: Vec<(i64, &str)> = std::iter::once((-1, "Auto")).chain(PROFILES.iter().enumerate().map(|(k, p)| (k as i64, p.0))).chain(std::iter::once((99, "Kustom"))).collect();
++            chip_row(ui, video, i, &chips, Some(current), right, mid, cursor);
++        }
++        Control::FarDetail => {
++            let split: i64 = values.get(video, "kirana:farSplit").and_then(|v| v.parse().ok()).unwrap_or(1);
++            let current = match value.as_str() {
++                "reduced" => 0,
++                _ if split >= 2 => 2,
++                _ => 1,
++            };
++            chip_row(ui, video, i, &[(0, "Hemat"), (1, "Penuh"), (2, "Ultra")], Some(current), right, mid, cursor);
++        }
++        Control::Int { min, max, show, .. } => {
++            let v: i64 = value.parse::<f64>().map(|v| v.round() as i64).unwrap_or(*min).clamp(*min, *max);
++            let f = int_position(v, *min, *max);
++            slider(ui, video, i, rect, f, &show(v), cursor);
++        }
++        Control::Steps(steps, show) => {
++            let v: i64 = value.parse::<f64>().map(|v| v.round() as i64).unwrap_or(0);
++            let k = steps.iter().position(|s| *s >= v).unwrap_or(steps.len() - 1);
++            let f = k as f32 / (steps.len() - 1) as f32;
++            slider(ui, video, i, rect, f, &show(steps[k]), cursor);
++        }
++        Control::Float { min, max, show, .. } => {
++            let v: f64 = value.parse().unwrap_or(*min).clamp(*min, *max);
++            let f = ((v - min) / (max - min)) as f32;
++            slider(ui, video, i, rect, f, &show(v), cursor);
++        }
++    }
++}
++
++/// Chips right-aligned at `right`, the selected one rose.
++#[allow(clippy::too_many_arguments)]
++fn chip_row(ui: &mut Ui<'_>, video: &mut KiranaVideo, row: usize, chips: &[(i64, &str)], selected: Option<i64>, right: f32, mid: f32, cursor: (f32, f32)) {
++    let mut x = right;
++    for (k, label) in chips.iter().rev() {
++        let w = ui.measure(Face::SemiBold, 11.5, label) + 22.0;
++        let chip = [x - w, mid - 14.0, w, 28.0];
++        x = chip[0] - 6.0;
++        let on = selected == Some(*k);
++        let over = inside(cursor, chip);
++        ui.rounded(chip[0], chip[1], chip[2], chip[3], 14.0, if on { col(ROSE, 1.0) } else { col(0xffffff, if over { 0.15 } else { 0.06 }) });
++        ui.text_centered(Face::SemiBold, 11.5, chip[0] + w / 2.0, chip[1] + 6.0, if on { col(INK, 1.0) } else { col(CREAM, 1.0) }, label);
++        video.hits.push((chip, Hit::Chip(row, *k)));
++    }
++}
++
++/// The launcher's slider: a track, a rose fill, a cream knob, the value at the right.
++fn slider(ui: &mut Ui<'_>, video: &mut KiranaVideo, row: usize, [x, y, w, h]: [f32; 4], f: f32, text: &str, cursor: (f32, f32)) {
++    let right = x + w;
++    let mid = y + h / 2.0;
++    let (tx, tw) = (right - 320.0, 184.0);
++    let f = f.clamp(0.0, 1.0);
++    let held = video.drag.is_some_and(|(r, _)| r == row);
++    let hit = [tx - 10.0, mid - 14.0, tw + 20.0, 28.0];
++    let over = held || inside(cursor, hit);
++    ui.rounded(tx, mid - 3.0, tw, 6.0, 3.0, col(0xffffff, 0.1));
++    ui.rounded(tx, mid - 3.0, (tw * f).max(6.0), 6.0, 3.0, col(ROSE, 1.0));
++    let knob = if over { 17.0 } else { 14.0 };
++    ui.rounded(tx + tw * f - knob / 2.0, mid - knob / 2.0, knob, knob, knob / 2.0, col(CREAM, 1.0));
++    let tw_text = ui.measure(Face::SemiBold, 12.0, text);
++    ui.text(Face::SemiBold, 12.0, right - tw_text, mid - 9.0, col(CREAM, 0.85), text);
++    video.hits.push((hit, Hit::Slider(row, [tx, tw])));
++}
+diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
+index 92ce244..ef1252b 100644
+--- a/crates/horizon-client/src/game/interface/options.rs
++++ b/crates/horizon-client/src/game/interface/options.rs
+@@ -222,6 +222,10 @@ impl Game<'_> {
+     }
+     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
+         self.watch_pack_folder();
++        // Kirana: its own video settings page stands in for the Video Settings page
++        if self.kirana_video_shown() {
++            return self.draw_kirana_video(batch);
++        }
+         let tuning =
+             (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
+                 .then(|| super::graphics_tuning::view(&self.settings))
+@@ -314,6 +318,9 @@ impl Game<'_> {
+         }
+     }
+     pub(super) fn options_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
++        if self.kirana_video_shown() {
++            return self.kirana_video_mouse(pressed, right);
++        }
+         if !pressed {
+             if right {
+                 return Ok(());
+@@ -345,6 +352,9 @@ impl Game<'_> {
+         self.handle_option_events(events)
+     }
+     pub(super) fn options_drag(&mut self) -> Result<()> {
++        if self.kirana_video_shown() {
++            return self.kirana_video_drag();
++        }
+         let size = self.gui_size();
+         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
+             [r.config.width as i32, r.config.height as i32]
+@@ -364,6 +374,12 @@ impl Game<'_> {
+         self.handle_option_events(events)
+     }
+     pub(super) fn options_key(&mut self, key: KeyCode, text: Option<&str>) -> Result<()> {
++        if self.kirana_video_shown() {
++            return match key {
++                KeyCode::Escape => self.kirana_video_close(),
++                _ => Ok(()),
++            };
++        }
+         let size = self.gui_size();
+         let shift = self.has_shift_down();
+         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
+@@ -387,6 +403,10 @@ impl Game<'_> {
+             .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
+     }
+     pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
++        if self.kirana_video_shown() {
++            self.kirana_video_scroll(amount);
++            return Ok(());
++        }
+         if self.pad_stick_scroll() {
+             let size = self.gui_size();
+             self.ui
+diff --git a/crates/horizon-client/src/ui_theme.rs b/crates/horizon-client/src/ui_theme.rs
+index b0cabdf..1aba417 100644
+--- a/crates/horizon-client/src/ui_theme.rs
++++ b/crates/horizon-client/src/ui_theme.rs
+@@ -111,7 +111,7 @@ pub(crate) fn radius_plate() -> f32 {
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-pub(crate) enum Face {
++pub enum Face {
+     Regular,
+     Medium,
+     /// The wordmark and page titles (the design system's 500).
+@@ -493,7 +493,7 @@ impl<'a> Ui<'a> {
+         }
+     }
+     /// A filled rectangle with rounded corners.
+-    pub(crate) fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
++    pub fn rounded(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+         if color >> 24 == 0 {
+             return;
+         }
+@@ -518,7 +518,7 @@ impl<'a> Ui<'a> {
+         self.corners(x0, y0, x1, y1, r, false, color);
+     }
+     /// A 1px rounded border.
+-    pub(crate) fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
++    pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+         if color >> 24 == 0 {
+             return;
+         }
+@@ -646,7 +646,7 @@ impl<'a> Ui<'a> {
+     /// scales only, so a proportional shrink can round back to the same width: it takes the
+     /// largest whole scale that fits, and never goes below the font's own pixels (text wider
+     /// than `room` even then keeps that size).
+-    pub(crate) fn fit(&self, face: Face, size: f32, text: &str, room: f32) -> f32 {
++    pub fn fit(&self, face: Face, size: f32, text: &str, room: f32) -> f32 {
+         let wide = self.measure(face, size, text);
+         if wide <= room || wide <= 0.0 {
+             return size;
+@@ -668,7 +668,7 @@ impl<'a> Ui<'a> {
+         fit
+     }
+     /// The advance of `text` in dp.
+-    pub(crate) fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
++    pub fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
+         let px = (size * self.density * 4.0).round() / 4.0;
+         Self::layout(
+             self.atlas,
+@@ -684,7 +684,7 @@ impl<'a> Ui<'a> {
+     /// Draw a line of text in a `line`-tall box whose top is `y` (the
+     /// launcher's line heights: about 1.45 × size for the interface);
+     /// returns its width in dp.
+-    pub(crate) fn text_line(
++    pub fn text_line(
+         &mut self,
+         face: Face,
+         size: f32,
+@@ -714,7 +714,7 @@ impl<'a> Ui<'a> {
+         width / self.density
+     }
+     /// Text in a `1.45 × size` line box whose top is `y`.
+-    pub(crate) fn text(
++    pub fn text(
+         &mut self,
+         face: Face,
+         size: f32,
+@@ -725,7 +725,7 @@ impl<'a> Ui<'a> {
+     ) -> f32 {
+         self.text_line(face, size, (size * 1.45).round(), x, y, color, text)
+     }
+-    pub(crate) fn text_centered(
++    pub fn text_centered(
+         &mut self,
+         face: Face,
+         size: f32,
+-- 
+2.56.1
+

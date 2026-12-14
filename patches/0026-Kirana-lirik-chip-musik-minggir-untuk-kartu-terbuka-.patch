@@ -1,0 +1,99 @@
+From 4f55370b1a101ad6403d16ca43422f6cdcc28861 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:43:48 +0700
+Subject: [PATCH] Kirana: lirik & chip musik minggir untuk kartu terbuka walau
+ sudah dipindah di editor HUD
+
+---
+ .../src/game/interface/kirana_hud.rs              | 15 +++++++++++++--
+ .../src/game/interface/kirana_music.rs            | 14 +++++++++++---
+ 2 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 23122b9..8e936d7 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -135,6 +135,9 @@ pub(super) struct SysCache {
+ #[derive(Default)]
+ pub(super) struct KiranaHud {
+     pub(super) sys: SysCache,
++    /// A layer's own motion this frame, in GUI pixels, added after the player's placement (the
++    /// music row's chips and lyric stepping aside for the open card).
++    offsets: Vec<(&'static str, [f32; 2])>,
+     pub(super) map: MapState,
+     loaded: bool,
+     places: Vec<(String, Place)>,
+@@ -201,6 +204,12 @@ impl KiranaHud {
+         self.load();
+         MOVABLE.iter().map(|(id, _)| ((*id).to_owned(), self.peek(id).scale.to_string())).collect()
+     }
++    pub(super) fn set_offset(&mut self, id: &'static str, by: [f32; 2]) {
++        match self.offsets.iter_mut().find(|(k, _)| *k == id) {
++            Some(e) => e.1 = by,
++            None => self.offsets.push((id, by)),
++        }
++    }
+     /// The info line is off when `kirana.txt` says `info:false`.
+     pub(super) fn info_off(&self) -> bool {
+         std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).is_ok_and(|t| t.lines().any(|l| l.trim() == "info:false"))
+@@ -486,8 +495,10 @@ impl Game<'_> {
+         let rect = [x0, y0, x1 - x0, y1 - y0];
+         let place = self.kirana_hud.get(id);
+         let screen = (batch.width, batch.height);
+-        let (from, to, s) = KiranaHud::transform(place, rect, screen);
+-        if place != Place::default() {
++        let (from, mut to, s) = KiranaHud::transform(place, rect, screen);
++        let by = self.kirana_hud.offsets.iter().find(|(k, _)| *k == id).map_or([0.0, 0.0], |(_, o)| *o);
++        to = [to[0] + by[0], to[1] + by[1]];
++        if place != Place::default() || by != [0.0, 0.0] {
+             batch.place_since(start, from, to, s);
+         }
+         let moved = [to[0], to[1], rect[2] * s, rect[3] * s];
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 0353382..cf2db19 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -616,6 +616,14 @@ impl Game<'_> {
+         };
+         let ga = super::kirana_hud::glass_alpha();
+         let mut covers: Vec<[f32; 4]> = Vec::new();
++        // the chips and a lyric of its own step aside for the open card
++        let side = (CARD_W - PILL_W) / 2.0 * open_e * to_gui;
++        match part {
++            Part::Clock => self.kirana_hud.set_offset(super::kirana_hud::JAM, [-side, 0.0]),
++            Part::Stat => self.kirana_hud.set_offset(super::kirana_hud::STAT, [side, 0.0]),
++            Part::Lyric => self.kirana_hud.set_offset(super::kirana_hud::LIRIK, [0.0, (CARD_H - PILL_H) * open_e * to_gui]),
++            _ => {}
++        }
+         let (px, py) = (((ui.w - PILL_W) / 2.0).round(), 18.0f32);
+         let glass = |ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, glow: u32| {
+             ui.rounded(x - 3.0, y - 3.0, w + 6.0, h + 6.0, r + 3.0, col(glow, 0.10));
+@@ -631,14 +639,14 @@ impl Game<'_> {
+                 use chrono::Timelike;
+                 let now_t = chrono::Local::now();
+                 let text = format!("{:02}:{:02}", now_t.hour(), now_t.minute());
+-                let (x, y) = (px - GAP - CLOCK_W - (CARD_W - PILL_W) / 2.0 * open_e, py + (PILL_H - CHIP_H) / 2.0);
++                let (x, y) = (px - GAP - CLOCK_W, py + (PILL_H - CHIP_H) / 2.0);
+                 glass(&mut ui, x, y, CLOCK_W, CHIP_H, CHIP_H / 2.0, accent);
+                 let w = ui.measure(Face::SemiBold, 13.0, &text);
+                 ui.text(Face::SemiBold, 13.0, x + (CLOCK_W - w) / 2.0, y + (CHIP_H - 13.0 * 1.45) / 2.0, col(CREAM, 0.95), &text);
+             }
+             // ping and FPS, right of the bar
+             Part::Stat => {
+-                let (x, y) = (px + PILL_W + GAP + (CARD_W - PILL_W) / 2.0 * open_e, py + (PILL_H - CHIP_H) / 2.0);
++                let (x, y) = (px + PILL_W + GAP, py + (PILL_H - CHIP_H) / 2.0);
+                 glass(&mut ui, x, y, STAT_W, CHIP_H, CHIP_H / 2.0, accent);
+                 let dot = match sys_ping {
+                     Some(ms) if ms < 80 => 0x9cc59a,
+@@ -811,7 +819,7 @@ impl Game<'_> {
+             }
+             Part::Lyric => {
+                 if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
+-                    let ly = py + PILL_H + GAP + (CARD_H - PILL_H) * open_e;
++                    let ly = py + PILL_H + GAP;
+                     lyric_card(&mut ui, &mut self.kirana_music.line, &lines, now, px, ly, PILL_W, three, accent, ga);
+                 }
+             }
+-- 
+2.56.1
+

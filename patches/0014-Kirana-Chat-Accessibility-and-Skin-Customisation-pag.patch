@@ -1,0 +1,126 @@
+From 9aaec340bd325194b8139003d7b9e40de5576093 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 21:03:04 +0700
+Subject: [PATCH 14/14] Kirana: Chat, Accessibility and Skin Customisation
+ pages in Kirana's look (the narrator switches as the options screen's button
+ does)
+
+---
+ .../src/game/interface/kirana_settings.rs     | 83 ++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 6bb5fdf..3df7e1d 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -246,10 +246,84 @@ const SOUND_ROWS: &[Row] = &[
+     Row { section: Some("LAINNYA"), key: "showSubtitles", label: "Subtitle suara", hint: "tulisan untuk setiap suara di sekitar", default: "false", control: Control::Toggle },
+ ];
+ 
++fn pct(v: f64) -> String {
++    format!("{:.0}%", v * 100.0)
++}
++fn seconds(v: f64) -> String {
++    if v <= 0.0 { "langsung".into() } else { format!("{v:.1} dtk") }
++}
++macro_rules! unit {
++    ($sec:expr, $key:expr, $label:expr, $hint:expr, $def:expr) => {
++        Row { section: $sec, key: $key, label: $label, hint: $hint, default: $def, control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: pct } }
++    };
++}
++macro_rules! toggle {
++    ($sec:expr, $key:expr, $label:expr, $hint:expr, $def:expr) => {
++        Row { section: $sec, key: $key, label: $label, hint: $hint, default: $def, control: Control::Toggle }
++    };
++}
++
++/// "Obrolan": what chat shows and how it looks.
++const CHAT_ROWS: &[Row] = &[
++    Row { section: Some("CHAT"), key: "chatVisibility", label: "Chat tampil", hint: "", default: "0", control: Control::Choice(&[("0", "Semua"), ("1", "Perintah saja"), ("2", "Disembunyikan")]) },
++    toggle!(None, "chatColors", "Warna di chat", "", "true"),
++    toggle!(None, "chatLinks", "Tautan bisa diklik", "", "true"),
++    toggle!(None, "chatLinksPrompt", "Tanya sebelum buka tautan", "", "true"),
++    toggle!(None, "autoSuggestions", "Saran perintah", "muncul saat mengetik /", "true"),
++    toggle!(None, "hideMatchedNames", "Sembunyikan nama yang cocok", "", "true"),
++    toggle!(None, "onlyShowSecureChat", "Hanya chat yang terverifikasi", "", "false"),
++    toggle!(None, "saveChatDrafts", "Simpan draf chat", "", "false"),
++    Row { section: Some("TAMPILAN"), key: "chatScale", label: "Ukuran tulisan", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: pct } },
++    unit!(None, "chatWidth", "Lebar", "", "1.0"),
++    unit!(None, "chatHeightFocused", "Tinggi saat terbuka", "", "1.0"),
++    unit!(None, "chatHeightUnfocused", "Tinggi saat tertutup", "", "0.4375"),
++    unit!(None, "chatOpacity", "Kejelasan tulisan", "", "1.0"),
++    unit!(None, "textBackgroundOpacity", "Latar tulisan", "", "0.5"),
++    unit!(None, "chatLineSpacing", "Jarak antar baris", "", "0.0"),
++    Row { section: None, key: "chatDelay", label: "Jeda pesan", hint: "pesan muncul satu per satu", default: "0.0", control: Control::Float { min: 0.0, max: 6.0, step: 0.1, show: seconds } },
++];
++
++/// "Aksesibilitas": the narrator, contrast and the effects that can bother eyes.
++const ACCESS_ROWS: &[Row] = &[
++    Row { section: Some("BACA & DENGAR"), key: "narrator", label: "Narator", hint: "membacakan layar", default: "0", control: Control::Choice(&[("0", "Mati"), ("1", "Semua"), ("2", "Chat"), ("3", "Sistem")]) },
++    toggle!(None, "showSubtitles", "Subtitle suara", "tulisan untuk setiap suara", "false"),
++    toggle!(None, "highContrast", "Kontras tinggi", "", "false"),
++    toggle!(None, "highContrastBlockOutline", "Garis blok tebal", "", "false"),
++    toggle!(None, "backgroundForChatOnly", "Latar hanya untuk chat", "", "true"),
++    unit!(None, "textBackgroundOpacity", "Latar tulisan", "", "0.5"),
++    Row { section: None, key: "notificationDisplayTime", label: "Lama notifikasi", hint: "", default: "1.0", control: Control::Float { min: 0.5, max: 10.0, step: 0.1, show: |v| format!("{v:.1}x") } },
++    Row { section: Some("EFEK LAYAR"), key: "screenEffectScale", label: "Efek distorsi", hint: "mual & portal", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
++    unit!(None, "fovEffectScale", "Efek FOV", "saat lari, terbang, ramuan", "1.0"),
++    unit!(None, "darknessEffectScale", "Efek kegelapan", "denyut warden", "1.0"),
++    unit!(None, "damageTiltStrength", "Kamera miring saat terluka", "", "1.0"),
++    unit!(None, "glintStrength", "Kilau enchant", "", "0.75"),
++    unit!(None, "glintSpeed", "Kecepatan kilau", "", "0.5"),
++    toggle!(None, "hideLightningFlashes", "Sembunyikan kilatan petir", "", "false"),
++    toggle!(None, "vignette", "Bayangan tepi layar", "", "true"),
++    Row { section: Some("GERAK"), key: "toggleSprint", label: "Lari: tekan sekali", hint: "mati = tahan tombol", default: "false", control: Control::Toggle },
++    toggle!(None, "toggleCrouch", "Jongkok: tekan sekali", "mati = tahan tombol", "false"),
++    toggle!(None, "autoJump", "Lompat otomatis", "", "false"),
++];
++
++/// "Penyesuaian rupa": the skin's outer layers and the main hand.
++const SKIN_ROWS: &[Row] = &[
++    Row { section: Some("LAPISAN SKIN"), key: "modelPart_hat", label: "Topi", hint: "lapisan kepala", default: "true", control: Control::Toggle },
++    toggle!(None, "modelPart_jacket", "Jaket", "", "true"),
++    toggle!(None, "modelPart_left_sleeve", "Lengan kiri", "", "true"),
++    toggle!(None, "modelPart_right_sleeve", "Lengan kanan", "", "true"),
++    toggle!(None, "modelPart_left_pants_leg", "Celana kiri", "", "true"),
++    toggle!(None, "modelPart_right_pants_leg", "Celana kanan", "", "true"),
++    toggle!(None, "modelPart_cape", "Jubah", "", "true"),
++    Row { section: Some("TANGAN"), key: "mainHand", label: "Tangan utama", hint: "", default: "right", control: Control::Choice(&[("left", "Kiri"), ("right", "Kanan")]) },
++];
++
+ /// The pages Kirana draws itself: Video Settings and Music & Sound.
+ fn page_rows(page: Page) -> (&'static str, &'static str, &'static [Row], bool) {
+     match page {
+         Page::Sound => ("Musik & suara", "berlaku langsung · tersimpan otomatis", SOUND_ROWS, false),
++        Page::Chat => ("Obrolan", "berlaku langsung · tersimpan otomatis", CHAT_ROWS, false),
++        Page::Accessibility => ("Aksesibilitas", "berlaku langsung · tersimpan otomatis", ACCESS_ROWS, false),
++        Page::Skin => ("Penyesuaian rupa", "yang dilihat pemain lain · berlaku langsung", SKIN_ROWS, false),
+         _ => ("Pengaturan video", "berlaku langsung · tersimpan otomatis · sama dengan launcher Kirana", ROWS, true),
+     }
+ }
+@@ -435,7 +509,7 @@ impl Game<'_> {
+     /// Whether one of Kirana's pages stands in for the options page shown now (Video Settings,
+     /// Music & Sound).
+     pub(super) fn kirana_video_shown(&self) -> bool {
+-        horizon_client::level_loading::kirana_mode() && matches!(self.ui.options.page(), Page::Graphics | Page::Sound)
++        horizon_client::level_loading::kirana_mode() && matches!(self.ui.options.page(), Page::Graphics | Page::Sound | Page::Chat | Page::Accessibility | Page::Skin)
+     }
+ 
+     /// The rows of the Kirana page shown now.
+@@ -465,7 +539,12 @@ impl Game<'_> {
+         } else {
+             self.settings = self.settings.with_option(key, value)?;
+         }
+-        self.handle_option_events(vec![if save { Event::Changed } else { Event::SliderDrag }])
++        let mut events = vec![if save { Event::Changed } else { Event::SliderDrag }];
++        // the narrator starts or stops as the options screen's button does it
++        if key == "narrator" {
++            events.push(Event::Narrator);
++        }
++        self.handle_option_events(events)
+     }
+ 
+     /// A row of the profile set changed by hand: Auto stops, the profile shows Kustom.
+-- 
+2.56.1
+

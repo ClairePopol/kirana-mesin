@@ -1,0 +1,224 @@
+From 8f88c9c6aaaa3d69fd438efa415763da9bc74dab Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:16:50 +0700
+Subject: [PATCH 21/21] Kirana: lirik menyatu/terpisah, armor di samping
+ hotbar, Alt+Spasi membebaskan mouse
+
+---
+ crates/horizon-client/src/game.rs             |  4 +-
+ .../horizon-client/src/game/entities/pvp.rs   |  7 +++-
+ .../src/game/interface/kirana_hud.rs          |  9 ++++-
+ .../src/game/interface/kirana_music.rs        | 39 +++++++++++++++++--
+ .../src/game/interface/kirana_pause.rs        |  2 +-
+ .../src/game/interface/kirana_settings.rs     |  1 +
+ 6 files changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 0abd978..9ff7712 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5644,7 +5644,7 @@ impl Game<'_> {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+             }
+             if self.screen != Screen::Paused {
+-                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
++                self.draw_kirana_music_layers(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+@@ -10762,7 +10762,7 @@ impl Game<'_> {
+                     // Kirana's music buttons answer while the mouse is free
+                     if pressed
+                         && button == MouseButton::Left
+-                        && matches!(self.screen, Screen::Chat | Screen::Paused)
++                        && (matches!(self.screen, Screen::Chat | Screen::Paused) || (self.screen == Screen::Playing && !self.captured))
+                         && self.kirana_music_click()
+                     {
+                         return Ok(());
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index 7fe6323..1f7202e 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -654,7 +654,12 @@ impl Game<'_> {
+                 }
+                 true => continue,
+             };
+-            let place = layout.get(id);
++            let mut place = layout.get(id);
++            if id == W::Armour && place.at.is_none() && horizon_client::level_loading::kirana_mode() {
++                // beside the hotbar, on its right
++                let s = f32::from(place.scale) / 100.0;
++                place.at = Some(pvp_hud::to_fractions((screen.0 / 2.0 + 98.0, screen.1 - size.1 * s - 3.0), (size.0 * s, size.1 * s), screen));
++            }
+             if let Some(rect) = self.widget_rect(corners, place, corner, size, screen) {
+                 self.paint_widget(batch, rect, lines, size, &style);
+                 boxes.push((id, rect));
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index a648aff..ad9c078 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 16] = [
++pub(super) const MOVABLE: [(&str, &str); 17] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -29,7 +29,9 @@ pub(super) const MOVABLE: [(&str, &str); 16] = [
+     ("minecraft:tab_list", "Daftar pemain"),
+     (MUSIC, "Musik & lirik"),
+     (INFO, "Info posisi"),
++    (LIRIK, "Lirik"),
+ ];
++pub(super) const LIRIK: &str = "kirana:lirik";
+ pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
+ 
+@@ -53,6 +55,11 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         "minecraft:crosshair" => [mid - 8.0, (h / 2.0) - 8.0, 15.0, 15.0],
+         "minecraft:tab_list" => [mid - 80.0, 10.0, 160.0, 60.0],
+         MUSIC => super::kirana_music::default_rect((w, h)),
++        LIRIK => {
++            let r = super::kirana_music::default_rect((w, h));
++            let k = r[2] / 400.0;
++            [r[0], r[1] + 82.0 * k, r[2], 92.0 * k]
++        }
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 8c6be4a..194c596 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -37,6 +37,14 @@ fn col(rgb: u32, alpha: f32) -> u32 {
+     hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
+ }
+ 
++/// Which part of the music widget a layer draws.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Part {
++    Both,
++    Bar,
++    Lyric,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub(super) enum Control {
+     Previous,
+@@ -87,6 +95,8 @@ pub(super) struct KiranaMusic {
+     pub(super) settings_read: bool,
+     pub(super) on: bool,
+     pub(super) lyrics: bool,
++    /// The lyric is its own layer, placed apart from the bar (`lirikGaya:terpisah`).
++    pub(super) separate: bool,
+     /// Lyric lines shown: 1 (the one sung) or 3 (with the one before and after).
+     pub(super) lines: u8,
+     pub(super) times: bool,
+@@ -108,6 +118,7 @@ impl KiranaMusic {
+         self.lyrics = get("lirik").is_none_or(|v| v != "false");
+         self.keys = get("musikPintas").unwrap_or_else(|| "alt".into());
+         self.lines = if get("lirikBaris").is_some_and(|v| v == "1") { 1 } else { 3 };
++        self.separate = get("lirikGaya").is_some_and(|v| v == "terpisah");
+         self.times = get("musikWaktu").is_none_or(|v| v != "false");
+     }
+ 
+@@ -117,6 +128,7 @@ impl KiranaMusic {
+             "musik" => self.on = value != "false",
+             "lirik" => self.lyrics = value != "false",
+             "musikPintas" => self.keys = value.to_owned(),
++            "lirikGaya" => self.separate = value == "terpisah",
+             "lirikBaris" => self.lines = if value == "1" { 1 } else { 3 },
+             "musikWaktu" => self.times = value != "false",
+             _ => {}
+@@ -378,7 +390,17 @@ pub(super) fn default_rect((w, h): (f32, f32)) -> [f32; 4] {
+ 
+ impl Game<'_> {
+     /// The music bar and lyric, when something plays (or its stand-in in the HUD editor).
+-    pub(super) fn draw_kirana_music(&mut self, batch: &mut HudBatch) {
++    pub(super) fn draw_kirana_music_layers(&mut self, batch: &mut HudBatch) {
++        self.kirana_music.read_settings();
++        if self.kirana_music.separate {
++            self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Bar));
++            self.kirana_layer(super::kirana_hud::LIRIK, batch, |g, b| g.draw_kirana_music(b, Part::Lyric));
++        } else {
++            self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Both));
++        }
++    }
++
++    fn draw_kirana_music(&mut self, batch: &mut HudBatch, part: Part) {
+         if !horizon_client::level_loading::kirana_mode() {
+             return;
+         }
+@@ -402,12 +424,15 @@ impl Game<'_> {
+         let [gx, gy, _, _] = default_rect((ui.w * to_gui, ui.h * to_gui));
+         let (x, y) = (gx / to_gui, gy / to_gui);
+         let t = self.kirana_music_clock();
+-        let free = self.screen != super::Screen::Playing;
++        let free = self.screen != super::Screen::Playing || !self.captured;
+         let cursor = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor).map(|(cx, cy)| (cx / to_gui, cy / to_gui));
+         let hits = &mut self.kirana_music.hits;
+-        hits.clear();
++        if part != Part::Lyric {
++            hits.clear();
++        }
+ 
+         let accent = accent_of(&song.title, &song.artist);
++        if part != Part::Lyric {
+         // the bar: glass with the light on its top edge and a glow of the song's colour
+         ui.rounded(x - 3.0, y - 3.0, BAR_W + 6.0, BAR_H + 6.0, 27.0, col(accent, 0.10));
+         ui.rounded(x, y, BAR_W, BAR_H, 24.0, col(INK, 0.72 * super::kirana_hud::glass_alpha()));
+@@ -472,9 +497,11 @@ impl Game<'_> {
+             hits.push(([(bx - r) * to_gui, (cy - r) * to_gui, r * 2.0 * to_gui, r * 2.0 * to_gui], c));
+         }
+ 
++        }
+         // the lyrics: the line before and after faded, the one being sung large with its letters lighting up
+         let lines = song.lyrics.clone();
+         if self.kirana_music.lyrics
++            && part != Part::Bar
+             && let Some(lines) = lines.filter(|l| !l.is_empty())
+         {
+             let i = lines.iter().rposition(|(s, _)| *s <= now + 0.15);
+@@ -581,6 +608,12 @@ impl Game<'_> {
+         if !wanted {
+             return false;
+         }
++        if key == KeyCode::Space && self.screen == super::Screen::Playing {
++            // free the mouse to click the music bar, again to take it back
++            let take = !self.captured;
++            self.capture(take);
++            return true;
++        }
+         let c = match key {
+             KeyCode::ArrowLeft => Control::Previous,
+             KeyCode::ArrowDown => Control::PlayPause,
+diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
+index b1ed61f..fceb4ee 100644
+--- a/crates/horizon-client/src/game/interface/kirana_pause.rs
++++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
+@@ -186,7 +186,7 @@ impl Game<'_> {
+             horizon_client::widgets::record(label, [x * to_gui, y * to_gui, w * to_gui, h * to_gui], *active);
+         }
+         // the music bar over the blur, sharp and clickable while paused
+-        self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
++        self.draw_kirana_music_layers(batch);
+     }
+ 
+     /// A click on Kirana's pause menu: the button under the pointer, as vanilla's would.
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 0bd5b62..60cd607 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -335,6 +335,7 @@ const HUD_ROWS: &[Row] = &[
+     Row { section: Some("POSISI"), key: "aksi:hudEditor", label: "Atur posisi HUD", hint: "seret hotbar, scoreboard, chat, bar bos, musik… ke mana saja", default: "", control: Control::Action("Atur") },
+     Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "false", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
++    Row { section: None, key: "kirana:lirikGaya", label: "Letak lirik", hint: "menyatu dengan bar musik, atau terpisah (dipindah sendiri di editor HUD)", default: "menyatu", control: Control::Choice(&[("menyatu", "Menyatu"), ("terpisah", "Terpisah")]) },
+     Row { section: None, key: "kirana:lirikBaris", label: "Baris lirik", hint: "satu baris saja, atau tiga dengan baris sebelum & sesudahnya", default: "3", control: Control::Choice(&[("1", "1 baris"), ("3", "3 baris")]) },
+     Row { section: None, key: "kirana:musikWaktu", label: "Waktu lagu", hint: "menit berjalan dan durasi di bawah bar", default: "true", control: Control::Toggle },
+     Row {
+-- 
+2.56.1
+

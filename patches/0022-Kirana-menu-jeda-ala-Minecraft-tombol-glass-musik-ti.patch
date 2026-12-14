@@ -1,0 +1,91 @@
+From 892385892cebd37bf0782af0486ce038de3e5b2e Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:41:36 +0700
+Subject: [PATCH 22/23] Kirana: menu jeda ala Minecraft (tombol glass), musik
+ tidak tembus layar menu, tombol ukuran editor HUD tidak hilang
+
+---
+ crates/horizon-client/src/game.rs                      |  2 +-
+ crates/horizon-client/src/game/interface/hud_editor.rs | 10 ++++++++--
+ crates/horizon-client/src/game/interface/screens.rs    | 10 +++-------
+ 3 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 9ff7712..9a2a0af 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5643,7 +5643,7 @@ impl Game<'_> {
+             if self.screen == Screen::Playing {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+             }
+-            if self.screen != Screen::Paused {
++            if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
+index a9f8b04..7785d2c 100644
+--- a/crates/horizon-client/src/game/interface/hud_editor.rs
++++ b/crates/horizon-client/src/game/interface/hud_editor.rs
+@@ -39,6 +39,8 @@ pub(super) struct HudEditor {
+     /// The size buttons drawn under the frame in use: `[x, y, w, h]` in dp, the item, and the
+     /// step in percent (−10 / +10).
+     size_hits: Vec<([f32; 4], Item, i32)>,
++    /// The last frame in use and when: its size buttons stay while the cursor travels to them.
++    sticky: Option<(Item, std::time::Instant)>,
+ }
+ 
+ /// The style buttons, two to a row, then Reset and Done.
+@@ -241,7 +243,11 @@ impl Game<'_> {
+             let (cx, cy) = (self.cursor.0 * e.dp.2, self.cursor.1 * e.dp.2);
+             e.size_hits.iter().find(|([x, y, w, h], ..)| cx >= *x && cx < x + w && cy >= *y && cy < y + h).map(|(_, i, _)| *i)
+         });
+-        let hot = held.or(on_buttons).or(self.item_under_cursor().map(|(id, _)| id));
++        let under = held.or(on_buttons).or(self.item_under_cursor().map(|(id, _)| id));
++        let hot = under.or(self.pvp.editor.as_ref().and_then(|e| e.sticky).filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(i, _)| i));
++        if let (Some(item), Some(e)) = (under, self.pvp.editor.as_mut()) {
++            e.sticky = Some((item, std::time::Instant::now()));
++        }
+         let guides = self.pvp.editor.as_ref().map_or((None, None), |e| e.guides);
+         let hot_scale = hot.map(|i| match i {
+             Item::Pvp(id) => self.settings.extras.pvp.layout.get(id).scale,
+@@ -290,7 +296,7 @@ impl Game<'_> {
+             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+             let (pw, ph) = (112.0, 30.0);
+             let px = (x + w / 2.0 - pw / 2.0).clamp(4.0, (ui.w - pw - 4.0).max(4.0));
+-            let py = if y + h + ph + 10.0 < ui.h { y + h + 8.0 } else { (y - ph - 8.0).max(4.0) };
++            let py = if y + h + ph + 10.0 < ui.h { y + h + 3.0 } else { (y - ph - 8.0).max(4.0) };
+             ui.rounded(px, py, pw, ph, ph / 2.0, c(0x16131c, 0.92));
+             ui.border(px, py, pw, ph, ph / 2.0, c(0xffffff, 0.2));
+             let label = format!("{scale}%");
+diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
+index 6660529..5991f59 100644
+--- a/crates/horizon-client/src/game/interface/screens.rs
++++ b/crates/horizon-client/src/game/interface/screens.rs
+@@ -426,10 +426,9 @@ impl Game<'_> {
+         }
+     }
+     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
+-        // Kirana: its own pause menu, the same buttons in its look (`kirana_pause`)
+-        if kirana_mode() {
+-            return self.draw_kirana_pause(batch);
+-        }
++        self.draw_pause_menu_plain(batch);
++    }
++    fn draw_pause_menu_plain(&mut self, batch: &mut HudBatch) {
+         let friends = self.friends_shown();
+         let reporting = self.player_reporting_active();
+         let atlas = &self.gui.atlas;
+@@ -642,9 +641,6 @@ impl Game<'_> {
+             .chain(added)
+     }
+     pub(super) fn pause_click(&mut self) -> Result<()> {
+-        if kirana_mode() {
+-            return self.kirana_pause_click();
+-        }
+         let (w, h) = {
+             let size = self
+                 .renderer
+-- 
+2.56.1
+

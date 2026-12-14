@@ -1,0 +1,161 @@
+From d2eac1d761ebfee2205457392a2bc5d303592a80 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:38:06 +0700
+Subject: [PATCH 12/14] Kirana: Auto holds 60 FPS on its own; the settings page
+ has a simple view (the settings most players change) and every setting one
+ click away (kirana.txt settingsAll), shared with the launcher
+
+---
+ crates/horizon-client/src/game.rs             |  5 +-
+ .../src/game/interface/kirana_settings.rs     | 71 +++++++++++++++----
+ 2 files changed, 61 insertions(+), 15 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 02f97f3..d30cbfa 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -11355,10 +11355,11 @@ impl Game<'_> {
+                                     r,
+                                     (ms(cpu), ms(elapsed)),
+                                 );
+-                                // Kirana: Auto far detail judges the frame's work, not its waits.
++                                // Kirana: Auto far detail judges the frame's work, not its waits, and
++                                // holds 60 FPS on its own (not tied to the frame-rate limit).
+                                 if settled && let Some(lod) = self.lod.as_mut() {
+                                     let work = r.gpu_times.last().map_or(ms(elapsed), |&gpu| gpu.max(ms(cpu)));
+-                                    lod.kirana_auto_observe(work, self.settings.horizon.target_fps);
++                                    lod.kirana_auto_observe(work, 60);
+                                 }
+                             }
+                             self.frame_stats.record_cpu(ms(cpu));
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 904f328..a6008f0 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -82,15 +82,7 @@ const ON_OFF_AUTO: &[(&str, &str)] = &[("auto", "Auto"), ("true", "Nyala"), ("fa
+ const CULLING: &[(&str, &str)] = &[("off", "Mati"), ("sync", "Sinkron"), ("async", "Paralel")];
+ 
+ const ROWS: &[Row] = &[
+-    Row { section: Some("GRAFIS"), key: "kirana:profile", label: "Profil grafis", hint: "auto = ikut PC-mu", default: "", control: Control::Profile },
+-    Row {
+-        section: None,
+-        key: "gfx:targetFps",
+-        label: "Target FPS",
+-        hint: "dikejar Auto dan resolusi dinamis",
+-        default: "60",
+-        control: Control::Steps(&[30, 45, 60, 75, 90, 120, 144, 165, 240], |n| format!("{n} FPS")),
+-    },
++    Row { section: Some("GRAFIS"), key: "kirana:profile", label: "Profil grafis", hint: "auto = detail ikut PC-mu, jaga 60 FPS", default: "", control: Control::Profile },
+     Row { section: None, key: "renderDistance", label: "Detail penuh", hint: "blok asli di sekitarmu · 12 sudah cukup", default: "12", control: Control::Int { min: 2, max: 128, step: 1, show: chunks } },
+     Row { section: None, key: "simulationDistance", label: "Jarak simulasi", hint: "sejauh ini mob, tanaman, redstone bergerak", default: "12", control: Control::Int { min: 5, max: 32, step: 1, show: chunks } },
+     Row {
+@@ -189,7 +181,7 @@ const ROWS: &[Row] = &[
+     },
+     Row { section: None, key: "gfx:framePacing", label: "Ritme frame", hint: "presisi = lebih rata, sedikit lebih boros", default: "efficient", control: Control::Choice(&[("efficient", "Hemat"), ("precise", "Presisi")]) },
+     Row { section: None, key: "gfx:resolutionScale", label: "Resolusi dunia", hint: "di bawah 100% = lebih ringan", default: "100", control: Control::Int { min: 50, max: 200, step: 5, show: |n| format!("{n}%") } },
+-    Row { section: None, key: "gfx:dynamicResolution", label: "Resolusi dinamis", hint: "turun sampai resolusi di atas saat berat", default: "false", control: Control::Toggle },
++    Row { section: None, key: "gfx:dynamicResolution", label: "Resolusi dinamis", hint: "turun saat berat, naik lagi saat ringan", default: "false", control: Control::Toggle },
+     Row {
+         section: None,
+         key: "gfx:upscaling",
+@@ -229,6 +221,8 @@ enum Hit {
+     Toggle(usize),
+     /// A row's slider and its track (x, width) in dp.
+     Slider(usize, [f32; 2]),
++    /// Every setting (true) or the simple view.
++    Mode(bool),
+ }
+ 
+ /// The screen's state between frames: scroll, the places it drew (clicks are tested against the
+@@ -297,6 +291,38 @@ impl Values {
+     }
+ }
+ 
++/// The rows of the simple view (the launcher's `ESSENTIAL`): what most players change. "Lengkap"
++/// (kirana.txt `settingsAll:true`) shows every row.
++const ESSENTIAL: &[&str] = &[
++    "kirana:profile",
++    "renderDistance",
++    "graphicsPreset",
++    "gfx:lodDistance",
++    "gfx:farDetail",
++    "kirana:farSmart",
++    "gamma",
++    "fov",
++    "guiScale",
++    "maxFps",
++    "enableVsync",
++];
++
++/// The rows shown now, each with the section heading to draw above it (the first row shown of
++/// its section carries it).
++fn visible_rows(all: bool) -> Vec<(usize, &'static Row, Option<&'static str>)> {
++    let mut pending = None;
++    let mut out = Vec::new();
++    for (i, row) in ROWS.iter().enumerate() {
++        if row.section.is_some() {
++            pending = row.section;
++        }
++        if all || ESSENTIAL.contains(&row.key) {
++            out.push((i, row, pending.take()));
++        }
++    }
++    out
++}
++
+ /// Whether this computer has a graphics card of its own (the launcher's `has_discrete_gpu`).
+ fn discrete_gpu() -> bool {
+     let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return true };
+@@ -423,13 +449,15 @@ impl Game<'_> {
+ 
+         // the list first; the header and the foot are drawn over what scrolls past them
+         let list = [px + 12.0, py + LIST_TOP, PANEL_W - 24.0, ph - LIST_TOP - 12.0];
+-        let content: f32 = ROWS.iter().map(|r| ROW_H + if r.section.is_some() { SECTION_H } else { 0.0 }).sum();
++        let all = video.kirana_get("settingsAll") == Some("true");
++        let rows = visible_rows(all);
++        let content: f32 = rows.iter().map(|(_, _, section)| ROW_H + if section.is_some() { SECTION_H } else { 0.0 }).sum();
+         video.max_scroll = (content - list[3] + 8.0).max(0.0);
+         video.scroll = video.scroll.clamp(0.0, video.max_scroll);
+         let mut sections = Vec::new();
+         let mut y = list[1] - video.scroll;
+-        for (i, row) in ROWS.iter().enumerate() {
+-            if let Some(section) = row.section {
++        for &(i, row, section) in &rows {
++            if let Some(section) = section {
+                 sections.push((section, y + video.scroll - list[1]));
+                 if y + SECTION_H > list[1] && y + SECTION_H <= list[1] + list[3] {
+                     ui.text(Face::Mono, 10.0, list[0] + 14.0, y + SECTION_H - 22.0, col(GOLD, 1.0), section);
+@@ -483,6 +511,18 @@ impl Game<'_> {
+             ui.text_centered(Face::Medium, 11.0, tab[0] + w / 2.0, tab[1] + 5.0, if on { col(INK, 1.0) } else { col(CREAM, 0.8) }, &label);
+             video.hits.push((tab, Hit::Tab(*top)));
+         }
++        // Sederhana · Lengkap: the simple view or every setting
++        let mut x = px + PANEL_W - 26.0;
++        for (full, label) in [(true, "lengkap"), (false, "sederhana")] {
++            let w = ui.measure(Face::Medium, 11.0, label) + 20.0;
++            let chip = [x - w, py + 66.0, w, 26.0];
++            x = chip[0] - 4.0;
++            let on = all == full;
++            let over = inside(cursor, chip);
++            ui.rounded(chip[0], chip[1], chip[2], chip[3], 13.0, if on { col(CREAM, 0.92) } else { col(0xffffff, if over { 0.13 } else { 0.05 }) });
++            ui.text_centered(Face::Medium, 11.0, chip[0] + w / 2.0, chip[1] + 5.0, if on { col(INK, 1.0) } else { col(CREAM, 0.7) }, label);
++            video.hits.push((chip, Hit::Mode(full)));
++        }
+         // the list scrolls on: a soft edge at its foot
+         if video.scroll < video.max_scroll - 1.0 {
+             for k in 0..8 {
+@@ -531,6 +571,11 @@ impl Game<'_> {
+                 self.audio.play_button_click();
+                 self.kirana_chip(row, k)?;
+             }
++            Hit::Mode(full) => {
++                self.audio.play_button_click();
++                self.kirana_video.kirana_set("settingsAll", if full { "true" } else { "false" });
++                self.kirana_video.scroll = 0.0;
++            }
+             Hit::Slider(row, track) => {
+                 self.dragging = true;
+                 self.kirana_video.drag = Some((row, track));
+-- 
+2.56.1
+

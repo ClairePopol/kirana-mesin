@@ -1,0 +1,73 @@
+From 10a9cb3bf62011c421b8dfc20cec1914f798d31a Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:13:20 +0700
+Subject: [PATCH 02/14] Kirana: leaving a world or server closes the game and
+ returns to the launcher (KIRANA_LAUNCHER)
+
+---
+ crates/horizon-client/src/game/interface/screens.rs  | 12 ++++++++++++
+ .../horizon-client/src/game/world/world_session.rs   | 11 +++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
+index 8c12b2f..521b38f 100644
+--- a/crates/horizon-client/src/game/interface/screens.rs
++++ b/crates/horizon-client/src/game/interface/screens.rs
+@@ -203,6 +203,11 @@ fn pause_buttons(
+     v
+ }
+ 
++/// Started by the Kirana launcher (`KIRANA_LAUNCHER` set): leaving goes back to Kirana.
++fn kirana_mode() -> bool {
++    std::env::var_os("KIRANA_LAUNCHER").is_some()
++}
++
+ /// The icon row: report bugs, feedback, friends, player reporting.
+ /// `FRIENDS_ICON` (vanilla's `CommonButtons.friends`) opens Horizon's
+ /// Play with Friends; the first two open their link through
+@@ -458,6 +463,13 @@ impl Game<'_> {
+             };
+             let label = match (id, &additions) {
+                 (14, Some((label, _))) => label.clone(),
++                (2, _) if kirana_mode() => {
++                    Text::literal(if key == "menu.returnToMenu" {
++                        "Simpan & Kembali ke Kirana"
++                    } else {
++                        "Keluar & Kembali ke Kirana"
++                    })
++                }
+                 _ => Text::translate(key, &[]),
+             };
+             let agent_id = match key {
+diff --git a/crates/horizon-client/src/game/world/world_session.rs b/crates/horizon-client/src/game/world/world_session.rs
+index 89e49b2..a8c7373 100644
+--- a/crates/horizon-client/src/game/world/world_session.rs
++++ b/crates/horizon-client/src/game/world/world_session.rs
+@@ -292,6 +292,11 @@ impl Game<'_> {
+         self.spectated_effect_active = false;
+         // Mod screens' living scenes go with the world their entities were copied from.
+         self.live_scenes.get_mut().clear();
++        // Kirana starts the game straight into one world or server and has no title screen of its
++        // own: leaving saves (or disconnects) and closes the game, and Kirana's window comes back.
++        if kirana_mode() {
++            return self.begin_closing_save(true);
++        }
+         if self.external_server() {
+             return self.leave_server(None);
+         }
+@@ -299,6 +304,12 @@ impl Game<'_> {
+     }
+ }
+ 
++/// Started by the Kirana launcher (`KIRANA_LAUNCHER` set): no title screen, leaving closes the game.
++fn kirana_mode() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("KIRANA_LAUNCHER").is_some())
++}
++
+ /// Whether an open must refuse `saves/<folder>` because it must be an existing save and is not one: nothing
+ /// is read or written for it. A save is one the title's list recognizes (`is_save_folder`), so an empty
+ /// folder is not one either; a link out of `saves/` is left to Play's symlink alert, and a mod's request
+-- 
+2.56.1
+

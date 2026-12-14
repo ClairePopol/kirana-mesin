@@ -1,0 +1,230 @@
+From 74e4015fd226a900569fe036a71c687b65a29b9f Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 15:01:12 +0700
+Subject: [PATCH 10/14] Kirana: Auto far detail (KIRANA_FAR_AUTO): the far
+ terrain's detail follows the frame's work time toward targetFps, from half of
+ factor 1 up to the full factor, on top of the smart far detail (measured with
+ Bliss: target 144 took 75 to 93 FPS, target 30 climbed back to Ultra)
+
+---
+ crates/horizon-client-render/src/lod.rs | 150 +++++++++++++++++++++++-
+ crates/horizon-client/src/game.rs       |   5 +
+ 2 files changed, 154 insertions(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
+index 99b1974..b0d66b4 100644
+--- a/crates/horizon-client-render/src/lod.rs
++++ b/crates/horizon-client-render/src/lod.rs
+@@ -311,6 +311,84 @@ fn kirana_split_sixths(y: f64, previous: Option<i32>, factor: i64, smart: bool)
+     (six + i64::from(step) * (factor - 1), step)
+ }
+ 
++/// Kirana's Auto far detail (`KIRANA_FAR_AUTO`, the "Auto" graphics profile): the far terrain's
++/// detail follows the frame's work time toward the target frame rate (`targetFps`), a step at a
++/// time, on top of the smart far detail (the lower of the two wins).
++pub fn kirana_far_auto() -> bool {
++    static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *AUTO.get_or_init(|| std::env::var("KIRANA_FAR_AUTO").is_ok_and(|v| v.trim() == "1"))
++}
++/// Auto's lowest step: cells half again as wide as factor 1's (the plan of Reduced far detail),
++/// reached by replanning only: nothing sampled is thrown away.
++const AUTO_MIN: i32 = -3;
++/// Frames are judged by the median work time of this long a window.
++const AUTO_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
++/// After a step, the far terrain replans and resamples: give it this long before judging again.
++const AUTO_SETTLE: std::time::Duration = std::time::Duration::from_secs(4);
++/// A step up only where the frames use less than this share of the target's time, so the step
++/// up (each costs about a sixth of the factor's price) does not land over the target at once.
++const AUTO_RAISE: f32 = 0.7;
++/// A step that once ran over the target is not tried again for this long.
++const AUTO_BLOCK: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// The far-detail factor of a smart or Auto step, in `SMART_STEPS`ths: 0 is factor 1, a positive
++/// step a share of the way to the full factor, a negative one coarser than factor 1.
++fn kirana_step_sixths(step: i32, factor: i64) -> i64 {
++    let six = i64::from(SMART_STEPS);
++    if step >= 0 { six + i64::from(step.min(SMART_STEPS)) * (factor - 1) } else { (six + i64::from(step)).max(six / 2) }
++}
++
++/// Auto far detail's state: its step (`AUTO_MIN..=SMART_STEPS`) and the window being judged.
++struct FarAuto {
++    step: i32,
++    window: Vec<f32>,
++    since: std::time::Instant,
++    changed: std::time::Instant,
++    /// The step last found too slow, and when.
++    blocked: Option<(i32, std::time::Instant)>,
++}
++
++impl FarAuto {
++    fn new() -> Self {
++        let now = std::time::Instant::now();
++        Self { step: SMART_STEPS, window: Vec::with_capacity(512), since: now, changed: now, blocked: None }
++    }
++    /// One settled frame's work time (the busier of the render thread and the GPU), in ms, and the
++    /// smart far detail's step in force (`smart`: the lower of the two is drawn, so a step down
++    /// goes below it at once rather than through steps that change nothing). Returns the new step
++    /// when it moves.
++    fn observe(&mut self, work_ms: f32, target_fps: u32, smart: i32, now: std::time::Instant) -> Option<(i32, f32, f32)> {
++        if !work_ms.is_finite() || work_ms <= 0.0 {
++            return None;
++        }
++        self.window.push(work_ms);
++        if now.duration_since(self.since) < AUTO_WINDOW || self.window.len() < 20 {
++            return None;
++        }
++        let mid = self.window.len() / 2;
++        let median = *self.window.select_nth_unstable_by(mid, f32::total_cmp).1;
++        self.window.clear();
++        self.since = now;
++        if now.duration_since(self.changed) < AUTO_SETTLE {
++            return None;
++        }
++        let budget = 1000.0 / target_fps.max(1) as f32;
++        let blocked = |step: i32| self.blocked.is_some_and(|(b, at)| b == step && now.duration_since(at) < AUTO_BLOCK);
++        let drawn = self.step.min(smart);
++        let next = if median > budget && drawn > AUTO_MIN {
++            self.blocked = Some((drawn, now));
++            drawn - 1
++        } else if median < budget * AUTO_RAISE && self.step < SMART_STEPS && !blocked(self.step + 1) {
++            self.step + 1
++        } else {
++            return None;
++        };
++        self.step = next;
++        self.changed = now;
++        Some((next, median, budget))
++    }
++}
++
+ /// The coarsest tile level: `Plan` roots cover at most `MAX_CHUNKS` chunks
+ /// around (a level-22 tile is 67 million blocks wide: the whole world).
+ pub(crate) const MAX_LEVEL: u8 = 22;
+@@ -2928,6 +3006,8 @@ pub struct Lod {
+     area: Option<([i32; 2], i32, u32, i32, bool, Option<ZoomAim>, i64)>,
+     /// Kirana: the smart far detail's current step (`kirana_split_sixths`).
+     smart_step: Option<i32>,
++    /// Kirana: Auto far detail, when the Auto profile runs (`kirana_far_auto`).
++    kirana_auto: Option<FarAuto>,
+     plan: Plan,
+     /// Reduced far detail (`set_reduced_detail`).
+     reduced_detail: bool,
+@@ -3316,6 +3396,7 @@ impl Lod {
+             reselect: true,
+             area: None,
+             smart_step: None,
++            kirana_auto: kirana_far_auto().then(FarAuto::new),
+             reduced_detail: false,
+             plan: Plan::default(),
+             pending: FxHashSet::default(),
+@@ -4294,6 +4375,21 @@ impl Lod {
+         self.detail_request_pending = true;
+         self.shared.wake.notify_all();
+     }
++    /// Kirana's Auto far detail: one settled frame's work time in ms (the busier of the render
++    /// thread and the GPU, so a frame-rate cap's or VSync's wait does not count) against
++    /// `target_fps`. The next update replans when the step moves.
++    pub fn kirana_auto_observe(&mut self, work_ms: f32, target_fps: u32) {
++        let Some(auto) = self.kirana_auto.as_mut() else {
++            return;
++        };
++        let smart = self.smart_step.unwrap_or(SMART_STEPS);
++        if let Some((step, median, budget)) = auto.observe(work_ms, target_fps, smart, std::time::Instant::now()) {
++            log::info!(
++                "Kirana: Auto far detail step {step} (far factor {:.2}; frames {median:.1} ms, target {budget:.1} ms)",
++                kirana_step_sixths(step, kirana_far_split()) as f64 / f64::from(SMART_STEPS)
++            );
++        }
++    }
+     /// `aim` asks the tiles a zoomed view magnifies for finer detail
+     /// ([`ZoomAim`]); `None` plans exactly as before.
+     pub fn update(
+@@ -4308,9 +4404,12 @@ impl Lod {
+             (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
+                 * 32;
+         // Kirana: the far-detail factor for the camera's height (`kirana_split_sixths`).
+-        let (split_sixths, smart_step) =
++        let (mut split_sixths, smart_step) =
+             kirana_split_sixths(camera[1], self.smart_step, kirana_far_split(), kirana_far_smart());
+         self.smart_step = Some(smart_step);
++        if let Some(auto) = &self.kirana_auto {
++            split_sixths = split_sixths.min(kirana_step_sixths(auto.step, kirana_far_split()));
++        }
+         let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
+         // Replan at chunk boundaries, not on every camera movement.
+         // `ZoomAim` rounds its yaw, so a zoom held still keeps one area and the
+@@ -5367,6 +5466,55 @@ mod tests {
+         assert!(tiles(12) > tiles(6), "ultra plans no more tiles than factor 1");
+     }
+ 
++    /// Kirana's Auto far detail: frames over the target step the far detail down, frames well
++    /// under it step it back up after the settle time, a step that ran over is not retried at
++    /// once, and the steps map to factors from half of factor 1 up to the full factor.
++    #[test]
++    fn auto_far_detail_follows_the_frame_time() {
++        let start = std::time::Instant::now();
++        let at = |s: f32| start + std::time::Duration::from_secs_f32(s);
++        let mut auto = FarAuto::new();
++        auto.since = start;
++        auto.changed = start;
++        let feed = |auto: &mut FarAuto, from: f32, to: f32, ms: f32| {
++            let mut moved = None;
++            let mut t = from;
++            while t < to {
++                moved = auto.observe(ms, 60, SMART_STEPS, at(t)).map(|m| m.0).or(moved);
++                t += 0.02;
++            }
++            moved
++        };
++        // 25 ms frames against 16.7: down one step per judged window once settled
++        assert_eq!(feed(&mut auto, 0.0, 4.5, 25.0), Some(SMART_STEPS - 1));
++        assert_eq!(auto.step, SMART_STEPS - 1);
++        // 8 ms frames: room to spare, but the step that ran over waits out its block
++        assert_eq!(feed(&mut auto, 4.5, 30.0, 8.0), None);
++        assert_eq!(feed(&mut auto, 30.0, 70.0, 8.0), Some(SMART_STEPS));
++        // between the raise share and the target: stays
++        let mut steady = FarAuto::new();
++        steady.since = start;
++        steady.changed = start;
++        assert_eq!(feed(&mut steady, 0.0, 20.0, 14.0), None);
++
++        // with the smart far detail holding step 0 (the ground), a step down goes to -1 at once
++        let mut ground = FarAuto::new();
++        ground.since = start;
++        ground.changed = start;
++        let mut moved = None;
++        let mut t = 0.0;
++        while t < 4.5 {
++            moved = ground.observe(25.0, 60, 0, at(t)).map(|m| m.0).or(moved);
++            t += 0.02;
++        }
++        assert_eq!(moved, Some(-1));
++
++        assert_eq!(kirana_step_sixths(SMART_STEPS, 2), 12);
++        assert_eq!(kirana_step_sixths(0, 2), 6);
++        assert_eq!(kirana_step_sixths(AUTO_MIN, 2), 3);
++        assert_eq!(kirana_step_sixths(3, 1), 6);
++    }
++
+     /// A far column's surface comes from the finest tile sampled over it, its
+     /// water and biome with it; where that tile's cell is empty or there is no
+     /// finer tile, the coarser one answers, and nothing answers where no tile
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 44bd53e..71b8c3a 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -11353,6 +11353,11 @@ impl Game<'_> {
+                                     r,
+                                     (ms(cpu), ms(elapsed)),
+                                 );
++                                // Kirana: Auto far detail judges the frame's work, not its waits.
++                                if settled && let Some(lod) = self.lod.as_mut() {
++                                    let work = r.gpu_times.last().map_or(ms(elapsed), |&gpu| gpu.max(ms(cpu)));
++                                    lod.kirana_auto_observe(work, self.settings.horizon.target_fps);
++                                }
+                             }
+                             self.frame_stats.record_cpu(ms(cpu));
+                             let render = r.last_encode;
+-- 
+2.56.1
+

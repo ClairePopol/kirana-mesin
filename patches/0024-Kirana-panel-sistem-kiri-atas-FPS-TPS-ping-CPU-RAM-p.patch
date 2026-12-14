@@ -1,0 +1,202 @@
+From 3d5cb7a3874f4b45e6d5611a9ae27881a9a05e3f Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:52:48 +0700
+Subject: [PATCH] Kirana: panel sistem kiri atas (FPS, TPS, ping, CPU, RAM,
+ prosesor, pack/shader/mod), waktu & cuaca dalam game di bawah minimap
+
+---
+ crates/horizon-client/src/game.rs             |  1 +
+ .../horizon-client/src/game/entities/pvp.rs   | 22 ++++-
+ .../src/game/interface/kirana_hud.rs          | 90 ++++++++++++++++++-
+ 3 files changed, 110 insertions(+), 3 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 9a2a0af..4ffa0ac 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5642,6 +5642,7 @@ impl Game<'_> {
+             // Kirana's music bar and lyric, a layer the player places like the others
+             if self.screen == Screen::Playing {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
++                self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index 1f7202e..115e586 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -523,10 +523,28 @@ impl Game<'_> {
+                 use chrono::Timelike;
+                 let t = chrono::Local::now();
+                 state.clock.next = (t.hour() as u8, t.minute() as u8);
++                if horizon_client::level_loading::kirana_mode() {
++                    // the game's own time of day and weather, not the computer's clock
++                    let tod = self.world.day_time.rem_euclid(24000);
++                    let phase = match tod {
++                        23000.. | 0..5000 => 0u8,
++                        5000..9000 => 1,
++                        9000..12500 => 2,
++                        _ => 3,
++                    };
++                    let weather = if self.world.weather.thundering { 2u8 } else if self.world.weather.raining { 1 } else { 0 };
++                    state.clock.next = (phase, weather);
++                }
+                 state.clock_read = now;
+             }
+             state.clock.refresh(|&(h, m), lines| {
+-                lines.push(Line::new(Icon::None, pvp_hud::clock(h, m), &width));
++                if horizon_client::level_loading::kirana_mode() {
++                    let phase = ["Pagi", "Siang", "Sore", "Malam"][usize::from(h).min(3)];
++                    let weather = ["cerah", "hujan", "badai petir"][usize::from(m).min(2)];
++                    lines.push(Line::new(Icon::None, format!("{phase} · {weather}"), &width));
++                } else {
++                    lines.push(Line::new(Icon::None, pvp_hud::clock(h, m), &width));
++                }
+             });
+         } else {
+             state.clock.clear();
+@@ -639,7 +657,7 @@ impl Game<'_> {
+         // The editor shows a widget with nothing to show yet by its name.
+         let editing = self.hud_editing();
+         for (id, on, corner, lines, size) in widgets {
+-            if !on {
++            if !on || (horizon_client::level_loading::kirana_mode() && !editing && matches!(id, W::Coords | W::Fps)) {
+                 continue;
+             }
+             let stand_in;
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index e639482..9852fd4 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 17] = [
++pub(super) const MOVABLE: [(&str, &str); 18] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -30,7 +30,9 @@ pub(super) const MOVABLE: [(&str, &str); 17] = [
+     (MUSIC, "Musik & lirik"),
+     (INFO, "Info posisi"),
+     (LIRIK, "Lirik"),
++    (SISTEM, "Info sistem"),
+ ];
++pub(super) const SISTEM: &str = "kirana:sistem";
+ pub(super) const LIRIK: &str = "kirana:lirik";
+ pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
+@@ -60,6 +62,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+             let k = r[2] / 400.0;
+             [r[0], r[1] + 82.0 * k, r[2], 92.0 * k]
+         }
++        SISTEM => [6.0, 6.0, 150.0, 60.0],
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+@@ -93,8 +96,20 @@ impl Default for MapState {
+     }
+ }
+ 
++/// What the system panel shows, read once a second.
++#[derive(Default)]
++pub(super) struct SysCache {
++    at: Option<std::time::Instant>,
++    lines: Vec<String>,
++    cpu_name: String,
++    cpu_prev: (u64, u64),
++    ticks: Option<(std::time::Instant, i64)>,
++    tps: f32,
++}
++
+ #[derive(Default)]
+ pub(super) struct KiranaHud {
++    pub(super) sys: SysCache,
+     pub(super) map: MapState,
+     loaded: bool,
+     places: Vec<(String, Place)>,
+@@ -187,6 +202,79 @@ impl KiranaHud {
+ }
+ 
+ impl Game<'_> {
++    /// The top left panel: speed (FPS, TPS, ping), the computer (CPU, RAM, processor) and what
++    /// the game runs (resource packs, shader, mods). One glass pill of small lines.
++    pub(super) fn draw_kirana_system(&mut self, batch: &mut HudBatch) {
++        use crate::ui_theme::{Face, Ui};
++        if !horizon_client::level_loading::kirana_mode() || self.player.is_none() {
++            return;
++        }
++        let stale = self.kirana_hud.sys.at.is_none_or(|t| t.elapsed().as_secs_f32() >= 1.0);
++        if stale {
++            let (fps, _, _) = self.frame_reading();
++            let ping = self.own_latency().filter(|ms| *ms > 0);
++            // real ticks per second, from the world's clock
++            let gt = self.world.game_time;
++            let sys = &mut self.kirana_hud.sys;
++            if let Some((t0, g0)) = sys.ticks {
++                let dt = t0.elapsed().as_secs_f32();
++                if dt >= 1.0 {
++                    sys.tps = ((gt - g0) as f32 / dt).clamp(0.0, 20.0);
++                    sys.ticks = Some((std::time::Instant::now(), gt));
++                }
++            } else {
++                sys.ticks = Some((std::time::Instant::now(), gt));
++                sys.tps = 20.0;
++            }
++            let tps = sys.tps;
++            if sys.cpu_name.is_empty() {
++                let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").map(|v| v.trim_start_matches([' ', '\t', ':']).to_owned()))).unwrap_or_else(|| "prosesor".into());
++                let name = name.split('@').next().unwrap_or(&name).replace("(R)", "").replace("(TM)", "").replace(" CPU", "").replace("  ", " ");
++                sys.cpu_name = name.trim().to_owned();
++            }
++            // CPU use over the last second, from /proc/stat
++            let (total, idle) = std::fs::read_to_string("/proc/stat")
++                .ok()
++                .and_then(|t| t.lines().next().map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()))
++                .map(|v| (v.iter().sum::<u64>(), v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0)))
++                .unwrap_or((0, 0));
++            let (dt, di) = (total.saturating_sub(sys.cpu_prev.0), idle.saturating_sub(sys.cpu_prev.1));
++            sys.cpu_prev = (total, idle);
++            let cpu = if dt > 0 { 100 - (100 * di / dt).min(100) } else { 0 };
++            let ram = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))).map_or(0.0, |kb| kb / 1048576.0);
++            let packs = self.settings.resource_packs.iter().filter(|p| p.as_str() != "vanilla").count();
++            let shader = usize::from(!self.settings.horizon.shader_pack.is_empty());
++            let mods = self.settings.mods.enabled.len();
++            let sys = &mut self.kirana_hud.sys;
++            sys.lines = vec![
++                format!("FPS {fps}  ·  TPS {tps:.0}  ·  Ping {}", ping.map_or("–".to_owned(), |m| format!("{m} ms"))),
++                format!("CPU {cpu}%  ·  RAM {ram:.1} GB"),
++                sys.cpu_name.clone(),
++                format!("Resource pack {packs}  ·  Shader {shader}  ·  Mod {mods}"),
++            ];
++            sys.at = Some(std::time::Instant::now());
++        }
++        let lines = self.kirana_hud.sys.lines.clone();
++        let (k, _gh) = (batch.scale, batch.height);
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let d = k / ui.density;
++        let c = |rgb: u32, a: f32| horizon_client::menu_style::hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
++        let size = 11.0;
++        let w = lines.iter().map(|l| ui.measure(Face::Medium, size, l)).fold(0.0, f32::max) + 28.0;
++        let line_h = 16.0;
++        let h = lines.len() as f32 * line_h + 16.0;
++        let (x, y) = (6.0 * d, 6.0 * d);
++        ui.rounded(x, y, w, h, 14.0, c(0x16131c, 0.72 * glass_alpha()));
++        ui.rounded(x, y, w, h / 2.0, 14.0, c(0xffffff, 0.04));
++        ui.border(x, y, w, h, 14.0, c(0xffffff, 0.16));
++        ui.rounded(x + 14.0, y + 1.0, w - 28.0, 1.0, 0.0, c(0xffffff, 0.26));
++        for (i, l) in lines.iter().enumerate() {
++            let a = if i == 2 { 0.55 } else { 0.92 };
++            ui.text(Face::Medium, size, x + 14.0, y + 8.0 + i as f32 * line_h, c(0xf4ece1, a), l);
++        }
++        ui.finish();
++    }
++
+     /// One line over the health and food: where the player is, which way and in what biome, in
+     /// a glass pill. A layer the player can move (`kirana:info`).
+     pub(super) fn draw_kirana_info(&mut self, batch: &mut HudBatch) {
+-- 
+2.56.1
+

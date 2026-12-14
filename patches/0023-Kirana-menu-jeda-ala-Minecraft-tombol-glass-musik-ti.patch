@@ -1,0 +1,23 @@
+From 8d20883f85372438a52f8becd794b3efe44ea304 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:44:09 +0700
+Subject: [PATCH 23/23] Kirana: menu jeda ala Minecraft (tombol glass), musik
+ tidak tembus layar menu, tombol ukuran editor HUD tidak hilang
+
+---
+ crates/horizon-client/src/game/interface/kirana_hud.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index ad9c078..e639482 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -1,4 +1,4 @@
+-//! Kirana's HUD layout: every vanilla HUD layer (hotbar, health, boss bar, scoreboard, chat,
++//! Kirana's HUD layout (menu jeda, musik, info, minimap, hotbar glass: see git log): every vanilla HUD layer (hotbar, health, boss bar, scoreboard, chat,
+ //! title…) and Kirana's own (the music) can sit where the player puts it, at its own size.
+ //! A layer draws where vanilla draws it; then, when the player placed it, what it drew moves
+ //! there (`HudBatch::place_since`), as fractions of the room the screen leaves around its box,
+-- 
+2.56.1
+

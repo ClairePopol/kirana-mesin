@@ -1,0 +1,188 @@
+From c4beda3a2357848bd4df206198f8fcdac120a355 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:36:52 +0700
+Subject: [PATCH 19/21] Kirana: garis info XYZ/arah/biome, minimap bawaan (M
+ besar/kecil, - = zoom)
+
+---
+ crates/horizon-client/src/game.rs             |  3 +
+ .../src/game/interface/extras.rs              | 16 ++++-
+ .../src/game/interface/kirana_hud.rs          | 71 ++++++++++++++++++-
+ .../src/game/interface/play_keys.rs           |  3 +
+ 4 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 59c8c56..0abd978 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5640,6 +5640,9 @@ impl Game<'_> {
+                 g.draw_scoreboard(batch);
+             });
+             // Kirana's music bar and lyric, a layer the player places like the others
++            if self.screen == Screen::Playing {
++                self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
++            }
+             if self.screen != Screen::Paused {
+                 self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
+             }
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 6b836fe..d965cad 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -132,7 +132,21 @@ impl Game<'_> {
+     }
+     /// The minimap shown: a native mod's (`native_minimap`).
+     fn minimap_wanted(&self) -> Option<mod_api::Minimap> {
+-        self.native_minimap_now()
++        if let Some(m) = self.native_minimap_now() {
++            return Some(m);
++        }
++        // Kirana's own: on from the start, M opens it big, − and = zoom
++        if !horizon_client::level_loading::kirana_mode() || self.screen != Screen::Playing {
++            return None;
++        }
++        let m = &self.kirana_hud.map;
++        Some(mod_api::Minimap {
++            corner: if m.big { Corner::TopLeft } else { self.settings.extras.minimap_corner },
++            size: if m.big { 220.0 } else { 100.0 },
++            blocks_per_pixel: m.zoom * if m.big { 1.0 } else { 1.0 },
++            rotate: self.settings.extras.minimap_rotate,
++            round: !m.big,
++        })
+     }
+     /// Refresh the minimap's tiles within the frame budget, recompose its
+     /// image when the view or a tile changed, and queue the upload.
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index bf99b5b..90b43ec 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 15] = [
++pub(super) const MOVABLE: [(&str, &str); 16] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -28,7 +28,9 @@ pub(super) const MOVABLE: [(&str, &str); 15] = [
+     ("minecraft:crosshair", "Crosshair"),
+     ("minecraft:tab_list", "Daftar pemain"),
+     (MUSIC, "Musik & lirik"),
++    (INFO, "Info posisi"),
+ ];
++pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
+ 
+ /// Where a layer stands in when it has nothing to show (the editor's frame): vanilla's place
+@@ -51,12 +53,25 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         "minecraft:crosshair" => [mid - 8.0, (h / 2.0) - 8.0, 15.0, 15.0],
+         "minecraft:tab_list" => [mid - 80.0, 10.0, 160.0, 60.0],
+         MUSIC => super::kirana_music::default_rect((w, h)),
++        INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+ }
+ 
++/// The minimap: small in its corner or big, and how many blocks a pixel covers.
++pub(super) struct MapState {
++    pub big: bool,
++    pub zoom: f32,
++}
++impl Default for MapState {
++    fn default() -> Self {
++        Self { big: false, zoom: 1.0 }
++    }
++}
++
+ #[derive(Default)]
+ pub(super) struct KiranaHud {
++    pub(super) map: MapState,
+     loaded: bool,
+     places: Vec<(String, Place)>,
+     /// Where each moved layer drew this frame, after its move, `[x, y, w, h]` (the editor's
+@@ -122,6 +137,10 @@ impl KiranaHud {
+         self.load();
+         MOVABLE.iter().map(|(id, _)| ((*id).to_owned(), self.peek(id).scale.to_string())).collect()
+     }
++    /// The info line is off when `kirana.txt` says `info:false`.
++    pub(super) fn info_off(&self) -> bool {
++        std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).is_ok_and(|t| t.lines().any(|l| l.trim() == "info:false"))
++    }
+     pub(super) fn reset(&mut self) {
+         self.load();
+         self.places.clear();
+@@ -144,6 +163,56 @@ impl KiranaHud {
+ }
+ 
+ impl Game<'_> {
++    /// One line over the health and food: where the player is, which way and in what biome, in
++    /// a glass pill. A layer the player can move (`kirana:info`).
++    pub(super) fn draw_kirana_info(&mut self, batch: &mut HudBatch) {
++        use crate::ui_theme::{Face, Ui};
++        let Some(p) = self.player.as_ref() else { return };
++        if !horizon_client::level_loading::kirana_mode() || self.kirana_hud.info_off() {
++            return;
++        }
++        let pos = [p.position.x, p.position.y, p.position.z];
++        let dir = match horizon_client::pvp_hud::facing(self.yaw) {
++            "south" => "Selatan",
++            "west" => "Barat",
++            "north" => "Utara",
++            _ => "Timur",
++        };
++        let id = self.biome_at(pos).trim_start_matches("minecraft:").to_owned();
++        let biome = horizon_client::lang::get_or(&format!("biome.minecraft.{id}"), &id.replace('_', " "));
++        let text = format!("XYZ {} {} {}   |   Menghadap {dir}   |   Biome {biome}", pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
++        let (gw, gh, k) = (batch.width, batch.height, batch.scale);
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let d = k / ui.density;
++        let c = |rgb: u32, a: f32| horizon_client::menu_style::hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
++        let size = 12.0;
++        let w = ui.measure(Face::SemiBold, size, &text) + 32.0;
++        let h = 24.0;
++        let (x, y) = (gw * d / 2.0 - w / 2.0, (gh - 41.0) * d - h);
++        ui.rounded(x, y, w, h, h / 2.0, c(0x16131c, 0.72));
++        ui.rounded(x, y, w, h / 2.0, h / 2.0, c(0xffffff, 0.04));
++        ui.border(x, y, w, h, h / 2.0, c(0xffffff, 0.16));
++        ui.rounded(x + h / 2.0, y + 1.0, w - h, 1.0, 0.0, c(0xffffff, 0.26));
++        ui.text(Face::SemiBold, size, x + 16.0, y + (h - size * 1.45) / 2.0, c(0xf4ece1, 0.95), &text);
++        ui.finish();
++    }
++
++    /// M opens / closes the big map, − and = zoom it (the small one too): Kirana's minimap.
++    pub(super) fn kirana_map_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
++        use winit::keyboard::KeyCode;
++        if !horizon_client::level_loading::kirana_mode() || self.screen != super::Screen::Playing || self.modifiers.alt_key() || self.modifiers.control_key() {
++            return false;
++        }
++        let m = &mut self.kirana_hud.map;
++        match key {
++            KeyCode::KeyM => m.big = !m.big,
++            KeyCode::Minus => m.zoom = (m.zoom * 1.5).min(8.0),
++            KeyCode::Equal => m.zoom = (m.zoom / 1.5).max(0.25),
++            _ => return false,
++        }
++        true
++    }
++
+     /// Kirana's hotbar: a rounded glass bar with nine rounded slots and the chosen one lit rose,
+     /// in place of vanilla's sprites. `origin` is the vanilla bar's top left (GUI pixels).
+     pub(in crate::game) fn kirana_hotbar_glass(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, [ox, oy]: [f32; 2], selected: i32, offhand: Option<[f32; 2]>) {
+diff --git a/crates/horizon-client/src/game/interface/play_keys.rs b/crates/horizon-client/src/game/interface/play_keys.rs
+index 82acd1a..d15ec9b 100644
+--- a/crates/horizon-client/src/game/interface/play_keys.rs
++++ b/crates/horizon-client/src/game/interface/play_keys.rs
+@@ -38,6 +38,9 @@ impl Game<'_> {
+         if self.kirana_music_key(key) {
+             return Ok(true);
+         }
++        if self.kirana_map_key(key) {
++            return Ok(true);
++        }
+         if self.sort_key_press(key)
+             || horizon_client::keybinds::key_name(key)
+                 .is_some_and(|name| self.hud_editor_key_press(name))
+-- 
+2.56.1
+

@@ -1,0 +1,681 @@
+From f78df4eaed7f26449d0388cafb3267a44f104647 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:39:55 +0700
+Subject: [PATCH 13/14] Kirana: its own pause menu (world name, Lanjutkan main,
+ tiles with pixel icons), options hub (category tiles) and Music & Sound page,
+ all on the design system's drawing; widgets registered for the control socket
+ and narrator
+
+---
+ crates/horizon-client/src/game.rs             |   5 +
+ .../src/game/interface/kirana_hub.rs          | 153 +++++++++++++
+ .../src/game/interface/kirana_pause.rs        | 201 ++++++++++++++++++
+ .../src/game/interface/kirana_settings.rs     |  87 ++++++--
+ .../src/game/interface/options.rs             |  18 ++
+ .../src/game/interface/screens.rs             |   9 +-
+ 6 files changed, 458 insertions(+), 15 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_hub.rs
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_pause.rs
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index d30cbfa..e2deba2 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1035,6 +1035,9 @@ struct Game<'a> {
+     lod: Option<horizon_client::lod::Lod>,
+     /// Kirana's video settings page (`kirana_settings`).
+     kirana_video: kirana_settings::KiranaVideo,
++    /// Kirana's pause menu (`kirana_pause`) and options hub (`kirana_hub`).
++    kirana_pause: kirana_pause::KiranaPause,
++    kirana_hub: kirana_hub::KiranaHub,
+     lod_source_attempted: bool,
+     /// Whether the next far terrain created should arm its world-entry
+     /// first-load hold (`Lod::arm_first_load`).
+@@ -11664,6 +11667,8 @@ impl<'a> Game<'a> {
+             streaming,
+             lod: None,
+             kirana_video: Default::default(),
++            kirana_pause: Default::default(),
++            kirana_hub: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+             far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/kirana_hub.rs b/crates/horizon-client/src/game/interface/kirana_hub.rs
+new file mode 100644
+index 0000000..fc0f035
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_hub.rs
+@@ -0,0 +1,153 @@
++//! Kirana's options hub: the options screen's first page as tiles with pixel icons (video, sound,
++//! controls…), in place of vanilla's grid of grey buttons when the Kirana launcher started the
++//! game. A tile opens the same page vanilla's button does (`OptionsUi::show`); "Kembali" leaves
++//! as Done does.
++use super::Game;
++use super::kirana_pause::{draw_icon, icon};
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{Result, hud::HudBatch, menu_style::hud_colour, options_ui::Page};
++
++const INK: u32 = 0x16131c;
++const PANEL: u32 = 0x1d1924;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const GOLD: u32 = 0xf2c46d;
++
++mod glyph {
++    pub const MONITOR: [&str; 9] = ["#########", "#.......#", "#.......#", "#.......#", "#.......#", "#########", "....#....", "...###...", ".#######."];
++    pub const SPEAKER: [&str; 9] = ["....#....", "...##..#.", "####...#.", "####.#..#", "####.#..#", "####...#.", "...##..#.", "....#....", "........."];
++    pub const KEYS: [&str; 9] = [".........", "#########", "#.#.#.#.#", "#########", "#.#.#.#.#", "#########", "#..###..#", "#########", "........."];
++    pub const LANG: [&str; 9] = ["..#......", ".#.#.....", "#...#....", "#####.##.", "#...##..#", "#...#.###", "#...##..#", "......###", "........."];
++    pub const CHAT: [&str; 9] = ["#########", "#.......#", "#.##.##.#", "#.......#", "#.#####.#", "#.......#", "#########", "..##.....", "..#......"];
++    pub const BOX: [&str; 9] = [".#######.", "#.......#", "#########", "#...#...#", "#..###..#", "#...#...#", "#.......#", "#.......#", "#########"];
++    pub const EYE: [&str; 9] = [".........", "...###...", ".##...##.", "#...#...#", "#..###..#", "#...#...#", ".##...##.", "...###...", "........."];
++    pub const SHIRT: [&str; 9] = [".##...##.", "####.####", "#########", "#.#####.#", "..#####..", "..#####..", "..#####..", "..#####..", "..#####.."];
++    pub const STAR: [&str; 9] = ["....#....", "....#....", "...###...", "#########", ".#######.", "..#####..", "..##.##..", ".##...##.", "#.......#"];
++}
++
++/// The hub's tiles: label, what is inside, icon, the page it opens.
++const TILES: [(&str, &str, &[&str; 9], Page); 10] = [
++    ("Video", "grafis, medan jauh, layar", &glyph::MONITOR, Page::Graphics),
++    ("Suara", "musik, efek, suasana", &glyph::SPEAKER, Page::Sound),
++    ("Kontrol", "tombol & mouse", &glyph::KEYS, Page::Controls),
++    ("Bahasa", "bahasa di dalam game", &glyph::LANG, Page::Language),
++    ("Obrolan", "tampilan & filter chat", &glyph::CHAT, Page::Chat),
++    ("Paket sumber", "resource pack aktif", &glyph::BOX, Page::Packs),
++    ("Aksesibilitas", "narator, kontras, efek", &glyph::EYE, Page::Accessibility),
++    ("Penyesuaian rupa", "lapisan skin & tangan", &glyph::SHIRT, Page::Skin),
++    ("Daring", "server & undangan", &icon::LINK, Page::Online),
++    ("Kredit", "lisensi & atribusi", &glyph::STAR, Page::Credits),
++];
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++fn inside(cursor: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
++    cursor.0 >= x && cursor.0 < x + w && cursor.1 >= y && cursor.1 < y + h
++}
++
++/// What a place on the hub does.
++#[derive(Clone, Copy)]
++enum Hit {
++    Open(Page),
++    Back,
++}
++
++#[derive(Default)]
++pub(super) struct KiranaHub {
++    to_dp: f32,
++    hits: Vec<([f32; 4], Hit, &'static str)>,
++}
++
++impl Game<'_> {
++    /// Whether Kirana's hub stands in for the options screen's first page now.
++    pub(super) fn kirana_hub_shown(&self) -> bool {
++        horizon_client::level_loading::kirana_mode() && self.ui.options.page() == Page::Main
++    }
++
++    pub(super) fn draw_kirana_hub(&mut self, batch: &mut HudBatch) {
++        let scale = batch.scale;
++        let atlas = &self.gui.atlas;
++        let mut ui = Ui::new(atlas, batch, self.cursor);
++        let state = &mut self.kirana_hub;
++        state.to_dp = scale / ui.density;
++        state.hits.clear();
++        let cursor = ui.cursor;
++        let (sw, sh) = (ui.w, ui.h);
++        ui.rounded(0.0, 0.0, sw, sh, 0.0, col(INK, 0.62));
++
++        let pw = 620.0;
++        let rows = TILES.len().div_ceil(2) as f32;
++        let ph = 24.0 + 30.0 + 22.0 + 24.0 + rows * 74.0 + 6.0 + 46.0 + 26.0;
++        let (px, py) = (((sw - pw) / 2.0).round(), ((sh - ph) / 2.0).round().max(10.0));
++        ui.rounded(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, 21.0, col(0xffffff, 0.08));
++        ui.rounded(px, py, pw, ph, 20.0, col(PANEL, 0.97));
++        let left = px + 28.0;
++        let width = pw - 56.0;
++        let mut y = py + 24.0;
++        ui.text(Face::Mono, 10.5, left, y, col(GOLD, 0.95), "KIRANA");
++        y += 18.0;
++        ui.text(Face::SemiBold, 22.0, left, y, col(CREAM, 1.0), "Pengaturan");
++        y += 34.0;
++        ui.text(Face::Regular, 12.0, left, y, col(CREAM, 0.5), "semua tersimpan otomatis · berlaku langsung");
++        y += 30.0;
++
++        let tw = (width - 12.0) / 2.0;
++        for (k, (label, hint, glyph, page)) in TILES.iter().enumerate() {
++            let r = [left + (k % 2) as f32 * (tw + 12.0), y + (k / 2) as f32 * 74.0, tw, 64.0];
++            let over = inside(cursor, r);
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, if over { 0.11 } else { 0.05 }));
++            if over {
++                ui.border(r[0], r[1], r[2], r[3], 14.0, col(ROSE, 0.6));
++            }
++            ui.rounded(r[0] + 12.0, r[1] + 14.0, 36.0, 36.0, 10.0, col(ROSE, 0.16));
++            draw_icon(&mut ui, glyph, r[0] + 21.0, r[1] + 23.0, 18.0, col(0xf38aa6, 1.0));
++            ui.text(Face::SemiBold, 13.5, r[0] + 60.0, r[1] + 13.0, col(CREAM, 1.0), label);
++            ui.text(Face::Regular, 11.0, r[0] + 60.0, r[1] + 33.0, col(CREAM, 0.45), hint);
++            state.hits.push((r, Hit::Open(*page), label));
++        }
++        y += rows * 74.0 + 6.0;
++
++        let r = [left, y, width, 46.0];
++        let over = inside(cursor, r);
++        ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, if over { 0.1 } else { 0.0 }));
++        ui.border(r[0], r[1], r[2], r[3], 14.0, col(CREAM, if over { 0.4 } else { 0.18 }));
++        let lw = ui.measure(Face::SemiBold, 13.5, "Kembali");
++        ui.text(Face::SemiBold, 13.5, r[0] + (r[2] - lw) / 2.0, r[1] + 13.0, col(CREAM, 0.9), "Kembali");
++        state.hits.push((r, Hit::Back, "Kembali"));
++        ui.finish();
++
++        horizon_client::widgets::begin_screen(|| horizon_client::widgets::ScreenInfo::new("options", "Pengaturan"));
++        let to_gui = 1.0 / state.to_dp;
++        for ([x, y, w, h], _, label) in &state.hits {
++            horizon_client::widgets::record(label, [x * to_gui, y * to_gui, w * to_gui, h * to_gui], true);
++        }
++    }
++
++    pub(super) fn kirana_hub_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
++        if !pressed || right {
++            return Ok(());
++        }
++        let (x, y) = (self.cursor.0 * self.kirana_hub.to_dp, self.cursor.1 * self.kirana_hub.to_dp);
++        let Some(hit) = self.kirana_hub.hits.iter().find(|(r, ..)| inside((x, y), *r)).map(|(_, h, _)| *h) else {
++            return Ok(());
++        };
++        self.audio.play_button_click();
++        match hit {
++            Hit::Open(page) => {
++                self.ui.options.show(page);
++                Ok(())
++            }
++            Hit::Back => self.kirana_hub_close(),
++        }
++    }
++
++    /// Leaves the options screen, as Done.
++    pub(super) fn kirana_hub_close(&mut self) -> Result<()> {
++        let mut ui = std::mem::take(&mut self.ui.options);
++        let events = ui.back(&mut self.settings);
++        self.ui.options = ui;
++        self.handle_option_events(events)
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
+new file mode 100644
+index 0000000..dca9d70
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
+@@ -0,0 +1,201 @@
++//! Kirana's pause menu: the world's name, a large "Lanjutkan main", the menus as tiles with pixel
++//! icons (Kirana's logo is pixel letters; its icons are pixel drawings too), and "Simpan & kembali
++//! ke Kirana" at the foot. It stands in for vanilla's pause screen when the Kirana launcher
++//! started the game. The buttons are the pause screen's own (`pause_layout`: which ones exist,
++//! which are active, and their actions through `execute_pause_action`), only drawn and laid out
++//! in Kirana's look with the design system's drawing (`ui_theme`).
++use super::Game;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{Result, hud::HudBatch, menu_style::hud_colour, text::Text};
++
++const INK: u32 = 0x16131c;
++const PANEL: u32 = 0x1d1924;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const GOLD: u32 = 0xf2c46d;
++
++/// Pixel icons, 9 by 9.
++pub(super) mod icon {
++    pub const PLAY: [&str; 9] = ["..#......", "..##.....", "..###....", "..####...", "..#####..", "..####...", "..###....", "..##.....", "..#......"];
++    pub const GEAR: [&str; 9] = ["...#.#...", ".#.###.#.", "..#####..", "###...###", ".##...##.", "###...###", "..#####..", ".#.###.#.", "...#.#..."];
++    pub const TROPHY: [&str; 9] = [".#######.", "##.###.##", "#..###..#", ".#.###.#.", "...###...", "....#....", "....#....", "..#####..", "..#####.."];
++    pub const CHART: [&str; 9] = [".......##", ".......##", "....##.##", "....##.##", ".##.##.##", ".##.##.##", ".##.##.##", ".##.##.##", "#########"];
++    pub const GLOBE: [&str; 9] = ["..#####..", ".#.#..##.", "#..##...#", "#.####..#", "#..##.#.#", "#.....###", "#..#..#.#", ".#.##.##.", "..#####.."];
++    pub const LINK: [&str; 9] = [".....###.", "....#...#", "....#...#", ".....#.#.", "...#.#...", ".#.#.....", "#...#....", "#...#....", ".###....."];
++    pub const HOME: [&str; 9] = ["....#....", "...###...", "..#####..", ".#######.", "#########", ".#.....#.", ".#..##.#.", ".#..##.#.", ".#######."];
++    pub const DOOR: [&str; 9] = ["######...", "#....#...", "#....#.#.", "#....#..#", "#..#.####", "#....#..#", "#....#.#.", "#....#...", "######..."];
++}
++
++/// Draws a 9x9 pixel icon in a `size`-wide square at (x, y).
++pub(super) fn draw_icon(ui: &mut Ui<'_>, glyph: &[&str; 9], x: f32, y: f32, size: f32, color: u32) {
++    let px = (size / 9.0).max(1.0);
++    for (r, row) in glyph.iter().enumerate() {
++        for (c, ch) in row.chars().enumerate() {
++            if ch == '#' {
++                ui.rounded(x + c as f32 * px, y + r as f32 * px, px, px, 0.0, color);
++            }
++        }
++    }
++}
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++fn inside(cursor: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
++    cursor.0 >= x && cursor.0 < x + w && cursor.1 >= y && cursor.1 < y + h
++}
++
++/// Where the last frame drew the pause menu's buttons (clicks are tested against them).
++#[derive(Default)]
++pub(super) struct KiranaPause {
++    to_dp: f32,
++    hits: Vec<([f32; 4], u8)>,
++    /// Every button with its label and whether it works, for the widget tree.
++    widgets: Vec<([f32; 4], String, bool)>,
++}
++
++/// A pause button's label, a line on what it holds, and its icon.
++fn describe(key: &str, id: u8, custom: Option<&Text>) -> (String, &'static str, &'static [&'static str; 9]) {
++    match key {
++        "gui.advancements" => ("Kemajuan".into(), "pencapaian & tantangan", &icon::TROPHY),
++        "gui.stats" => ("Statistik".into(), "jejak bermainmu", &icon::CHART),
++        "menu.options" => ("Pengaturan".into(), "video, suara, kontrol", &icon::GEAR),
++        "options.worldOptions.button" => ("Opsi dunia".into(), "kesulitan · buka ke LAN", &icon::GLOBE),
++        "menu.server_links" => ("Tautan server".into(), "situs & aturan server", &icon::LINK),
++        _ if id == 14 => (custom.map(Text::plain).unwrap_or_else(|| "Lainnya".into()), "dari server ini", &icon::LINK),
++        _ => (Text::translate(key, &[]).plain(), "", &icon::GEAR),
++    }
++}
++
++impl Game<'_> {
++    pub(super) fn draw_kirana_pause(&mut self, batch: &mut HudBatch) {
++        let (gw, gh) = (batch.width, batch.height);
++        let layout = self.pause_layout(gw, gh);
++        let additions = self.pause_screen_additions().map(|(label, _)| label);
++        let server = self.external_server();
++        let scale = batch.scale;
++        let atlas = &self.gui.atlas;
++        let mut ui = Ui::new(atlas, batch, self.cursor);
++        let state = &mut self.kirana_pause;
++        state.to_dp = scale / ui.density;
++        state.hits.clear();
++        state.widgets.clear();
++        let cursor = ui.cursor;
++        let (sw, sh) = (ui.w, ui.h);
++
++        // the world, dimmed into the launcher's evening
++        ui.rounded(0.0, 0.0, sw, sh, 0.0, col(INK, 0.55));
++        for k in 0..12 {
++            let a = (1.0 - k as f32 / 12.0) * 0.35;
++            ui.rounded(0.0, sh - (k + 1) as f32 * 14.0, sw, 14.0, 0.0, col(0x2b1b2e, a * 0.6));
++        }
++
++        let buttons: Vec<_> = layout.buttons.iter().copied().collect();
++        let tiles: Vec<_> = buttons.iter().copied().filter(|b| !matches!(b.4, 0 | 2)).collect();
++        let rows = tiles.len().div_ceil(2) as f32;
++        let pw = 480.0;
++        let ph = 26.0 + 18.0 + 38.0 + 30.0 + 52.0 + 18.0 + rows * 72.0 + 8.0 + 46.0 + 28.0;
++        let (px, py) = (((sw - pw) / 2.0).round(), ((sh - ph) / 2.0 - 10.0).round().max(12.0));
++        ui.rounded(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, 21.0, col(0xffffff, 0.08));
++        ui.rounded(px, py, pw, ph, 20.0, col(PANEL, 0.97));
++        let left = px + 28.0;
++        let width = pw - 56.0;
++
++        // where: the world's name (or the server), and that the game waits
++        let title = std::env::var("KIRANA_JUDUL").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| if server { "Server".into() } else { "Dunia".into() });
++        let mut y = py + 26.0;
++        ui.text(Face::Mono, 10.5, left, y, col(GOLD, 0.95), if server { "SERVER" } else { "DUNIA" });
++        y += 18.0;
++        let size = ui.fit(Face::SemiBold, 24.0, &title, width);
++        ui.text(Face::SemiBold, size, left, y, col(CREAM, 1.0), &title);
++        y += 38.0;
++        ui.text(Face::Regular, 12.0, left, y, col(CREAM, 0.5), "permainan dijeda · tekan Esc untuk lanjut");
++        y += 30.0;
++
++        // Lanjutkan main
++        if let Some(&(.., id, active)) = buttons.iter().find(|b| b.4 == 0) {
++            let r = [left, y, width, 52.0];
++            let over = active && inside(cursor, r);
++            ui.rounded(r[0], r[1] + 3.0, r[2], r[3], 14.0, col(0x7a2f45, 0.9));
++            ui.rounded(r[0], r[1] - if over { 1.0 } else { 0.0 }, r[2], r[3], 14.0, col(if over { 0xf38aa6 } else { ROSE }, 1.0));
++            let ty = r[1] - if over { 1.0 } else { 0.0 };
++            draw_icon(&mut ui, &icon::PLAY, r[0] + 22.0, ty + 17.0, 18.0, col(INK, 1.0));
++            ui.text(Face::SemiBold, 16.0, r[0] + 52.0, ty + 14.0, col(INK, 1.0), "Lanjutkan main");
++            state.hits.push((r, id));
++            state.widgets.push((r, "Lanjutkan main".into(), active));
++        }
++        y += 52.0 + 18.0;
++
++        // the menus as tiles, two a row
++        let tw = (width - 12.0) / 2.0;
++        for (k, &(.., key, id, active)) in tiles.iter().enumerate() {
++            let r = [left + (k % 2) as f32 * (tw + 12.0), y + (k / 2) as f32 * 72.0, tw, 62.0];
++            let over = active && inside(cursor, r);
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, if over { 0.11 } else { 0.05 }));
++            if over {
++                ui.border(r[0], r[1], r[2], r[3], 14.0, col(ROSE, 0.6));
++            }
++            let (label, hint, glyph) = describe(key, id, additions.as_ref());
++            ui.rounded(r[0] + 12.0, r[1] + 13.0, 36.0, 36.0, 10.0, col(ROSE, if active { 0.16 } else { 0.06 }));
++            draw_icon(&mut ui, glyph, r[0] + 21.0, r[1] + 22.0, 18.0, col(if active { 0xf38aa6 } else { CREAM }, if active { 1.0 } else { 0.3 }));
++            let alpha = if active { 1.0 } else { 0.4 };
++            let room = r[2] - 70.0;
++            let lsize = ui.fit(Face::SemiBold, 13.5, &label, room);
++            if hint.is_empty() {
++                ui.text(Face::SemiBold, lsize, r[0] + 60.0, r[1] + 21.0, col(CREAM, alpha), &label);
++            } else {
++                ui.text(Face::SemiBold, lsize, r[0] + 60.0, r[1] + 12.0, col(CREAM, alpha), &label);
++                let hsize = ui.fit(Face::Regular, 11.0, hint, room);
++                ui.text(Face::Regular, hsize, r[0] + 60.0, r[1] + 32.0, col(CREAM, 0.45 * alpha), hint);
++            }
++            if active {
++                state.hits.push((r, id));
++            }
++            state.widgets.push((r, label, active));
++        }
++        y += rows * 72.0 + 8.0;
++
++        // back to Kirana (saving the world, or leaving the server)
++        if let Some(&(.., key, id, active)) = buttons.iter().find(|b| b.4 == 2) {
++            let r = [left, y, width, 46.0];
++            let over = active && inside(cursor, r);
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, if over { 0.1 } else { 0.0 }));
++            ui.border(r[0], r[1], r[2], r[3], 14.0, col(CREAM, if over { 0.4 } else { 0.18 }));
++            let label = if key == "menu.returnToMenu" { "Simpan & kembali ke Kirana" } else { "Keluar & kembali ke Kirana" };
++            let glyph = if key == "menu.returnToMenu" { &icon::HOME } else { &icon::DOOR };
++            let lw = ui.measure(Face::SemiBold, 13.5, label);
++            let x0 = r[0] + (r[2] - lw - 28.0) / 2.0;
++            draw_icon(&mut ui, glyph, x0, r[1] + 15.0, 16.0, col(CREAM, 0.85));
++            ui.text(Face::SemiBold, 13.5, x0 + 28.0, r[1] + 13.0, col(CREAM, 0.9), label);
++            if active {
++                state.hits.push((r, id));
++            }
++            state.widgets.push((r, label.into(), active));
++        }
++
++        // keys worth knowing, under the panel
++        let hints = "F1 sembunyikan HUD  ·  F2 tangkapan layar  ·  F5 kamera  ·  F11 layar penuh";
++        let hw = ui.measure(Face::Mono, 10.0, hints);
++        ui.text(Face::Mono, 10.0, (sw - hw) / 2.0, py + ph + 14.0, col(CREAM, 0.4), hints);
++        ui.finish();
++        // the widget tree, in GUI pixels: the control socket clicks by label, the narrator reads it
++        horizon_client::widgets::begin_screen(|| horizon_client::widgets::ScreenInfo::new("pause", "Menu permainan"));
++        let to_gui = 1.0 / state.to_dp;
++        for ([x, y, w, h], label, active) in &state.widgets {
++            horizon_client::widgets::record(label, [x * to_gui, y * to_gui, w * to_gui, h * to_gui], *active);
++        }
++    }
++
++    /// A click on Kirana's pause menu: the button under the pointer, as vanilla's would.
++    pub(super) fn kirana_pause_click(&mut self) -> Result<()> {
++        let (x, y) = (self.cursor.0 * self.kirana_pause.to_dp, self.cursor.1 * self.kirana_pause.to_dp);
++        let hit = self.kirana_pause.hits.iter().find(|(r, _)| inside((x, y), *r)).map(|(_, id)| *id);
++        if let Some(id) = hit {
++            self.pause_focus = Some(id);
++            self.audio.play_button_click();
++            self.execute_pause_action(id)?;
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index a6008f0..6bb5fdf 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -210,6 +210,50 @@ const ROWS: &[Row] = &[
+     Row { section: None, key: "gfx:batteryMode", label: "Mode baterai", hint: "lebih hemat daya di laptop", default: "false", control: Control::Toggle },
+ ];
+ 
++fn volume(v: f64) -> String {
++    if v <= 0.0 { "mati".into() } else { format!("{:.0}%", v * 100.0) }
++}
++
++/// "Musik & suara": every sound category, subtitles and the music's habits.
++const SOUND_ROWS: &[Row] = &[
++    Row { section: Some("VOLUME"), key: "soundCategory_master", label: "Volume utama", hint: "semua suara", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_music", label: "Musik", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_record", label: "Jukebox & blok nada", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_weather", label: "Cuaca", hint: "hujan & petir", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_block", label: "Blok", hint: "pasang, hancurkan, pintu", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_hostile", label: "Monster", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_neutral", label: "Hewan", hint: "", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_player", label: "Pemain", hint: "langkah, makan, serangan", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_ambient", label: "Suasana", hint: "angin, gua, air", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_voice", label: "Suara bicara", hint: "narator", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row { section: None, key: "soundCategory_ui", label: "Antarmuka", hint: "klik tombol", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: volume } },
++    Row {
++        section: Some("MUSIK"),
++        key: "musicFrequency",
++        label: "Seberapa sering musik",
++        hint: "",
++        default: "DEFAULT",
++        control: Control::Choice(&[("DEFAULT", "Jarang"), ("FREQUENT", "Sering"), ("CONSTANT", "Terus")]),
++    },
++    Row {
++        section: None,
++        key: "musicToast",
++        label: "Judul lagu",
++        hint: "tampilkan saat lagu mulai",
++        default: "never",
++        control: Control::Choice(&[("never", "Mati"), ("pause", "Di menu jeda"), ("pause_and_toast", "Selalu")]),
++    },
++    Row { section: Some("LAINNYA"), key: "showSubtitles", label: "Subtitle suara", hint: "tulisan untuk setiap suara di sekitar", default: "false", control: Control::Toggle },
++];
++
++/// The pages Kirana draws itself: Video Settings and Music & Sound.
++fn page_rows(page: Page) -> (&'static str, &'static str, &'static [Row], bool) {
++    match page {
++        Page::Sound => ("Musik & suara", "berlaku langsung · tersimpan otomatis", SOUND_ROWS, false),
++        _ => ("Pengaturan video", "berlaku langsung · tersimpan otomatis · sama dengan launcher Kirana", ROWS, true),
++    }
++}
++
+ /// What a place on the screen does when clicked.
+ #[derive(Clone, Copy, Debug)]
+ enum Hit {
+@@ -229,6 +273,8 @@ enum Hit {
+ /// last frame's), the slider being dragged and `kirana.txt`.
+ #[derive(Default)]
+ pub(super) struct KiranaVideo {
++    /// The page shown (its title): another one starts from its top.
++    page: &'static str,
+     open: bool,
+     scroll: f32,
+     max_scroll: f32,
+@@ -309,10 +355,10 @@ const ESSENTIAL: &[&str] = &[
+ 
+ /// The rows shown now, each with the section heading to draw above it (the first row shown of
+ /// its section carries it).
+-fn visible_rows(all: bool) -> Vec<(usize, &'static Row, Option<&'static str>)> {
++fn visible_rows(rows: &'static [Row], all: bool) -> Vec<(usize, &'static Row, Option<&'static str>)> {
+     let mut pending = None;
+     let mut out = Vec::new();
+-    for (i, row) in ROWS.iter().enumerate() {
++    for (i, row) in rows.iter().enumerate() {
+         if row.section.is_some() {
+             pending = row.section;
+         }
+@@ -386,9 +432,15 @@ fn inside(cursor: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
+ }
+ 
+ impl Game<'_> {
+-    /// Whether Kirana's page stands in for the Video Settings page now.
++    /// Whether one of Kirana's pages stands in for the options page shown now (Video Settings,
++    /// Music & Sound).
+     pub(super) fn kirana_video_shown(&self) -> bool {
+-        horizon_client::level_loading::kirana_mode() && self.ui.options.page() == Page::Graphics
++        horizon_client::level_loading::kirana_mode() && matches!(self.ui.options.page(), Page::Graphics | Page::Sound)
++    }
++
++    /// The rows of the Kirana page shown now.
++    fn kirana_rows(&self) -> &'static [Row] {
++        page_rows(self.ui.options.page()).2
+     }
+ 
+     fn kirana_values(&self) -> Values {
+@@ -425,6 +477,12 @@ impl Game<'_> {
+     }
+ 
+     pub(super) fn draw_kirana_video(&mut self, batch: &mut HudBatch) {
++        let (title, subtitle, page_rows, modes) = page_rows(self.ui.options.page());
++        // another page: from its top
++        if self.kirana_video.page != title {
++            self.kirana_video.page = title;
++            self.kirana_video.open = false;
++        }
+         if !self.kirana_video.open {
+             self.kirana_video.open = true;
+             self.kirana_video.scroll = 0.0;
+@@ -449,8 +507,8 @@ impl Game<'_> {
+ 
+         // the list first; the header and the foot are drawn over what scrolls past them
+         let list = [px + 12.0, py + LIST_TOP, PANEL_W - 24.0, ph - LIST_TOP - 12.0];
+-        let all = video.kirana_get("settingsAll") == Some("true");
+-        let rows = visible_rows(all);
++        let all = !modes || video.kirana_get("settingsAll") == Some("true");
++        let rows = visible_rows(page_rows, all);
+         let content: f32 = rows.iter().map(|(_, _, section)| ROW_H + if section.is_some() { SECTION_H } else { 0.0 }).sum();
+         video.max_scroll = (content - list[3] + 8.0).max(0.0);
+         video.scroll = video.scroll.clamp(0.0, video.max_scroll);
+@@ -485,8 +543,8 @@ impl Game<'_> {
+         ui.rounded(px, py + ph - 12.0, PANEL_W, 12.0, 0.0, col(PANEL, 1.0));
+         ui.rounded(px, py + ph - 18.0, PANEL_W, 18.0, 18.0, col(PANEL, 1.0));
+         let left = px + 26.0;
+-        ui.text(Face::SemiBold, 17.0, left, py + 16.0, col(CREAM, 1.0), "Pengaturan video");
+-        ui.text(Face::Mono, 10.5, left, py + 42.0, col(CREAM, 0.5), "berlaku langsung · tersimpan otomatis · sama dengan launcher Kirana");
++        ui.text(Face::SemiBold, 17.0, left, py + 16.0, col(CREAM, 1.0), title);
++        ui.text(Face::Mono, 10.5, left, py + 42.0, col(CREAM, 0.5), subtitle);
+         // close
+         let close = [px + PANEL_W - 46.0, py + 16.0, 30.0, 30.0];
+         let over = inside(cursor, close);
+@@ -511,9 +569,10 @@ impl Game<'_> {
+             ui.text_centered(Face::Medium, 11.0, tab[0] + w / 2.0, tab[1] + 5.0, if on { col(INK, 1.0) } else { col(CREAM, 0.8) }, &label);
+             video.hits.push((tab, Hit::Tab(*top)));
+         }
+-        // Sederhana · Lengkap: the simple view or every setting
++        // Sederhana · Lengkap: the simple view or every setting (the video page)
+         let mut x = px + PANEL_W - 26.0;
+-        for (full, label) in [(true, "lengkap"), (false, "sederhana")] {
++        for (full, label) in if modes { [(true, "lengkap"), (false, "sederhana")].as_slice() } else { &[] } {
++            let (full, label) = (*full, *label);
+             let w = ui.measure(Face::Medium, 11.0, label) + 20.0;
+             let chip = [x - w, py + 66.0, w, 26.0];
+             x = chip[0] - 4.0;
+@@ -538,7 +597,7 @@ impl Game<'_> {
+         if !pressed {
+             if let Some((row, _)) = self.kirana_video.drag.take() {
+                 // the dragged value is saved now
+-                let key = ROWS[row].key;
++                let key = self.kirana_rows()[row].key;
+                 let values = self.kirana_values();
+                 if let Some(v) = values.get(&self.kirana_video, key) {
+                     self.kirana_apply(key, &v, true)?;
+@@ -562,7 +621,7 @@ impl Game<'_> {
+             }
+             Hit::Toggle(row) => {
+                 self.audio.play_button_click();
+-                let r = &ROWS[row];
++                let r = &self.kirana_rows()[row];
+                 let values = self.kirana_values();
+                 let on = values.get(&self.kirana_video, r.key).unwrap_or_else(|| r.default.to_owned()) == "true";
+                 self.kirana_apply(r.key, if on { "false" } else { "true" }, true)?;
+@@ -589,7 +648,7 @@ impl Game<'_> {
+     pub(super) fn kirana_video_drag(&mut self) -> Result<()> {
+         let Some((row, [tx, tw])) = self.kirana_video.drag else { return Ok(()) };
+         let f = ((self.cursor.0 * self.kirana_video.to_dp - tx) / tw).clamp(0.0, 1.0) as f64;
+-        let r = &ROWS[row];
++        let r = &self.kirana_rows()[row];
+         let value = match &r.control {
+             Control::Int { min, max, step, .. } => {
+                 let raw = int_at(f, *min, *max);
+@@ -626,7 +685,7 @@ impl Game<'_> {
+     }
+ 
+     fn kirana_chip(&mut self, row: usize, k: i64) -> Result<()> {
+-        let r = &ROWS[row];
++        let r = &self.kirana_rows()[row];
+         match &r.control {
+             Control::Profile => {
+                 if k == 99 {
+diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
+index ef1252b..e36baca 100644
+--- a/crates/horizon-client/src/game/interface/options.rs
++++ b/crates/horizon-client/src/game/interface/options.rs
+@@ -226,6 +226,9 @@ impl Game<'_> {
+         if self.kirana_video_shown() {
+             return self.draw_kirana_video(batch);
+         }
++        if self.kirana_hub_shown() {
++            return self.draw_kirana_hub(batch);
++        }
+         let tuning =
+             (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
+                 .then(|| super::graphics_tuning::view(&self.settings))
+@@ -321,6 +324,9 @@ impl Game<'_> {
+         if self.kirana_video_shown() {
+             return self.kirana_video_mouse(pressed, right);
+         }
++        if self.kirana_hub_shown() {
++            return self.kirana_hub_mouse(pressed, right);
++        }
+         if !pressed {
+             if right {
+                 return Ok(());
+@@ -355,6 +361,9 @@ impl Game<'_> {
+         if self.kirana_video_shown() {
+             return self.kirana_video_drag();
+         }
++        if self.kirana_hub_shown() {
++            return Ok(());
++        }
+         let size = self.gui_size();
+         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
+             [r.config.width as i32, r.config.height as i32]
+@@ -380,6 +389,12 @@ impl Game<'_> {
+                 _ => Ok(()),
+             };
+         }
++        if self.kirana_hub_shown() {
++            return match key {
++                KeyCode::Escape => self.kirana_hub_close(),
++                _ => Ok(()),
++            };
++        }
+         let size = self.gui_size();
+         let shift = self.has_shift_down();
+         let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
+@@ -407,6 +422,9 @@ impl Game<'_> {
+             self.kirana_video_scroll(amount);
+             return Ok(());
+         }
++        if self.kirana_hub_shown() {
++            return Ok(());
++        }
+         if self.pad_stick_scroll() {
+             let size = self.gui_size();
+             self.ui
+diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
+index 521b38f..6660529 100644
+--- a/crates/horizon-client/src/game/interface/screens.rs
++++ b/crates/horizon-client/src/game/interface/screens.rs
+@@ -347,7 +347,7 @@ impl Game<'_> {
+     /// `minecraft:custom_options` `dialog_list` when it names several. `None`
+     /// when the tag is empty: the caller falls back to the server links
+     /// button, as vanilla does.
+-    fn pause_screen_additions(&self) -> Option<(Text, Tag)> {
++    pub(super) fn pause_screen_additions(&self) -> Option<(Text, Tag)> {
+         let registries = &self.remote.as_ref()?.registries;
+         let dialogs = registries.registries.get("minecraft:dialog")?;
+         let tag = registries.tag("minecraft:dialog", "minecraft:pause_screen_additions")?;
+@@ -426,6 +426,10 @@ impl Game<'_> {
+         }
+     }
+     pub(super) fn draw_pause_menu(&mut self, batch: &mut HudBatch) {
++        // Kirana: its own pause menu, the same buttons in its look (`kirana_pause`)
++        if kirana_mode() {
++            return self.draw_kirana_pause(batch);
++        }
+         let friends = self.friends_shown();
+         let reporting = self.player_reporting_active();
+         let atlas = &self.gui.atlas;
+@@ -638,6 +642,9 @@ impl Game<'_> {
+             .chain(added)
+     }
+     pub(super) fn pause_click(&mut self) -> Result<()> {
++        if kirana_mode() {
++            return self.kirana_pause_click();
++        }
+         let (w, h) = {
+             let size = self
+                 .renderer
+-- 
+2.56.1
+

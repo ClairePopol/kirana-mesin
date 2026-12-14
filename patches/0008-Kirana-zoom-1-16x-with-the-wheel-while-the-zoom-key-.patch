@@ -1,0 +1,94 @@
+From f132f12a01c775f2de2c1672acbf1c71d8e5d88f Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:41:59 +0700
+Subject: [PATCH 08/14] Kirana: zoom 1-16x with the wheel while the zoom key is
+ held (action bar readout, kept in extras); KIRANA_PACK_FAR sets the far
+ classic shader packs see to the far terrain's reach
+
+---
+ .../src/gfx/pack_uniforms.rs                  | 10 +++++++-
+ .../src/game/interface/extras.rs              | 23 +++++++++++++++----
+ .../src/game/interface/play_input.rs          |  4 ++++
+ 3 files changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/gfx/pack_uniforms.rs b/crates/horizon-client-render/src/gfx/pack_uniforms.rs
+index a8b0475..9282008 100644
+--- a/crates/horizon-client-render/src/gfx/pack_uniforms.rs
++++ b/crates/horizon-client-render/src/gfx/pack_uniforms.rs
+@@ -1006,7 +1006,7 @@ impl FrameUniforms {
+                 "fsrRenderScale" => Value::f(&[1.0]),
+                 "near" => Value::f(&[0.05]),
+                 // The chunk render distance, not the distant terrain's reach.
+-                "far" => Value::f(&[frame.detail_distance]),
++                "far" => Value::f(&[kirana_pack_far().unwrap_or(frame.detail_distance)]),
+                 "rainStrength" => Value::f(&[inputs.rain]),
+                 "wetness" => Value::f(&[self.wetness]),
+                 "thunderStrength" => Value::f(&[inputs.thunder]),
+@@ -2948,3 +2948,11 @@ fn dynamic_light_index(name: &str) -> Option<usize> {
+ #[cfg(test)]
+ #[path = "pack_uniforms/ftransform_test.rs"]
+ mod ftransform_test;
++
++/// Kirana: the `far` classic shader packs see, in blocks (`KIRANA_PACK_FAR`): set to the far
++/// terrain's reach, a pack's fog and fades end there instead of at the chunk render distance, so
++/// distant tiles (drawn with the pack's terrain program) stay visible.
++fn kirana_pack_far() -> Option<f32> {
++    static FAR: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
++    *FAR.get_or_init(|| std::env::var("KIRANA_PACK_FAR").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 16.0))
++}
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 2898d5d..6b836fe 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -194,15 +194,28 @@ impl Game<'_> {
+         }
+         // Kirana's own zoom (Horizon's is a separate mod): hold the extras' zoom key (Z), 4x
+         // and smooth, turning slower; far terrain in the zoomed cone refines (`lodZoomDetail`).
+-        if horizon_client::level_loading::kirana_mode()
+-            && self.screen == Screen::Playing
+-            && horizon_client::keybinds::key_code(&self.settings.extras.zoom_key).is_some_and(|k| self.physical_keys.contains(&k))
+-        {
+-            let factor = (self.settings.extras.zoom_level as f32).clamp(2.0, 10.0);
++        if self.kirana_zoom_held() {
++            let factor = f32::from(self.settings.extras.zoom_level).clamp(1.0, 16.0);
+             return (factor, self.settings.extras.zoom_smooth, 1.0 / f64::from(factor).sqrt());
+         }
+         (1.0, true, 1.0)
+     }
++    /// Kirana's zoom key is held while playing (Kirana mode only).
++    pub(super) fn kirana_zoom_held(&self) -> bool {
++        horizon_client::level_loading::kirana_mode()
++            && self.screen == Screen::Playing
++            && horizon_client::keybinds::key_code(&self.settings.extras.zoom_key).is_some_and(|k| self.physical_keys.contains(&k))
++    }
++    /// Kirana: the wheel while the zoom key is held sets the zoom, 1x to 16x, shown in the action
++    /// bar and kept in horizon-extras.txt for the next zoom.
++    pub(super) fn kirana_zoom_wheel(&mut self, steps: i32) {
++        let level = (i32::from(self.settings.extras.zoom_level) + steps.signum()).clamp(1, 16);
++        self.settings.extras.zoom_level = level as u8;
++        self.titles.set_overlay(horizon_client::text::Text::literal(format!("Zoom {level}×")), false);
++        if let Some(dir) = Game::options_path().parent() {
++            self.settings.extras.save(dir);
++        }
++    }
+     /// The field-of-view modifier target, divided by a smooth zoom.
+     pub(super) fn zoomed_fov_target(&self, vanilla: f32) -> f32 {
+         match self.zoom_now() {
+diff --git a/crates/horizon-client/src/game/interface/play_input.rs b/crates/horizon-client/src/game/interface/play_input.rs
+index 380b47d..09d451d 100644
+--- a/crates/horizon-client/src/game/interface/play_input.rs
++++ b/crates/horizon-client/src/game/interface/play_input.rs
+@@ -444,6 +444,10 @@ impl Game<'_> {
+         if self.replay.playing() {
+             return;
+         }
++        // Kirana: holding the zoom key, the wheel zooms instead of turning the hotbar
++        if self.kirana_zoom_held() {
++            return self.kirana_zoom_wheel(wheel);
++        }
+         if self.spectator() && self.spectator_gui.is_menu_active() {
+             self.spectator_scroll(-wheel);
+         } else if self.spectator() {
+-- 
+2.56.1
+

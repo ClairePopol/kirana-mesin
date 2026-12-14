@@ -1,0 +1,42 @@
+From c42991afdb774ad0ce4542b4e7d787a165659bf9 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:32:33 +0700
+Subject: [PATCH 06/14] Kirana: KIRANA_FAR_SPLIT far-detail factor (far tiles
+ split N times farther; 2 = Kirana's Ultra far detail)
+
+---
+ crates/horizon-client-render/src/lod.rs | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
+index a3adba5..78a16ea 100644
+--- a/crates/horizon-client-render/src/lod.rs
++++ b/crates/horizon-client-render/src/lod.rs
+@@ -265,6 +265,13 @@ impl ZoomAim {
+     }
+ }
+ 
++/// Kirana's far-detail factor (`KIRANA_FAR_SPLIT`, 1 when unset): how many times farther than
++/// stock a far tile splits into finer cells.
++pub fn kirana_far_split() -> i64 {
++    static FACTOR: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
++    *FACTOR.get_or_init(|| std::env::var("KIRANA_FAR_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 16))
++}
++
+ /// The coarsest tile level: `Plan` roots cover at most `MAX_CHUNKS` chunks
+ /// around (a level-22 tile is 67 million blocks wide: the whole world).
+ pub(crate) const MAX_LEVEL: u8 = 22;
+@@ -2204,7 +2211,9 @@ impl Plan {
+         // Keep distant cells small on screen; finest tiles retain individual
+         // blocks. Reduced keeps them twice as large (a quarter of the cells).
+         let held = state.previous.split.contains(&key);
+-        let split = if held { 10 } else { 8 };
++        // Kirana: `KIRANA_FAR_SPLIT` (1, 2, 4…) splits tiles that many times farther, so cells
++        // stay that many times smaller on screen (Voxy-like: far terrain reads as real blocks).
++        let split = (if held { 10 } else { 8 }) * kirana_far_split() as i32;
+         // Beyond the old 1024-chunk limit the cells are as large as `reduced`'s:
+         // the whole world is 22 levels, not all of them worth full cells.
+         let world = key.distance(state.camera) >= WORLD_START;
+-- 
+2.56.1
+

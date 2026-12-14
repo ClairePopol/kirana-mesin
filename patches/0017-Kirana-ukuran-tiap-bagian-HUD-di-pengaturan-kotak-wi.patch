@@ -1,0 +1,171 @@
+From d3b8d87df6dc9dcce83651ebe1eb8efdca81e051 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 11:08:05 +0700
+Subject: [PATCH 17/21] Kirana: ukuran tiap bagian HUD di pengaturan, kotak
+ widget & tombol menu vanilla bergaya liquid glass
+
+---
+ crates/horizon-client-render/src/ui.rs        |  7 +++-
+ .../horizon-client/src/game/entities/pvp.rs   |  8 +++--
+ .../src/game/interface/kirana_hud.rs          | 22 ++++++++++++
+ .../src/game/interface/kirana_settings.rs     | 34 +++++++++++++++++--
+ 4 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
+index c000215..4f874f5 100644
+--- a/crates/horizon-client-render/src/ui.rs
++++ b/crates/horizon-client-render/src/ui.rs
+@@ -3182,7 +3182,12 @@ fn kirana_plate(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4],
+     }
+     batch.fill(atlas, x + 1.0, y, w - 2.0, h, kirana_rgb(border));
+     batch.fill(atlas, x, y + 1.0, w, h - 2.0, kirana_rgb(border));
+-    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, kirana_rgb(fill));
++    // liquid glass: the body lets the scene through, the upper half and the top edge catch light
++    batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, h - 2.0, (kirana_rgb(fill) & 0x00FF_FFFF) | 0xDD00_0000);
++    if h >= 10.0 {
++        batch.fill(atlas, x + 1.0, y + 1.0, w - 2.0, ((h - 2.0) / 2.0).floor(), 0x1CFF_FFFF);
++        batch.fill(atlas, x + 3.0, y + 1.0, (w - 6.0).max(1.0), 1.0, 0x66FF_FFFF);
++    }
+ }
+ 
+ /// Kirana's look for vanilla's widget sprites (buttons, sliders, text fields, check boxes, tabs,
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index 9764448..7fe6323 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -795,8 +795,12 @@ impl Game<'_> {
+         let start = batch.vertices.len();
+         let atlas = &self.gui.atlas;
+         if let Some(background) = style.background {
+-            let [a, r, g, b] = background.to_be_bytes();
+-            batch.fill(atlas, x, y, w, h, rgba(r, g, b, a));
++            if horizon_client::level_loading::kirana_mode() {
++                Self::kirana_glass_box(batch, atlas, [x, y, w, h], background >> 24);
++            } else {
++                let [a, r, g, b] = background.to_be_bytes();
++                batch.fill(atlas, x, y, w, h, rgba(r, g, b, a));
++            }
+         }
+         let icons = pvp_hud::icon_column(lines);
+         let mut top = y + pvp_hud::PAD;
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 3e938a7..8b7a478 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -117,6 +117,11 @@ impl KiranaHud {
+         };
+         &mut self.places[at].1
+     }
++    /// Every layer's size in percent, for the settings page.
++    pub(super) fn scales(&mut self) -> Vec<(String, String)> {
++        self.load();
++        MOVABLE.iter().map(|(id, _)| ((*id).to_owned(), self.peek(id).scale.to_string())).collect()
++    }
+     pub(super) fn reset(&mut self) {
+         self.load();
+         self.places.clear();
+@@ -139,6 +144,23 @@ impl KiranaHud {
+ }
+ 
+ impl Game<'_> {
++    /// Kirana's glass for a HUD box in GUI pixels (`alpha` 0..255 is the player's opacity):
++    /// a dark translucent body, a lighter upper half, a rim and a line of light on top.
++    pub(in crate::game) fn kirana_glass_box(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, [x, y, w, h]: [f32; 4], alpha: u32) {
++        use crate::ui_theme::Ui;
++        let k = batch.scale;
++        let mut ui = Ui::new(atlas, batch, (0.0, 0.0));
++        let d = ui.density / k;
++        let (x, y, w, h) = (x * d, y * d, w * d, h * d);
++        let a = (alpha as f32 / 255.0).clamp(0.25, 1.0);
++        let c = |rgb: u32, al: f32| horizon_client::menu_style::hud_colour(rgb, (al.clamp(0.0, 1.0) * 255.0) as u8);
++        let r = (h / 2.0).min(12.0);
++        ui.rounded(x, y, w, h, r, c(0x16131c, 0.78 * a));
++        ui.rounded(x, y, w, h / 2.0, r, c(0xffffff, 0.04));
++        ui.border(x, y, w, h, r, c(0xffffff, 0.16));
++        ui.rounded(x + r, y + 1.0, (w - 2.0 * r).max(0.0), 1.0, 0.0, c(0xffffff, 0.26));
++        ui.finish();
++    }
+     /// After layer `id` drew from vertex `start`: moves it where the player placed it, and keeps
+     /// its box for the editor.
+     pub(super) fn kirana_place_layer(&mut self, id: &str, batch: &mut HudBatch, start: usize) {
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index aac761e..3ab22ff 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -248,6 +248,10 @@ const SOUND_ROWS: &[Row] = &[
+     Row { section: Some("LAINNYA"), key: "showSubtitles", label: "Subtitle suara", hint: "tulisan untuk setiap suara di sekitar", default: "false", control: Control::Toggle },
+ ];
+ 
++fn percent_i(v: i64) -> String {
++    format!("{v}%")
++}
++
+ fn pct(v: f64) -> String {
+     format!("{:.0}%", v * 100.0)
+ }
+@@ -338,6 +342,21 @@ const HUD_ROWS: &[Row] = &[
+         default: "alt",
+         control: Control::Choice(&[("alt", "Alt"), ("ctrlalt", "Ctrl+Alt"), ("off", "Mati")]),
+     },
++    Row { section: Some("UKURAN"), key: "hud:minecraft:hotbar", label: "Hotbar", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:player_health", label: "Darah & lapar", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:contextual_info_bar", label: "Bar XP", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:selected_item_name", label: "Nama barang", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:effects", label: "Efek", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:boss_overlay", label: "Bar bos", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:vehicle_health", label: "Darah tunggangan", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:overlay_message", label: "Pesan aksi", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:title", label: "Judul", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:scoreboard_sidebar", label: "Scoreboard", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:subtitle_overlay", label: "Subtitle", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:chat", label: "Obrolan", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:crosshair", label: "Crosshair", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:minecraft:tab_list", label: "Daftar pemain", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
++    Row { section: None, key: "hud:kirana:musik", label: "Musik & lirik", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+     pvp_toggle!(Some("WIDGET TAMBAHAN"), "hud_fps", "FPS", "frame per detik"),
+     pvp_toggle!(None, "hud_coords", "Koordinat", "posisi & arah hadap"),
+     pvp_toggle!(None, "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
+@@ -429,6 +448,7 @@ impl KiranaVideo {
+ 
+ /// The settings' current values by row key, read once a frame.
+ struct Values {
++    hud: Vec<(String, String)>,
+     pvp: horizon_client::pvp::Pvp,
+     file: horizon_client::options_file::OptionsFile,
+     gfx: HashMap<String, String>,
+@@ -442,6 +462,9 @@ impl Values {
+         if let Some(k) = key.strip_prefix("gfx:") {
+             return self.gfx.get(k).cloned();
+         }
++        if let Some(id) = key.strip_prefix("hud:") {
++            return self.hud.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone());
++        }
+         if let Some(id) = key.strip_prefix("pvp:") {
+             return pvp_opt(id).and_then(|o| o.switch(&self.pvp)).map(|b| b.to_string());
+         }
+@@ -568,13 +591,20 @@ impl Game<'_> {
+         page_rows(self.ui.options.page()).2
+     }
+ 
+-    fn kirana_values(&self) -> Values {
++    fn kirana_values(&mut self) -> Values {
+         let gfx = self.settings.horizon.serialize().lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+-        Values { pvp: self.settings.extras.pvp.clone(), file: self.settings.to_file(), gfx }
++        Values { hud: self.kirana_hud.scales(), pvp: self.settings.extras.pvp.clone(), file: self.settings.to_file(), gfx }
+     }
+ 
+     /// Set one row's key and apply it; `save` false while a slider is dragged.
+     fn kirana_apply(&mut self, key: &str, value: &str, save: bool) -> Result<()> {
++        if let Some(id) = key.strip_prefix("hud:") {
++            self.kirana_hud.get_mut(id).scale = value.parse().unwrap_or(100);
++            if save {
++                self.kirana_hud.save();
++            }
++            return Ok(());
++        }
+         if let Some(id) = key.strip_prefix("pvp:") {
+             if let Some(o) = pvp_opt(id)
+                 && o.switch(&self.settings.extras.pvp).map(|b| b.to_string()).as_deref() != Some(value)
+-- 
+2.56.1
+

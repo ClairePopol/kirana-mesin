@@ -1,0 +1,141 @@
+From afc087dcb1033ff1225935b848ef2d0cfce9e213 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 09:32:13 +0700
+Subject: [PATCH 04/14] Kirana: faster shader pack starts - index
+ block.properties rules by name (mc_Entity table no longer scans every rule
+ per state) and remember a classic pack's material-map demand per fingerprint
+ so a start loads resources and the pack once
+
+---
+ .../src/game/interface/shader_packs.rs        | 49 ++++++++++++++++++-
+ crates/horizon-shaders/src/block_ids.rs       | 19 +++++--
+ 2 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/shader_packs.rs b/crates/horizon-client/src/game/interface/shader_packs.rs
+index a842b5d..419a2d3 100644
+--- a/crates/horizon-client/src/game/interface/shader_packs.rs
++++ b/crates/horizon-client/src/game/interface/shader_packs.rs
+@@ -202,6 +202,49 @@ pub(super) fn active_pack<'a>(picked: &'a str, mods: &ModList) -> &'a str {
+ }
+ 
+ /// Whether the selected pack can read resource-pack material maps.
++/// The picked pack's path, for remembering what it asked for (Kirana).
++fn picked_pack_path(settings: &horizon_client::settings::Settings) -> Option<std::path::PathBuf> {
++    let picked = active_pack(&settings.horizon.shader_pack, &settings.mods);
++    (!picked.is_empty()).then(|| horizon_client::shader_pack_list::resolve(&Game::shader_packs_dir(), picked).1)
++}
++
++/// Kirana: a classic pack's material-map demand is only known once it has loaded, and a fresh
++/// process forgot it, so every start loaded the resources and the pack twice (measured: Bliss
++/// with a LabPBR resource pack, ready 18.8 s instead of ~11 s). It is remembered per pack file
++/// and fingerprint in `shaderpacks/.material-maps`; a changed pack is learned again.
++const MAPS_MEMORY: &str = ".material-maps";
++
++fn remembered_maps(path: &std::path::Path) -> Option<bool> {
++    let stamp = super::native_shaders::fingerprint(path)?;
++    let name = path.file_name()?.to_string_lossy().into_owned();
++    let text = std::fs::read_to_string(Game::shader_packs_dir().join(MAPS_MEMORY)).ok()?;
++    text.lines().find_map(|line| {
++        let mut it = line.split('\t');
++        (it.next()? == name && it.next()?.parse::<u64>().ok()? == stamp).then(|| it.next() == Some("1"))
++    })
++}
++
++fn remember_maps(path: &std::path::Path, on: bool) {
++    let (Some(stamp), Some(name)) = (super::native_shaders::fingerprint(path), path.file_name()) else {
++        return;
++    };
++    let name = name.to_string_lossy().into_owned();
++    if remembered_maps(path) == Some(on) {
++        return;
++    }
++    let file = Game::shader_packs_dir().join(MAPS_MEMORY);
++    let mut lines: Vec<String> = std::fs::read_to_string(&file)
++        .unwrap_or_default()
++        .lines()
++        .filter(|l| l.split('\t').next() != Some(name.as_str()))
++        .map(str::to_owned)
++        .collect();
++    lines.push(format!("{name}\t{stamp}\t{}", u8::from(on)));
++    if let Err(e) = std::fs::write(&file, lines.join("\n") + "\n") {
++        log::warn!("Kirana: could not remember the pack's material maps: {e}");
++    }
++}
++
+ pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings) -> bool {
+     let dev = std::env::var("HORIZON_SHADER_PACK").ok();
+     let picked = active_pack(
+@@ -233,7 +276,7 @@ fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_dem
+         horizon_shader_api::Pack::read_manifest(path)
+             .is_ok_and(|m| super::native_shaders::needs_material_maps(&m))
+     } else {
+-        classic_demand
++        classic_demand || remembered_maps(path).unwrap_or(false)
+     }
+ }
+ 
+@@ -737,6 +780,10 @@ impl Game<'_> {
+         {
+             let material_maps = renderer.shader_pack_material_maps();
+             if material_maps != horizon_client::sprites::labpbr_maps() {
++                // learned (or proven wrong): remembered for the next start, once
++                if let Some(path) = picked_pack_path(&self.settings) {
++                    remember_maps(&path, material_maps);
++                }
+                 horizon_client::sprites::set_labpbr_maps(material_maps);
+                 // Mark this dimension without a pack until the rebuilt renderer has its
+                 // maps, rather than drawing a material shader with temporary stand-ins.
+diff --git a/crates/horizon-shaders/src/block_ids.rs b/crates/horizon-shaders/src/block_ids.rs
+index 2f7546f..6714d6f 100644
+--- a/crates/horizon-shaders/src/block_ids.rs
++++ b/crates/horizon-shaders/src/block_ids.rs
+@@ -26,6 +26,10 @@ pub struct BlockIds {
+     pub notes: Vec<String>,
+     /// `id` takes the first matching rule in the file (`first_match`).
+     first_match: bool,
++    /// Each block name's rules, as indices into `rules` in their order: `id` looks up only
++    /// these instead of scanning every rule for every block state (a pack's mapping of all
++    /// 35k states took 3.6 s scanning; derived from `rules`, rebuilt wherever they change).
++    by_name: std::collections::HashMap<String, Vec<u32>>,
+ }
+ 
+ impl BlockIds {
+@@ -88,7 +92,15 @@ impl BlockIds {
+                 }
+             }
+         }
+-        out
++        out.indexed()
++    }
++
++    fn indexed(mut self) -> Self {
++        self.by_name.clear();
++        for (i, r) in self.rules.iter().enumerate() {
++            self.by_name.entry(r.name.clone()).or_default().push(i as u32);
++        }
++        self
+     }
+ 
+     /// Resolve `%tag` declarations against a world's current block tags. Re-resolving
+@@ -109,7 +121,7 @@ impl BlockIds {
+         // In the file's order, a tag's members where it stands: `id` ranks them after the
+         // individual assignments all the same (`first_match` doesn't).
+         out.rules.sort_by_key(|r| r.order);
+-        out
++        out.indexed()
+     }
+ 
+     /// The same where the first entry that matches wins, filters or not, a tag's members where
+@@ -130,7 +142,8 @@ impl BlockIds {
+     /// assignments take priority over tag assignments, regardless of filter count. Under
+     /// `first_match`, the first matching rule in the file.
+     pub fn id<'a>(&self, name: &str, properties: impl Fn(&str) -> Option<&'a str>) -> Option<i32> {
+-        let mut matching = self.rules.iter().filter(|r| r.name == name).filter(|r| {
++        let rules = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
++        let mut matching = rules.iter().map(|&i| &self.rules[i as usize]).filter(|r| {
+             r.filters
+                 .iter()
+                 .all(|(k, vs)| properties(k).is_some_and(|v| vs.iter().any(|x| x == v)))
+-- 
+2.56.1
+

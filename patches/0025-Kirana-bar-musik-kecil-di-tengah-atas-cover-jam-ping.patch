@@ -1,0 +1,1214 @@
+From 4b45d86572d98a147458e45f94aca40af1a649c8 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:31:15 +0700
+Subject: [PATCH] Kirana: bar musik kecil di tengah atas (cover, jam, ping &
+ FPS, lirik kecil), kartu Music/Statistik saat diklik dengan seek, panel
+ sistem beranimasi
+
+---
+ crates/horizon-client-render/src/hud.rs       |   3 +
+ crates/horizon-client/Cargo.toml              |   1 +
+ .../horizon-client/src/game/entities/pvp.rs   |   2 +-
+ .../src/game/interface/kirana_hud.rs          | 219 ++++--
+ .../src/game/interface/kirana_music.rs        | 673 +++++++++++++-----
+ .../src/game/interface/kirana_settings.rs     |   2 +-
+ 6 files changed, 665 insertions(+), 235 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
+index 0083021..ee23bfc 100644
+--- a/crates/horizon-client-render/src/hud.rs
++++ b/crates/horizon-client-render/src/hud.rs
+@@ -166,6 +166,8 @@ pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
+ }
+ /// The atlas slot the minimap extra draws into.
+ pub const MINIMAP_SPRITE: &str = "horizon/minimap";
++/// The atlas slot of the song's cover in Kirana's music widget (128 x 128).
++pub const COVER_SPRITE: &str = "horizon/kirana_cover";
+ /// A mod's own image (`mod_image`), drawn with `native_sprite`; big
+ /// enough for a world map's 1024 blocks at a block a pixel.
+ pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
+@@ -1146,6 +1148,7 @@ impl HudAtlas {
+             crate::minimap::SIZE as u32,
+             Vec::new(),
+         ));
++        images.push((COVER_SPRITE.into(), 128, 128, Vec::new()));
+         // A mod's own image (`mod_image`) and the mods' dynamic textures, only when a client
+         // mod is loaded.
+         if mod_image {
+diff --git a/crates/horizon-client/Cargo.toml b/crates/horizon-client/Cargo.toml
+index f9154c5..4361914 100644
+--- a/crates/horizon-client/Cargo.toml
++++ b/crates/horizon-client/Cargo.toml
+@@ -68,6 +68,7 @@ pollster = "0.4"
+ bytemuck = { version = "1.24", features = ["derive"] }
+ glam = "0.30"
+ png = "0.18"
++zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
+ sha2 = "0.10.9"
+ # Server resource packs are checked and cached by their SHA-1, as vanilla does.
+ sha1 = "0.10"
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index 115e586..ddc95bb 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -657,7 +657,7 @@ impl Game<'_> {
+         // The editor shows a widget with nothing to show yet by its name.
+         let editing = self.hud_editing();
+         for (id, on, corner, lines, size) in widgets {
+-            if !on || (horizon_client::level_loading::kirana_mode() && !editing && matches!(id, W::Coords | W::Fps)) {
++            if !on || (horizon_client::level_loading::kirana_mode() && !editing && matches!(id, W::Coords | W::Fps | W::Ping | W::Cps)) {
+                 continue;
+             }
+             let stand_in;
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 9852fd4..23122b9 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 18] = [
++pub(super) const MOVABLE: [(&str, &str); 20] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -31,7 +31,11 @@ pub(super) const MOVABLE: [(&str, &str); 18] = [
+     (INFO, "Info posisi"),
+     (LIRIK, "Lirik"),
+     (SISTEM, "Info sistem"),
++    (JAM, "Jam"),
++    (STAT, "Ping & FPS"),
+ ];
++pub(super) const JAM: &str = "kirana:jam";
++pub(super) const STAT: &str = "kirana:stat";
+ pub(super) const SISTEM: &str = "kirana:sistem";
+ pub(super) const LIRIK: &str = "kirana:lirik";
+ pub(super) const INFO: &str = "kirana:info";
+@@ -59,10 +63,20 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         MUSIC => super::kirana_music::default_rect((w, h)),
+         LIRIK => {
+             let r = super::kirana_music::default_rect((w, h));
+-            let k = r[2] / 400.0;
+-            [r[0], r[1] + 82.0 * k, r[2], 92.0 * k]
++            let k = r[2] / 300.0;
++            [r[0], r[1] + 54.0 * k, r[2], 30.0 * k]
+         }
+-        SISTEM => [6.0, 6.0, 150.0, 60.0],
++        JAM => {
++            let r = super::kirana_music::default_rect((w, h));
++            let k = r[2] / 300.0;
++            [r[0] - 72.0 * k, r[1] + 8.0 * k, 64.0 * k, 30.0 * k]
++        }
++        STAT => {
++            let r = super::kirana_music::default_rect((w, h));
++            let k = r[2] / 300.0;
++            [r[0] + r[2] + 8.0 * k, r[1] + 8.0 * k, 124.0 * k, 30.0 * k]
++        }
++        SISTEM => [6.0, 6.0, 150.0, 64.0],
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+@@ -96,15 +110,26 @@ impl Default for MapState {
+     }
+ }
+ 
+-/// What the system panel shows, read once a second.
++/// What the system panel and the music card show, read once a second.
+ #[derive(Default)]
+ pub(super) struct SysCache {
+     at: Option<std::time::Instant>,
+-    lines: Vec<String>,
+-    cpu_name: String,
++    pub(super) fps: u32,
++    pub(super) tps: f32,
++    pub(super) ping: Option<i32>,
++    pub(super) cpu: u64,
++    pub(super) ram: f64,
++    pub(super) packs: usize,
++    pub(super) shader: usize,
++    pub(super) mods: usize,
++    /// FPS of the last 40 seconds.
++    pub(super) hist: Vec<u32>,
++    pub(super) cpu_name: String,
+     cpu_prev: (u64, u64),
+     ticks: Option<(std::time::Instant, i64)>,
+-    tps: f32,
++    /// What the panel draws, easing toward the readings: CPU, RAM, FPS.
++    shown: [f32; 3],
++    shown_at: Option<std::time::Instant>,
+ }
+ 
+ #[derive(Default)]
+@@ -202,76 +227,138 @@ impl KiranaHud {
+ }
+ 
+ impl Game<'_> {
+-    /// The top left panel: speed (FPS, TPS, ping), the computer (CPU, RAM, processor) and what
+-    /// the game runs (resource packs, shader, mods). One glass pill of small lines.
++    /// Reads the system once a second: speed, the computer, what the game runs.
++    pub(super) fn kirana_sys_refresh(&mut self) {
++        if self.kirana_hud.sys.at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
++            return;
++        }
++        let (fps, _, _) = self.frame_reading();
++        let ping = self.own_latency().filter(|ms| *ms > 0);
++        let gt = self.world.game_time;
++        let packs = self.settings.resource_packs.iter().filter(|p| p.as_str() != "vanilla").count();
++        let shader = usize::from(!self.settings.horizon.shader_pack.is_empty());
++        let mods = self.settings.mods.enabled.len();
++        let sys = &mut self.kirana_hud.sys;
++        // real ticks per second, from the world's clock
++        if let Some((t0, g0)) = sys.ticks {
++            let dt = t0.elapsed().as_secs_f32();
++            if dt >= 1.0 {
++                sys.tps = ((gt - g0) as f32 / dt).clamp(0.0, 20.0);
++                sys.ticks = Some((std::time::Instant::now(), gt));
++            }
++        } else {
++            sys.ticks = Some((std::time::Instant::now(), gt));
++            sys.tps = 20.0;
++        }
++        if sys.cpu_name.is_empty() {
++            let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").map(|v| v.trim_start_matches([' ', '\t', ':']).to_owned()))).unwrap_or_else(|| "prosesor".into());
++            let name = name.split('@').next().unwrap_or(&name).replace("(R)", "").replace("(TM)", "").replace(" CPU", "").replace("  ", " ");
++            sys.cpu_name = name.trim().to_owned();
++        }
++        // CPU use over the last second, from /proc/stat
++        let (total, idle) = std::fs::read_to_string("/proc/stat")
++            .ok()
++            .and_then(|t| t.lines().next().map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()))
++            .map(|v| (v.iter().sum::<u64>(), v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0)))
++            .unwrap_or((0, 0));
++        let (dt, di) = (total.saturating_sub(sys.cpu_prev.0), idle.saturating_sub(sys.cpu_prev.1));
++        sys.cpu_prev = (total, idle);
++        sys.cpu = if dt > 0 { 100 - (100 * di / dt).min(100) } else { 0 };
++        sys.ram = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))).map_or(0.0, |kb| kb / 1048576.0);
++        sys.fps = fps;
++        sys.ping = ping;
++        sys.packs = packs;
++        sys.shader = shader;
++        sys.mods = mods;
++        sys.hist.push(fps);
++        if sys.hist.len() > 40 {
++            sys.hist.remove(0);
++        }
++        sys.at = Some(std::time::Instant::now());
++    }
++
++    /// The top left panel: a glass card with a pulsing dot, the FPS large over its history, CPU
++    /// and RAM as bars that ease to their readings, and chips for TPS, ping and what runs.
+     pub(super) fn draw_kirana_system(&mut self, batch: &mut HudBatch) {
+         use crate::ui_theme::{Face, Ui};
+         if !horizon_client::level_loading::kirana_mode() || self.player.is_none() {
+             return;
+         }
+-        let stale = self.kirana_hud.sys.at.is_none_or(|t| t.elapsed().as_secs_f32() >= 1.0);
+-        if stale {
+-            let (fps, _, _) = self.frame_reading();
+-            let ping = self.own_latency().filter(|ms| *ms > 0);
+-            // real ticks per second, from the world's clock
+-            let gt = self.world.game_time;
+-            let sys = &mut self.kirana_hud.sys;
+-            if let Some((t0, g0)) = sys.ticks {
+-                let dt = t0.elapsed().as_secs_f32();
+-                if dt >= 1.0 {
+-                    sys.tps = ((gt - g0) as f32 / dt).clamp(0.0, 20.0);
+-                    sys.ticks = Some((std::time::Instant::now(), gt));
+-                }
+-            } else {
+-                sys.ticks = Some((std::time::Instant::now(), gt));
+-                sys.tps = 20.0;
+-            }
+-            let tps = sys.tps;
+-            if sys.cpu_name.is_empty() {
+-                let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").map(|v| v.trim_start_matches([' ', '\t', ':']).to_owned()))).unwrap_or_else(|| "prosesor".into());
+-                let name = name.split('@').next().unwrap_or(&name).replace("(R)", "").replace("(TM)", "").replace(" CPU", "").replace("  ", " ");
+-                sys.cpu_name = name.trim().to_owned();
+-            }
+-            // CPU use over the last second, from /proc/stat
+-            let (total, idle) = std::fs::read_to_string("/proc/stat")
+-                .ok()
+-                .and_then(|t| t.lines().next().map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()))
+-                .map(|v| (v.iter().sum::<u64>(), v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0)))
+-                .unwrap_or((0, 0));
+-            let (dt, di) = (total.saturating_sub(sys.cpu_prev.0), idle.saturating_sub(sys.cpu_prev.1));
+-            sys.cpu_prev = (total, idle);
+-            let cpu = if dt > 0 { 100 - (100 * di / dt).min(100) } else { 0 };
+-            let ram = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))).map_or(0.0, |kb| kb / 1048576.0);
+-            let packs = self.settings.resource_packs.iter().filter(|p| p.as_str() != "vanilla").count();
+-            let shader = usize::from(!self.settings.horizon.shader_pack.is_empty());
+-            let mods = self.settings.mods.enabled.len();
+-            let sys = &mut self.kirana_hud.sys;
+-            sys.lines = vec![
+-                format!("FPS {fps}  ·  TPS {tps:.0}  ·  Ping {}", ping.map_or("–".to_owned(), |m| format!("{m} ms"))),
+-                format!("CPU {cpu}%  ·  RAM {ram:.1} GB"),
+-                sys.cpu_name.clone(),
+-                format!("Resource pack {packs}  ·  Shader {shader}  ·  Mod {mods}"),
+-            ];
+-            sys.at = Some(std::time::Instant::now());
++        self.kirana_sys_refresh();
++        let t = {
++            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++            START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
++        };
++        // ease what is shown toward the readings
++        let sys = &mut self.kirana_hud.sys;
++        let dt = sys.shown_at.map_or(0.016, |a| a.elapsed().as_secs_f32()).min(0.1);
++        sys.shown_at = Some(std::time::Instant::now());
++        let target = [sys.cpu as f32, (sys.ram as f32 / 16.0 * 100.0).clamp(0.0, 100.0), sys.fps as f32];
++        let k = 1.0 - (-dt * 6.0).exp();
++        for (shown, to) in sys.shown.iter_mut().zip(target) {
++            *shown += (to - *shown) * k;
+         }
+-        let lines = self.kirana_hud.sys.lines.clone();
+-        let (k, _gh) = (batch.scale, batch.height);
++        let (shown, fps, tps, ping, packs, shader, mods, ram) = (sys.shown, sys.fps, sys.tps, sys.ping, sys.packs, sys.shader, sys.mods, sys.ram);
++        let hist = sys.hist.clone();
++        let cpu_name = sys.cpu_name.clone();
++        let (gw, _gh, sc) = (batch.width, batch.height, batch.scale);
++        let _ = gw;
+         let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
+-        let d = k / ui.density;
++        let d = sc / ui.density;
+         let c = |rgb: u32, a: f32| horizon_client::menu_style::hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
+-        let size = 11.0;
+-        let w = lines.iter().map(|l| ui.measure(Face::Medium, size, l)).fold(0.0, f32::max) + 28.0;
+-        let line_h = 16.0;
+-        let h = lines.len() as f32 * line_h + 16.0;
+-        let (x, y) = (6.0 * d, 6.0 * d);
+-        ui.rounded(x, y, w, h, 14.0, c(0x16131c, 0.72 * glass_alpha()));
++        let ga = glass_alpha();
++        let (x, y, w, h) = (6.0 * d, 6.0 * d, 176.0, 118.0);
++        ui.rounded(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 17.0, c(0xe8708f, 0.07));
++        ui.rounded(x, y, w, h, 14.0, c(0x16131c, 0.74 * ga));
+         ui.rounded(x, y, w, h / 2.0, 14.0, c(0xffffff, 0.04));
+         ui.border(x, y, w, h, 14.0, c(0xffffff, 0.16));
+         ui.rounded(x + 14.0, y + 1.0, w - 28.0, 1.0, 0.0, c(0xffffff, 0.26));
+-        for (i, l) in lines.iter().enumerate() {
+-            let a = if i == 2 { 0.55 } else { 0.92 };
+-            ui.text(Face::Medium, size, x + 14.0, y + 8.0 + i as f32 * line_h, c(0xf4ece1, a), l);
++        // title with a heartbeat dot
++        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
++        ui.rounded(x + 12.0, y + 11.0, 8.0, 8.0, 4.0, c(0x9cc59a, 0.2 + 0.25 * pulse));
++        ui.rounded(x + 14.0, y + 13.0, 4.0, 4.0, 2.0, c(0x9cc59a, 1.0));
++        ui.text(Face::Mono, 9.0, x + 26.0, y + 11.0, c(0xf4ece1, 0.55), "SISTEM");
++        // FPS over its history
++        let fcol = if shown[2] >= 60.0 { 0x9cc59a } else if shown[2] >= 30.0 { 0xf2c46d } else { 0xe8708f };
++        let big = format!("{}", shown[2].round() as u32);
++        ui.text(Face::SemiBold, 24.0, x + 12.0, y + 24.0, c(fcol, 1.0), &big);
++        let bw = ui.measure(Face::SemiBold, 24.0, &big);
++        ui.text(Face::Mono, 9.0, x + 16.0 + bw, y + 40.0, c(0xf4ece1, 0.5), "FPS");
++        let top = hist.iter().copied().max().unwrap_or(60).max(30) as f32;
++        let (gx, gwid) = (x + 96.0, 68.0);
++        let n = hist.len().max(1);
++        let step = gwid / 40.0;
++        for (i, v) in hist.iter().enumerate() {
++            let bh = (*v as f32 / top * 26.0).clamp(2.0, 26.0);
++            let xx = gx + gwid - (n - i) as f32 * step;
++            ui.rounded(xx, y + 50.0 - bh, (step - 1.0).max(1.0), bh, 1.0, c(fcol, 0.3 + 0.6 * i as f32 / n as f32));
++        }
++        // CPU and RAM
++        for (k, (label, frac, text)) in [("CPU", shown[0] / 100.0, format!("{:.0}%", shown[0])), ("RAM", shown[1] / 100.0, format!("{ram:.1} GB"))].into_iter().enumerate() {
++            let yy = y + 56.0 + k as f32 * 15.0;
++            ui.text(Face::Mono, 9.0, x + 12.0, yy, c(0xf4ece1, 0.55), label);
++            let (bx, bwid) = (x + 38.0, w - 38.0 - 58.0);
++            ui.rounded(bx, yy + 3.0, bwid, 5.0, 2.5, c(0xffffff, 0.12));
++            let hue = if frac < 0.6 { 0x9cc59a } else if frac < 0.85 { 0xf2c46d } else { 0xe8708f };
++            ui.rounded(bx, yy + 3.0, (bwid * frac).max(5.0), 5.0, 2.5, c(hue, 1.0));
++            let tw = ui.measure(Face::SemiBold, 10.0, &text);
++            ui.text(Face::SemiBold, 10.0, x + w - 10.0 - tw, yy - 1.0, c(0xf4ece1, 0.9), &text);
+         }
++        // chips
++        let mut cx = x + 12.0;
++        for text in [format!("TPS {tps:.0}"), format!("{}", ping.map_or("ping –".to_owned(), |m| format!("{m} ms"))), format!("P{packs} S{shader} M{mods}")] {
++            let wd = ui.measure(Face::SemiBold, 9.5, &text) + 12.0;
++            ui.rounded(cx, y + 88.0, wd, 16.0, 8.0, c(0xffffff, 0.08));
++            ui.text(Face::SemiBold, 9.5, cx + 6.0, y + 90.0, c(0xf4ece1, 0.9), &text);
++            cx += wd + 4.0;
++        }
++        let cn = {
++            let mut name = cpu_name.clone();
++            while ui.measure(Face::Regular, 9.0, &name) > w - 20.0 && name.pop().is_some() {}
++            name
++        };
++        ui.text(Face::Regular, 9.0, x + 12.0, y + 106.0, c(0xf4ece1, 0.42), &cn);
++        let _ = fps;
+         ui.finish();
+     }
+ 
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 194c596..0353382 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -20,10 +20,16 @@ const INK: u32 = 0x16131c;
+ const CREAM: u32 = 0xf4ece1;
+ 
+ /// The bar's size and the gap to the lyric pill, in dp.
+-const BAR_W: f32 = 400.0;
+-const BAR_H: f32 = 72.0;
+-const GAP: f32 = 10.0;
+-const LYRIC_H: f32 = 92.0;
++const PILL_W: f32 = 300.0;
++const PILL_H: f32 = 46.0;
++const CHIP_H: f32 = 30.0;
++const CLOCK_W: f32 = 64.0;
++const STAT_W: f32 = 124.0;
++const GAP: f32 = 8.0;
++const CARD_W: f32 = 380.0;
++const CARD_H: f32 = 214.0;
++const LYR1: f32 = 30.0;
++const LYR3: f32 = 66.0;
+ 
+ mod glyph {
+     pub const NOTE: [&str; 9] = ["....#####", "....#####", "....#...#", "....#...#", "....#...#", ".####.###", "#####.###", "#####....", ".###....."];
+@@ -43,6 +49,21 @@ enum Part {
+     Both,
+     Bar,
+     Lyric,
++    Clock,
++    Stat,
++}
++
++/// What a place on the music widget does when clicked.
++#[derive(Clone, Copy)]
++enum Hit {
++    Ctl(Control),
++    Open,
++    Close,
++    Tab(u8),
++    Gear,
++    Seek,
++    /// The open card itself: a click on it that is no button does nothing.
++    Card,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -50,6 +71,8 @@ pub(super) enum Control {
+     Previous,
+     PlayPause,
+     Next,
++    /// Jump to this fraction of the song.
++    Seek(f32),
+ }
+ 
+ impl Control {
+@@ -58,6 +81,7 @@ impl Control {
+             Control::Previous => "Previous",
+             Control::PlayPause => "PlayPause",
+             Control::Next => "Next",
++            Control::Seek(_) => "SetPosition",
+         }
+     }
+ }
+@@ -73,6 +97,9 @@ pub(super) struct Song {
+     pub position: f64,
+     pub read_at: Option<Instant>,
+     pub length: f64,
++    /// The cover's address and the player's track id (for seeking).
++    pub art: String,
++    pub track: String,
+     /// Line-synced lyrics: (start in seconds, line). None while looking, empty when none.
+     pub lyrics: Option<Arc<Vec<(f64, String)>>>,
+ }
+@@ -91,7 +118,15 @@ pub(super) struct KiranaMusic {
+     song: Arc<Mutex<Option<Song>>>,
+     tx: Option<mpsc::Sender<Control>>,
+     /// The buttons drawn this frame, in GUI pixels before the layer's move.
+-    hits: Vec<([f32; 4], Control)>,
++    hits: Vec<([f32; 4], Hit)>,
++    /// The open card (tabs Music / Statistik): open or not, since when it changed, the tab.
++    open: bool,
++    toggled: Option<Instant>,
++    tab: u8,
++    cover: Arc<Mutex<Option<Cover>>>,
++    cover_shown: String,
++    cover_rect: Option<horizon_client::hud::Rect>,
++    accent: Option<u32>,
+     pub(super) settings_read: bool,
+     pub(super) on: bool,
+     pub(super) lyrics: bool,
+@@ -117,7 +152,7 @@ impl KiranaMusic {
+         self.on = get("musik").is_some_and(|v| v == "true");
+         self.lyrics = get("lirik").is_none_or(|v| v != "false");
+         self.keys = get("musikPintas").unwrap_or_else(|| "alt".into());
+-        self.lines = if get("lirikBaris").is_some_and(|v| v == "1") { 1 } else { 3 };
++        self.lines = if get("lirikBaris").is_some_and(|v| v == "3") { 3 } else { 1 };
+         self.separate = get("lirikGaya").is_some_and(|v| v == "terpisah");
+         self.times = get("musikWaktu").is_none_or(|v| v != "false");
+     }
+@@ -129,7 +164,7 @@ impl KiranaMusic {
+             "lirik" => self.lyrics = value != "false",
+             "musikPintas" => self.keys = value.to_owned(),
+             "lirikGaya" => self.separate = value == "terpisah",
+-            "lirikBaris" => self.lines = if value == "1" { 1 } else { 3 },
++            "lirikBaris" => self.lines = if value == "3" { 3 } else { 1 },
+             "musikWaktu" => self.times = value != "false",
+             _ => {}
+         }
+@@ -143,7 +178,8 @@ impl KiranaMusic {
+         let (tx, rx) = mpsc::channel();
+         self.tx = Some(tx);
+         let song = self.song.clone();
+-        std::thread::Builder::new().name("kirana-musik".into()).spawn(move || watch(song, rx)).ok();
++        let cover = self.cover.clone();
++        std::thread::Builder::new().name("kirana-musik".into()).spawn(move || watch(song, cover, rx)).ok();
+     }
+ 
+     pub(super) fn send(&self, c: Control) {
+@@ -152,6 +188,18 @@ impl KiranaMusic {
+         }
+     }
+ 
++    fn open_value(&self) -> f32 {
++        let t = self.toggled.map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0));
++        let e = 1.0 - (1.0 - t).powi(3);
++        if self.open { e } else { 1.0 - e }
++    }
++    fn set_open(&mut self, open: bool) {
++        if self.open != open {
++            self.open = open;
++            self.toggled = Some(Instant::now());
++        }
++    }
++
+     fn song(&self) -> Option<Song> {
+         self.song.lock().ok()?.clone()
+     }
+@@ -201,13 +249,15 @@ fn read(player: &str) -> Option<Song> {
+         position: micros(&position["data"]),
+         read_at: Some(Instant::now()),
+         length: micros(&m["mpris:length"]["data"]),
++        art: m["mpris:artUrl"]["data"].as_str().unwrap_or_default().to_owned(),
++        track: m["mpris:trackid"]["data"].as_str().unwrap_or_default().to_owned(),
+         lyrics: None,
+     })
+ }
+ 
+ /// The thread: reads the player once a second, looks the lyrics up when the song changes and
+ /// passes the buttons on.
+-fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
++fn watch(song: Arc<Mutex<Option<Song>>>, cover: Arc<Mutex<Option<Cover>>>, rx: mpsc::Receiver<Control>) {
+     let demo = std::env::var_os("KIRANA_MUSIK_DEMO").is_some();
+     let mut current: Option<String> = None;
+     let mut lyrics: Option<Arc<Vec<(f64, String)>>> = None;
+@@ -216,7 +266,7 @@ fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
+     loop {
+         // the playing one first, then any paused
+         let found = if demo {
+-            Some(Song { player: "spotify".into(), title: "Evaluasi".into(), artist: "Hindia".into(), playing: true, position: 24.0 + started.elapsed().as_secs_f64(), read_at: Some(Instant::now()), length: 263.0, lyrics: None })
++            Some(Song { player: "spotify".into(), title: "Evaluasi".into(), artist: "Hindia".into(), playing: true, position: 24.0 + started.elapsed().as_secs_f64(), read_at: Some(Instant::now()), length: 263.0, art: String::new(), track: String::new(), lyrics: None })
+         } else {
+             let mut best: Option<Song> = None;
+             for p in players() {
+@@ -233,6 +283,16 @@ fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
+         if key != current {
+             current = key.clone();
+             lyrics = None;
++            if let Some(s) = found.as_ref().filter(|s| !s.art.is_empty()) {
++                let (art, cover) = (s.art.clone(), cover.clone());
++                std::thread::spawn(move || {
++                    if let Some(c) = fetch_cover(&art)
++                        && let Ok(mut slot) = cover.lock()
++                    {
++                        *slot = Some(c);
++                    }
++                });
++            }
+             if let (Some(s), Some(key)) = (&found, key) {
+                 let (tx, artist, title, length) = (ltx.clone(), s.artist.clone(), s.title.clone(), s.length);
+                 std::thread::spawn(move || {
+@@ -254,13 +314,21 @@ fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
+         }
+         // a second, or a button
+         if let Ok(c) = rx.recv_timeout(Duration::from_millis(900)) {
+-            let player = song.lock().ok().and_then(|s| s.as_ref().map(|s| s.player.clone()));
++            let (player, track, length) = song.lock().ok().and_then(|s| s.as_ref().map(|s| (s.player.clone(), s.track.clone(), s.length))).unwrap_or_default();
++            let player = (!player.is_empty()).then_some(player);
+             if let Some(p) = player
+                 && !demo
+             {
+                 let name = players().into_iter().find(|n| n.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next() == Some(p.as_str()));
+                 if let Some(name) = name {
+-                    busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
++                    if let Control::Seek(f) = c {
++                        if !track.is_empty() && length > 0.0 {
++                            let micros = ((f.clamp(0.0, 1.0) as f64) * length * 1e6) as i64;
++                            busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition", "ox", &track, &micros.to_string()]);
++                        }
++                    } else {
++                        busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
++                    }
+                 }
+             }
+             std::thread::sleep(Duration::from_millis(120));
+@@ -268,6 +336,91 @@ fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
+     }
+ }
+ 
++// ---------------------------------------------------------------- the cover
++
++/// A cover, 128 x 128 RGBA, and the colour it gives the widget.
++pub(super) struct Cover {
++    url: String,
++    rgba: Vec<u8>,
++    accent: u32,
++}
++
++fn fetch_cover(url: &str) -> Option<Cover> {
++    let bytes: Vec<u8> = if let Some(path) = url.strip_prefix("file://") {
++        std::fs::read(path.replace("%20", " ")).ok()?
++    } else if url.starts_with("http") {
++        use std::io::Read;
++        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
++        let mut out = Vec::new();
++        agent.get(url).call().ok()?.into_reader().take(6 << 20).read_to_end(&mut out).ok()?;
++        out
++    } else {
++        return None;
++    };
++    let (w, h, px, channels) = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
++        let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().ok()?;
++        let mut buf = vec![0; reader.output_buffer_size()?];
++        let info = reader.next_frame(&mut buf).ok()?;
++        let channels = match info.color_type {
++            png::ColorType::Rgba => 4,
++            png::ColorType::Rgb => 3,
++            _ => return None,
++        };
++        buf.truncate(info.buffer_size());
++        (info.width as usize, info.height as usize, buf, channels)
++    } else if bytes.starts_with(&[0xff, 0xd8]) {
++        let mut d = zune_jpeg::JpegDecoder::new(&bytes[..]);
++        d.decode_headers().ok()?;
++        let (w, h) = d.dimensions()?;
++        (w, h, d.decode().ok()?, 3)
++    } else {
++        return None;
++    };
++    if w < 8 || h < 8 || px.len() < w * h * channels {
++        return None;
++    }
++    // the middle square, boxed down to 128
++    let side = w.min(h);
++    let (ox, oy) = ((w - side) / 2, (h - side) / 2);
++    let mut rgba = vec![255u8; 128 * 128 * 4];
++    let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
++    for y in 0..128 {
++        for x in 0..128 {
++            let (x0, x1) = (ox + x * side / 128, ox + ((x + 1) * side / 128).max(x * side / 128 + 1));
++            let (y0, y1) = (oy + y * side / 128, oy + ((y + 1) * side / 128).max(y * side / 128 + 1));
++            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
++            for yy in (y0..y1.min(h)).step_by(2) {
++                for xx in (x0..x1.min(w)).step_by(2) {
++                    let i = (yy * w + xx) * channels;
++                    r += u32::from(px[i]);
++                    g += u32::from(px[i + 1]);
++                    b += u32::from(px[i + 2]);
++                    n += 1;
++                }
++            }
++            let n = n.max(1);
++            let o = (y * 128 + x) * 4;
++            let (r, g, b) = ((r / n) as u8, (g / n) as u8, (b / n) as u8);
++            rgba[o..o + 3].copy_from_slice(&[r, g, b]);
++            // the colour comes from what is bright and not grey
++            let (mx, mn) = (r.max(g).max(b) as f32, r.min(g).min(b) as f32);
++            let wgt = (mx - mn) / 255.0 * (mx / 255.0);
++            sr += f32::from(r) * wgt;
++            sg += f32::from(g) * wgt;
++            sb += f32::from(b) * wgt;
++            sw += wgt;
++        }
++    }
++    let accent = if sw > 8.0 {
++        let (r, g, b) = (sr / sw, sg / sw, sb / sw);
++        let k = 235.0 / r.max(g).max(b).max(1.0);
++        (((r * k) as u32).min(255) << 16) | (((g * k) as u32).min(255) << 8) | ((b * k) as u32).min(255)
++    } else {
++        0
++    };
++    Some(Cover { url: url.to_owned(), rgba, accent })
++}
++
+ // ---------------------------------------------------------------- lyrics
+ 
+ fn encode(text: &str) -> String {
+@@ -381,195 +534,298 @@ fn line_progress(lines: &[(f64, String)], i: usize, now: f64) -> f32 {
+ 
+ // ---------------------------------------------------------------- drawing
+ 
+-/// The widget's place before the player moves it: top middle, under the boss bars, in GUI px.
++/// The widget's place before the player moves it: top middle, in GUI px (the editor's frame).
+ pub(super) fn default_rect((w, h): (f32, f32)) -> [f32; 4] {
+-    let k = (w / 1040.0).min(h / 700.0).max(0.25);
+-    let (bw, bh) = (BAR_W * k, (BAR_H + GAP + LYRIC_H) * k);
+-    [((w - bw) / 2.0).round(), 24.0, bw, bh]
++    let k = (w / 1040.0).max(0.25).min(h / 700.0 * 1.0 + 1.0);
++    let (bw, bh) = (PILL_W * k, (PILL_H + GAP + LYR1) * k);
++    [((w - bw) / 2.0).round(), 20.0 * k, bw, bh]
+ }
+ 
+ impl Game<'_> {
+-    /// The music bar and lyric, when something plays (or its stand-in in the HUD editor).
++    /// The music row: the clock, the bar (or the open card), the ping and FPS, and the lyric.
+     pub(super) fn draw_kirana_music_layers(&mut self, batch: &mut HudBatch) {
+         self.kirana_music.read_settings();
++        use super::kirana_hud::{JAM, LIRIK, MUSIC, STAT};
++        self.kirana_layer(JAM, batch, |g, b| g.draw_kirana_music(b, Part::Clock));
+         if self.kirana_music.separate {
+-            self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Bar));
+-            self.kirana_layer(super::kirana_hud::LIRIK, batch, |g, b| g.draw_kirana_music(b, Part::Lyric));
++            self.kirana_layer(MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Bar));
++            self.kirana_layer(LIRIK, batch, |g, b| g.draw_kirana_music(b, Part::Lyric));
+         } else {
+-            self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Both));
++            self.kirana_layer(MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Both));
+         }
++        self.kirana_layer(STAT, batch, |g, b| g.draw_kirana_music(b, Part::Stat));
+     }
+ 
+     fn draw_kirana_music(&mut self, batch: &mut HudBatch, part: Part) {
+         if !horizon_client::level_loading::kirana_mode() {
+             return;
+         }
+-        self.kirana_music.read_settings();
+         let editing = self.hud_editing();
+         if !self.kirana_music.on && !editing {
+             return;
+         }
+         self.kirana_music.start();
++        self.kirana_sys_refresh();
+         let song = self.kirana_music.song().or_else(|| {
+-            editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])) , ..Song::default() })
++            editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])), ..Song::default() })
+         });
+-        let Some(song) = song else {
++        let needs_song = !matches!(part, Part::Clock | Part::Stat);
++        if song.is_none() && needs_song {
+             self.kirana_music.hits.clear();
+             return;
+-        };
+-        let now = song.now();
+-        let scale = batch.scale;
+-        let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
+-        let to_gui = ui.density / scale;
+-        let [gx, gy, _, _] = default_rect((ui.w * to_gui, ui.h * to_gui));
+-        let (x, y) = (gx / to_gui, gy / to_gui);
+-        let t = self.kirana_music_clock();
+-        let free = self.screen != super::Screen::Playing || !self.captured;
+-        let cursor = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor).map(|(cx, cy)| (cx / to_gui, cy / to_gui));
+-        let hits = &mut self.kirana_music.hits;
+-        if part != Part::Lyric {
+-            hits.clear();
+-        }
+-
+-        let accent = accent_of(&song.title, &song.artist);
+-        if part != Part::Lyric {
+-        // the bar: glass with the light on its top edge and a glow of the song's colour
+-        ui.rounded(x - 3.0, y - 3.0, BAR_W + 6.0, BAR_H + 6.0, 27.0, col(accent, 0.10));
+-        ui.rounded(x, y, BAR_W, BAR_H, 24.0, col(INK, 0.72 * super::kirana_hud::glass_alpha()));
+-        ui.rounded(x, y, BAR_W, BAR_H / 2.0, 24.0, col(0xffffff, 0.04));
+-        ui.rounded(x, y + BAR_H - 20.0, BAR_W, 20.0, 24.0, col(accent, 0.06));
+-        ui.border(x, y, BAR_W, BAR_H, 24.0, col(0xffffff, 0.16));
+-        ui.rounded(x + 24.0, y + 1.0, BAR_W - 48.0, 1.0, 0.0, col(0xffffff, 0.3));
+-        // the disc: a ring in the song's colour with dancing bars, a note while paused
+-        let (dx, dy) = (x + 12.0, y + 10.0);
+-        ui.rounded(dx, dy, 52.0, 52.0, 26.0, col(accent, 0.20));
+-        ui.border(dx, dy, 52.0, 52.0, 26.0, col(accent, 0.55));
+-        ui.rounded(dx + 6.0, dy + 6.0, 40.0, 40.0, 20.0, col(INK, 0.55));
+-        if song.playing {
+-            for k in 0..5 {
+-                let wave = ((t * (4.5 + k as f32 * 1.1) + k as f32 * 1.9).sin() * 0.5 + 0.5) * 0.8 + 0.2;
+-                let h = 5.0 + 20.0 * wave;
+-                ui.rounded(dx + 12.0 + k as f32 * 6.0, dy + 38.0 - h, 3.5, h, 1.7, col(accent, 0.95));
+-            }
+-        } else {
+-            draw_icon(&mut ui, &glyph::NOTE, dx + 15.0, dy + 15.0, 22.0, col(accent, 0.85));
+-        }
+-        // title, artist · player
+-        let tx = x + 76.0;
+-        let room = BAR_W - 76.0 - 124.0;
+-        let title_size = ui.fit(Face::SemiBold, 14.5, &song.title, room).max(11.0);
+-        let title = fit_text(&ui, Face::SemiBold, title_size, &song.title, room);
+-        ui.text(Face::SemiBold, title_size, tx, y + 11.0, col(CREAM, 1.0), &title);
+-        let who = if song.artist.is_empty() { song.player.clone() } else { format!("{} · {}", song.artist, song.player) };
+-        let who = fit_text(&ui, Face::Regular, 11.5, &who, room);
+-        ui.text(Face::Regular, 11.5, tx, y + 31.0, col(CREAM, 0.58), &who);
+-        // progress with a knob, and the times
+-        let (px, pw) = (tx, BAR_W - 76.0 - 18.0);
+-        let ty = y + 52.0;
+-        ui.rounded(px, ty, pw, 4.0, 2.0, col(0xffffff, 0.14));
+-        if song.length > 0.0 {
+-            let f = (now / song.length).clamp(0.0, 1.0) as f32;
+-            ui.rounded(px, ty, (pw * f).max(4.0), 4.0, 2.0, col(accent, 1.0));
+-            ui.rounded(px + pw * f - 4.5, ty - 2.5, 9.0, 9.0, 4.5, col(CREAM, 1.0));
+-            if self.kirana_music.times {
+-            let left = format!("{}:{:02}", (now as u32) / 60, (now as u32) % 60);
+-            let all = format!("{}:{:02}", (song.length as u32) / 60, (song.length as u32) % 60);
+-            ui.text(Face::Mono, 9.5, px, ty + 8.0, col(CREAM, 0.5), &left);
+-            let aw = ui.measure(Face::Mono, 9.5, &all);
+-            ui.text(Face::Mono, 9.5, px + pw - aw, ty + 8.0, col(CREAM, 0.5), &all);
+-            }
+         }
+-        // the buttons
+-        let cy = y + 26.0;
+-        for (k, (c, glyph, big)) in [(Control::Previous, &glyph::PREV, false), (Control::PlayPause, if song.playing { &glyph::PAUSE } else { &glyph::PLAY }, true), (Control::Next, &glyph::NEXT, false)].into_iter().enumerate() {
+-            let r = if big { 18.0 } else { 14.0 };
+-            let bx = x + BAR_W - 100.0 + k as f32 * 36.0;
+-            let over = free && cursor.is_some_and(|(mx, my)| (mx - bx).powi(2) + (my - cy).powi(2) <= r * r);
+-            if big {
+-                ui.rounded(bx - r - 2.0, cy - r - 2.0, r * 2.0 + 4.0, r * 2.0 + 4.0, r + 2.0, col(accent, 0.22));
+-                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(if over { 0xffffff } else { accent }, if over { 0.95 } else { 1.0 }));
+-                ui.rounded(bx - r + 3.0, cy - r + 1.0, r * 2.0 - 6.0, r, r - 3.0, col(0xffffff, 0.16));
+-            } else {
+-                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(0xffffff, if over { 0.2 } else { 0.07 }));
++        let song = song.unwrap_or_default();
++        // a new cover goes up into its atlas slot
++        let mut cover_accent = None;
++        if let Some(c) = self.kirana_music.cover.lock().ok().and_then(|g| g.as_ref().map(|c| (c.url.clone(), c.rgba.clone(), c.accent))) {
++            if c.0 == song.art && !c.1.is_empty() {
++                if self.kirana_music.cover_shown != c.0
++                    && let Some(rect) = self.gui.atlas.sprites.get(horizon_client::hud::COVER_SPRITE).copied()
++                {
++                    let (aw, ah) = (self.gui.atlas.width as f32, self.gui.atlas.height as f32);
++                    self.map_patches.push(horizon_client::font::Patch { x: (rect.u0 * aw).round() as u32, y: (rect.v0 * ah).round() as u32, width: 128, height: 128, rgba: c.1 });
++                    self.kirana_music.cover_shown = c.0.clone();
++                    self.kirana_music.cover_rect = Some(rect);
++                    self.kirana_music.accent = (c.2 != 0).then_some(c.2);
++                }
++                cover_accent = if self.kirana_music.cover_shown == song.art { self.kirana_music.accent } else { None };
+             }
+-            let sz = if big { 14.0 } else { 11.0 };
+-            draw_icon(&mut ui, glyph, bx - sz / 2.0, cy - sz / 2.0, sz, col(if big { INK } else { CREAM }, 0.95));
+-            hits.push(([(bx - r) * to_gui, (cy - r) * to_gui, r * 2.0 * to_gui, r * 2.0 * to_gui], c));
+         }
++        let have_cover = cover_accent.is_some() || (self.kirana_music.cover_shown == song.art && !song.art.is_empty() && self.kirana_music.cover_rect.is_some());
++        let accent = cover_accent.unwrap_or_else(|| accent_of(&song.title, &song.artist));
++        let now = song.now();
++        let open_e = self.kirana_music.open_value();
++        let sys_fps = self.kirana_hud.sys.fps;
++        let sys_ping = self.kirana_hud.sys.ping;
++        let tab = self.kirana_music.tab;
++        let hist = self.kirana_hud.sys.hist.clone();
++        let (cpu, ram, tps, packs, shader, mods, cpu_name) = {
++            let s = &self.kirana_hud.sys;
++            (s.cpu, s.ram, s.tps, s.packs, s.shader, s.mods, s.cpu_name.clone())
++        };
++        let (separate, three, show_lyrics, show_times) = (self.kirana_music.separate, self.kirana_music.lines == 3, self.kirana_music.lyrics, self.kirana_music.times);
++        let t = self.kirana_music_clock();
++        let free = self.screen != super::Screen::Playing || !self.captured;
++        let scale = batch.scale;
++        let cursor_dp = self.cursor;
++        let mut ui = Ui::new(&self.gui.atlas, batch, cursor_dp);
++        let to_gui = ui.density / scale;
++        let cursor = {
++            let c = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor);
++            c.map(|(cx, cy)| (cx / to_gui, cy / to_gui))
++        };
++        let ga = super::kirana_hud::glass_alpha();
++        let mut covers: Vec<[f32; 4]> = Vec::new();
++        let (px, py) = (((ui.w - PILL_W) / 2.0).round(), 18.0f32);
++        let glass = |ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, glow: u32| {
++            ui.rounded(x - 3.0, y - 3.0, w + 6.0, h + 6.0, r + 3.0, col(glow, 0.10));
++            ui.rounded(x, y, w, h, r, col(INK, 0.74 * ga));
++            ui.rounded(x, y, w, h / 2.0, r, col(0xffffff, 0.04));
++            ui.border(x, y, w, h, r, col(0xffffff, 0.17));
++            ui.rounded(x + r, y + 1.0, (w - 2.0 * r).max(0.0), 1.0, 0.0, col(0xffffff, 0.28));
++        };
+ 
+-        }
+-        // the lyrics: the line before and after faded, the one being sung large with its letters lighting up
+-        let lines = song.lyrics.clone();
+-        if self.kirana_music.lyrics
+-            && part != Part::Bar
+-            && let Some(lines) = lines.filter(|l| !l.is_empty())
+-        {
+-            let i = lines.iter().rposition(|(s, _)| *s <= now + 0.15);
+-            let key = i.map_or(usize::MAX, |i| i);
+-            let since = match self.kirana_music.line {
+-                Some((shown, at)) if shown == key => at,
+-                _ => {
+-                    let at = Instant::now();
+-                    self.kirana_music.line = Some((key, at));
+-                    at
+-                }
+-            };
+-            let appear = (since.elapsed().as_secs_f32() / 0.3).clamp(0.0, 1.0);
+-            let ly = y + BAR_H + GAP;
+-            let three = self.kirana_music.lines != 1;
+-            let lh = if three { LYRIC_H } else { 48.0 };
+-            ui.rounded(x, ly, BAR_W, lh, 22.0, col(INK, 0.66 * super::kirana_hud::glass_alpha()));
+-            ui.rounded(x, ly, BAR_W, lh / 2.0, 22.0, col(0xffffff, 0.035));
+-            ui.border(x, ly, BAR_W, lh, 22.0, col(0xffffff, 0.13));
+-            ui.rounded(x + 22.0, ly + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.24));
+-            let room = BAR_W - 40.0;
+-            let faded = |ui: &mut Ui<'_>, text: &str, size: f32, yy: f32, a: f32| {
+-                let t = text.trim();
+-                if t.is_empty() {
+-                    return;
+-                }
+-                let t = fit_text(ui, Face::Medium, size, t, room);
+-                let w = ui.measure(Face::Medium, size, &t);
+-                ui.text(Face::Medium, size, x + (BAR_W - w) / 2.0, yy, col(CREAM, a), &t);
+-            };
+-            if let Some(p) = i.and_then(|i| i.checked_sub(1)).filter(|_| three) {
+-                faded(&mut ui, &lines[p].1, 11.5, ly + 12.0 + (1.0 - appear) * 6.0, 0.34);
++        match part {
++            // the real clock, left of the bar
++            Part::Clock => {
++                use chrono::Timelike;
++                let now_t = chrono::Local::now();
++                let text = format!("{:02}:{:02}", now_t.hour(), now_t.minute());
++                let (x, y) = (px - GAP - CLOCK_W - (CARD_W - PILL_W) / 2.0 * open_e, py + (PILL_H - CHIP_H) / 2.0);
++                glass(&mut ui, x, y, CLOCK_W, CHIP_H, CHIP_H / 2.0, accent);
++                let w = ui.measure(Face::SemiBold, 13.0, &text);
++                ui.text(Face::SemiBold, 13.0, x + (CLOCK_W - w) / 2.0, y + (CHIP_H - 13.0 * 1.45) / 2.0, col(CREAM, 0.95), &text);
+             }
+-            let upcoming = i.map_or(0, |i| i + 1);
+-            if let Some(n) = lines.get(upcoming).filter(|_| three) {
+-                faded(&mut ui, &n.1, 11.5, ly + LYRIC_H - 26.0, 0.38);
++            // ping and FPS, right of the bar
++            Part::Stat => {
++                let (x, y) = (px + PILL_W + GAP + (CARD_W - PILL_W) / 2.0 * open_e, py + (PILL_H - CHIP_H) / 2.0);
++                glass(&mut ui, x, y, STAT_W, CHIP_H, CHIP_H / 2.0, accent);
++                let dot = match sys_ping {
++                    Some(ms) if ms < 80 => 0x9cc59a,
++                    Some(ms) if ms < 150 => 0xf2c46d,
++                    Some(_) => 0xe8708f,
++                    None => 0x8a8494,
++                };
++                let pulse = 0.55 + 0.45 * (t * 3.0).sin();
++                ui.rounded(x + 11.0, y + CHIP_H / 2.0 - 4.0, 8.0, 8.0, 4.0, col(dot, 0.25 + 0.2 * pulse));
++                ui.rounded(x + 13.0, y + CHIP_H / 2.0 - 2.0, 4.0, 4.0, 2.0, col(dot, 1.0));
++                let ping = sys_ping.map_or("–".to_owned(), |m| format!("{m}ms"));
++                ui.text(Face::SemiBold, 11.5, x + 25.0, y + (CHIP_H - 11.5 * 1.45) / 2.0, col(CREAM, 0.92), &ping);
++                let fps = format!("{sys_fps} fps");
++                let fw = ui.measure(Face::SemiBold, 11.5, &fps);
++                ui.text(Face::SemiBold, 11.5, x + STAT_W - 12.0 - fw, y + (CHIP_H - 11.5 * 1.45) / 2.0, col(accent, 1.0), &fps);
+             }
+-            if let Some(i) = i {
+-                let text = lines[i].1.trim().to_owned();
+-                if text.is_empty() {
+-                    let w = ui.measure(Face::SemiBold, 16.0, "• • •");
+-                    ui.text(Face::SemiBold, 16.0, x + (BAR_W - w) / 2.0, ly + if three { 33.0 } else { 14.0 }, col(accent, 0.7 * appear), "• • •");
+-                } else {
+-                    let size = ui.fit(Face::SemiBold, 16.5, &text, room).max(10.0);
+-                    let width = ui.measure(Face::SemiBold, size, &text);
+-                    let f = line_progress(&lines, i, now);
+-                    let letters: Vec<char> = text.chars().collect();
+-                    let lit = (letters.len() as f32 * f).floor() as usize;
+-                    let frac = letters.len() as f32 * f - lit as f32;
+-                    let mut pen = x + (BAR_W - width) / 2.0;
+-                    let ty = ly + if three { 31.0 } else { 14.0 } + (1.0 - appear) * 5.0;
+-                    let sung: String = letters[..lit.min(letters.len())].iter().collect();
+-                    if !sung.is_empty() {
+-                        ui.text(Face::SemiBold, size, pen, ty + 0.8, col(accent, 0.38 * appear), &sung);
+-                        pen += ui.text(Face::SemiBold, size, pen, ty, col(accent, appear), &sung);
++            Part::Bar | Part::Both => {
++                let hits_empty = Vec::new();
++                let mut hits: Vec<([f32; 4], Hit)> = hits_empty;
++                // the bar grows into the card
++                let (cw, ch) = (PILL_W + (CARD_W - PILL_W) * open_e, PILL_H + (CARD_H - PILL_H) * open_e);
++                let cx = ((ui.w - cw) / 2.0).round();
++                glass(&mut ui, cx, py, cw, ch, 23.0 - 2.0 * open_e, accent);
++                let mini = (1.0 - open_e * 2.0).clamp(0.0, 1.0);
++                let full = (open_e * 2.0 - 1.0).clamp(0.0, 1.0);
++                if mini > 0.0 {
++                    let a = mini;
++                    // the cover (or a note), the title over the artist
++                    if have_cover {
++                        covers.push([px + 6.0, py + 5.0, 36.0, 36.0]);
++                    } else {
++                        ui.rounded(px + 6.0, py + 5.0, 36.0, 36.0, 10.0, col(accent, 0.22 * a));
++                        draw_icon(&mut ui, &glyph::NOTE, px + 15.0, py + 14.0, 18.0, col(accent, 0.9 * a));
++                    }
++                    let room = PILL_W - 54.0 - 40.0;
++                    let size = ui.fit(Face::SemiBold, 12.5, &song.title, room).max(10.0);
++                    let title = fit_text(&ui, Face::SemiBold, size, &song.title, room);
++                    ui.text(Face::SemiBold, size, px + 52.0, py + 7.0, col(CREAM, a), &title);
++                    let who = fit_text(&ui, Face::Regular, 10.5, &if song.artist.is_empty() { song.player.clone() } else { song.artist.clone() }, room);
++                    ui.text(Face::Regular, 10.5, px + 52.0, py + 24.0, col(CREAM, 0.58 * a), &who);
++                    // the sound in the corner, the song's progress along the foot
++                    if song.playing {
++                        for k in 0..4 {
++                            let wave = ((t * (4.5 + k as f32 * 1.1) + k as f32 * 1.9).sin() * 0.5 + 0.5) * 0.8 + 0.2;
++                            let h = 4.0 + 12.0 * wave;
++                            ui.rounded(px + PILL_W - 30.0 + k as f32 * 5.0, py + 30.0 - h, 3.0, h, 1.5, col(accent, 0.95 * a));
++                        }
++                    }
++                    if song.length > 0.0 {
++                        let f = (now / song.length).clamp(0.0, 1.0) as f32;
++                        let (tx, tw) = (px + 52.0, PILL_W - 52.0 - 16.0);
++                        ui.rounded(tx, py + PILL_H - 6.0, tw, 2.0, 1.0, col(0xffffff, 0.14 * a));
++                        ui.rounded(tx, py + PILL_H - 6.0, (tw * f).max(2.0), 2.0, 1.0, col(accent, a));
+                     }
+-                    if let Some(c) = letters.get(lit) {
+-                        let s = c.to_string();
+-                        pen += ui.text(Face::SemiBold, size, pen, ty, col(blend(CREAM, accent, frac), (0.55 + 0.45 * frac) * appear), &s);
++                    if open_e == 0.0 {
++                        hits.push(([px, py, PILL_W, PILL_H], Hit::Open));
+                     }
+-                    if lit + 1 < letters.len() {
+-                        let rest: String = letters[lit + 1..].iter().collect();
+-                        ui.text(Face::SemiBold, size, pen, ty, col(CREAM, 0.55 * appear), &rest);
++                }
++                if full > 0.0 {
++                    let a = full;
++                    hits.push(([cx, py, cw, ch], Hit::Card));
++                    // tabs, the settings gear and close
++                    for (k, label) in ["Music", "Statistik"].into_iter().enumerate() {
++                        let w = ui.measure(Face::SemiBold, 11.5, label) + 22.0;
++                        let x = cx + 16.0 + if k == 0 { 0.0 } else { ui.measure(Face::SemiBold, 11.5, "Music") + 22.0 + 6.0 };
++                        let on = usize::from(tab) == k;
++                        let r = [x, py + 13.0, w, 24.0];
++                        ui.rounded(r[0], r[1], r[2], r[3], 12.0, if on { col(accent, a) } else { col(0xffffff, 0.08 * a) });
++                        ui.text_centered(Face::SemiBold, 11.5, r[0] + w / 2.0, r[1] + 5.0, if on { col(INK, a) } else { col(CREAM, 0.8 * a) }, label);
++                        hits.push(([r[0], r[1], r[2], r[3]], Hit::Tab(k as u8)));
++                    }
++                    let gear = [cx + cw - 64.0, py + 13.0, 24.0, 24.0];
++                    ui.rounded(gear[0], gear[1], gear[2], gear[3], 12.0, col(0xffffff, 0.08 * a));
++                    draw_icon(&mut ui, &super::kirana_pause::icon::GEAR, gear[0] + 5.0, gear[1] + 5.0, 14.0, col(CREAM, 0.85 * a));
++                    hits.push((gear, Hit::Gear));
++                    let close = [cx + cw - 36.0, py + 13.0, 24.0, 24.0];
++                    ui.rounded(close[0], close[1], close[2], close[3], 12.0, col(0xffffff, 0.08 * a));
++                    ui.text_centered(Face::SemiBold, 14.0, close[0] + 12.0, close[1] + 3.0, col(CREAM, 0.85 * a), "×");
++                    hits.push((close, Hit::Close));
++                    if tab == 0 {
++                        // cover, title, artist, player
++                        if have_cover {
++                            covers.push([cx + 16.0, py + 52.0, 84.0, 84.0]);
++                        } else {
++                            ui.rounded(cx + 16.0, py + 52.0, 84.0, 84.0, 14.0, col(accent, 0.22 * a));
++                            draw_icon(&mut ui, &glyph::NOTE, cx + 40.0, py + 76.0, 36.0, col(accent, 0.9 * a));
++                        }
++                        let tx = cx + 112.0;
++                        let room = CARD_W - 112.0 - 16.0;
++                        let size = ui.fit(Face::SemiBold, 16.0, &song.title, room).max(11.0);
++                        let title = fit_text(&ui, Face::SemiBold, size, &song.title, room);
++                        ui.text(Face::SemiBold, size, tx, py + 56.0, col(CREAM, a), &title);
++                        let who = fit_text(&ui, Face::Regular, 12.0, &song.artist, room);
++                        ui.text(Face::Regular, 12.0, tx, py + 80.0, col(CREAM, 0.62 * a), &who);
++                        let from = format!("diputar di {}", song.player);
++                        ui.text(Face::Mono, 10.0, tx, py + 104.0, col(accent, 0.85 * a), &from);
++                        // seek: the track, its knob and the times
++                        let (sx, sw, sy) = (cx + 16.0, CARD_W - 32.0, py + 148.0);
++                        ui.rounded(sx, sy, sw, 5.0, 2.5, col(0xffffff, 0.14 * a));
++                        if song.length > 0.0 {
++                            let f = (now / song.length).clamp(0.0, 1.0) as f32;
++                            ui.rounded(sx, sy, (sw * f).max(5.0), 5.0, 2.5, col(accent, a));
++                            ui.rounded(sx + sw * f - 6.0, sy - 3.5, 12.0, 12.0, 6.0, col(CREAM, a));
++                            let l = format!("{}:{:02}", (now as u32) / 60, (now as u32) % 60);
++                            let r = format!("{}:{:02}", (song.length as u32) / 60, (song.length as u32) % 60);
++                            ui.text(Face::Mono, 10.0, sx, sy + 12.0, col(CREAM, 0.55 * a), &l);
++                            let rw = ui.measure(Face::Mono, 10.0, &r);
++                            ui.text(Face::Mono, 10.0, sx + sw - rw, sy + 12.0, col(CREAM, 0.55 * a), &r);
++                            hits.push(([sx, sy - 8.0, sw, 22.0], Hit::Seek));
++                        }
++                        // previous, play / pause, next
++                        let cyy = py + 190.0;
++                        for (k, (c, g, big)) in [(Control::Previous, &glyph::PREV, false), (Control::PlayPause, if song.playing { &glyph::PAUSE } else { &glyph::PLAY }, true), (Control::Next, &glyph::NEXT, false)].into_iter().enumerate() {
++                            let r = if big { 17.0 } else { 14.0 };
++                            let bx = cx + CARD_W / 2.0 + (k as f32 - 1.0) * 56.0;
++                            let over = free && cursor.is_some_and(|(mx, my)| (mx - bx * to_gui).powi(2) + (my - cyy * to_gui).powi(2) <= (r * to_gui).powi(2));
++                            if big {
++                                ui.rounded(bx - r - 2.0, cyy - r - 2.0, r * 2.0 + 4.0, r * 2.0 + 4.0, r + 2.0, col(accent, 0.22 * a));
++                                ui.rounded(bx - r, cyy - r, r * 2.0, r * 2.0, r, col(if over { 0xffffff } else { accent }, a));
++                                ui.rounded(bx - r + 3.0, cyy - r + 1.0, r * 2.0 - 6.0, r, r - 3.0, col(0xffffff, 0.16 * a));
++                            } else {
++                                ui.rounded(bx - r, cyy - r, r * 2.0, r * 2.0, r, col(0xffffff, (if over { 0.2 } else { 0.07 }) * a));
++                            }
++                            let sz = if big { 14.0 } else { 11.0 };
++                            draw_icon(&mut ui, g, bx - sz / 2.0, cyy - sz / 2.0, sz, col(if big { INK } else { CREAM }, 0.95 * a));
++                            hits.push(([bx - r, cyy - r, r * 2.0, r * 2.0], Hit::Ctl(c)));
++                        }
++                    } else {
++                        // Statistik: FPS with its history, CPU and RAM bars, the rest as chips
++                        let x0 = cx + 16.0;
++                        ui.text(Face::Mono, 9.5, x0, py + 50.0, col(CREAM, 0.5 * a), "FPS");
++                        ui.text(Face::SemiBold, 28.0, x0, py + 60.0, col(accent, a), &sys_fps.to_string());
++                        let (gx, gw) = (x0 + 100.0, CARD_W - 32.0 - 100.0);
++                        let top = hist.iter().copied().max().unwrap_or(60).max(30) as f32;
++                        let n = hist.len().max(1);
++                        let bw = (gw / 40.0).max(2.0);
++                        for (i, v) in hist.iter().enumerate() {
++                            let h = (*v as f32 / top * 40.0).clamp(2.0, 40.0);
++                            let xx = gx + gw - (n - i) as f32 * bw;
++                            ui.rounded(xx, py + 100.0 - h, (bw - 1.5).max(1.0), h, 1.2, col(accent, (0.35 + 0.6 * i as f32 / n as f32) * a));
++                        }
++                        for (k, (label, frac, text)) in [("CPU", cpu as f32 / 100.0, format!("{cpu}%")), ("RAM", (ram as f32 / 16.0).clamp(0.0, 1.0), format!("{ram:.1} GB"))].into_iter().enumerate() {
++                            let yy = py + 112.0 + k as f32 * 22.0;
++                            ui.text(Face::Mono, 10.0, x0, yy, col(CREAM, 0.6 * a), label);
++                            let (bx, bw2) = (x0 + 40.0, CARD_W - 32.0 - 40.0 - 64.0);
++                            ui.rounded(bx, yy + 4.0, bw2, 6.0, 3.0, col(0xffffff, 0.12 * a));
++                            let hue = if frac < 0.6 { 0x9cc59a } else if frac < 0.85 { 0xf2c46d } else { 0xe8708f };
++                            ui.rounded(bx, yy + 4.0, (bw2 * frac).max(6.0), 6.0, 3.0, col(hue, a));
++                            let tw = ui.measure(Face::SemiBold, 11.0, &text);
++                            ui.text(Face::SemiBold, 11.0, x0 + CARD_W - 32.0 - tw, yy - 1.0, col(CREAM, 0.9 * a), &text);
++                        }
++                        let mut chx = x0;
++                        for text in [format!("TPS {tps:.0}"), format!("Ping {}", sys_ping.map_or("–".to_owned(), |m| format!("{m} ms"))), format!("Pack {packs}"), format!("Shader {shader}"), format!("Mod {mods}")] {
++                            let w = ui.measure(Face::SemiBold, 10.5, &text) + 18.0;
++                            ui.rounded(chx, py + 160.0, w, 22.0, 11.0, col(0xffffff, 0.08 * a));
++                            ui.text(Face::SemiBold, 10.5, chx + 9.0, py + 164.0, col(CREAM, 0.9 * a), &text);
++                            chx += w + 5.0;
++                        }
++                        let cn = fit_text(&ui, Face::Regular, 10.5, &cpu_name, CARD_W - 32.0);
++                        ui.text(Face::Regular, 10.5, x0, py + 190.0, col(CREAM, 0.5 * a), &cn);
+                     }
+                 }
++                self.kirana_music.hits = hits.into_iter().map(|([x, y, w, h], hit)| ([x * to_gui, y * to_gui, w * to_gui, h * to_gui], hit)).collect();
++                // the lyric under the bar when it is one with it
++                if !matches!(part, Part::Both) {
++                } else if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
++                    let ly = py + ch + GAP;
++                    lyric_card(&mut ui, &mut self.kirana_music.line, &lines, now, cx, ly, cw, three, accent, ga);
++                }
++            }
++            Part::Lyric => {
++                if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
++                    let ly = py + PILL_H + GAP + (CARD_H - PILL_H) * open_e;
++                    lyric_card(&mut ui, &mut self.kirana_music.line, &lines, now, px, ly, PILL_W, three, accent, ga);
++                }
+             }
+         }
++        let _ = (separate, show_times);
+         ui.finish();
++        // the cover's picture over the places left for it
++        if !covers.is_empty()
++            && let Some(rect) = self.kirana_music.cover_rect
++        {
++            for [x, y, w, h] in covers {
++                batch.rect_uv(x * to_gui, y * to_gui, w * to_gui, h * to_gui, rect, u32::MAX);
++            }
++        }
+     }
+ 
+     /// Seconds since the music widget first drew: its bars' animation clock.
+@@ -578,17 +834,34 @@ impl Game<'_> {
+         START.get_or_init(Instant::now).elapsed().as_secs_f32()
+     }
+ 
+-    /// A press while the mouse is free (pause menu, chat): the music's buttons take it first.
++    /// A press while the mouse is free (chat, or after Alt+Space): the music's buttons take it
++    /// first; with the card open, a press elsewhere closes it.
+     pub(super) fn kirana_music_click(&mut self) -> bool {
+         if !horizon_client::level_loading::kirana_mode() || !self.kirana_music.on {
+             return false;
+         }
+         let Some((x, y)) = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor) else { return false };
+-        let Some(c) = self.kirana_music.hits.iter().find(|([hx, hy, hw, hh], _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|(_, c)| *c) else {
++        let hit = self.kirana_music.hits.iter().rev().find(|([hx, hy, hw, hh], _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|(r, h)| (*r, *h));
++        let Some((r, hit)) = hit else {
++            if self.kirana_music.open {
++                self.kirana_music.set_open(false);
++                return true;
++            }
+             return false;
+         };
+         self.audio.play_button_click();
+-        self.kirana_music.send(c);
++        match hit {
++            Hit::Ctl(c) => self.kirana_music.send(c),
++            Hit::Open => self.kirana_music.set_open(true),
++            Hit::Close => self.kirana_music.set_open(false),
++            Hit::Tab(t) => self.kirana_music.tab = t,
++            Hit::Card => {}
++            Hit::Gear => {
++                self.kirana_music.set_open(false);
++                self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
++            }
++            Hit::Seek => self.kirana_music.send(Control::Seek(((x - r[0]) / r[2]).clamp(0.0, 1.0))),
++        }
+         true
+     }
+ 
+@@ -626,6 +899,72 @@ impl Game<'_> {
+     }
+ }
+ 
++/// The lyric under the bar: the line being sung with its letters lighting up (and, as three
++/// lines, the one before and after).
++#[allow(clippy::too_many_arguments)]
++fn lyric_card(ui: &mut Ui<'_>, shown: &mut Option<(usize, Instant)>, lines: &[(f64, String)], now: f64, x: f32, y: f32, w: f32, three: bool, accent: u32, ga: f32) {
++    let i = lines.iter().rposition(|(s, _)| *s <= now + 0.15);
++    let key = i.unwrap_or(usize::MAX);
++    let since = match *shown {
++        Some((k, at)) if k == key => at,
++        _ => {
++            let at = Instant::now();
++            *shown = Some((key, at));
++            at
++        }
++    };
++    let appear = (since.elapsed().as_secs_f32() / 0.3).clamp(0.0, 1.0);
++    let h = if three { LYR3 } else { LYR1 };
++    ui.rounded(x, y, w, h, h.min(22.0), col(INK, 0.66 * ga));
++    ui.rounded(x, y, w, h / 2.0, h.min(22.0), col(0xffffff, 0.035));
++    ui.border(x, y, w, h, h.min(22.0), col(0xffffff, 0.13));
++    let room = w - 32.0;
++    let faded = |ui: &mut Ui<'_>, text: &str, yy: f32, a: f32| {
++        let t = text.trim();
++        if t.is_empty() {
++            return;
++        }
++        let t = fit_text(ui, Face::Medium, 10.5, t, room);
++        let tw = ui.measure(Face::Medium, 10.5, &t);
++        ui.text(Face::Medium, 10.5, x + (w - tw) / 2.0, yy, col(CREAM, a), &t);
++    };
++    if three && let Some(p) = i.and_then(|i| i.checked_sub(1)) {
++        faded(ui, &lines[p].1, y + 7.0, 0.34);
++    }
++    if three && let Some(n) = lines.get(i.map_or(0, |i| i + 1)) {
++        faded(ui, &n.1, y + h - 21.0, 0.38);
++    }
++    let Some(i) = i else { return };
++    let text = lines[i].1.trim().to_owned();
++    let size = if three { 14.0 } else { 12.0 };
++    let ty = y + if three { 24.0 } else { (h - size * 1.45) / 2.0 } + (1.0 - appear) * 4.0;
++    if text.is_empty() {
++        let tw = ui.measure(Face::SemiBold, size, "• • •");
++        ui.text(Face::SemiBold, size, x + (w - tw) / 2.0, ty, col(accent, 0.7 * appear), "• • •");
++        return;
++    }
++    let size = ui.fit(Face::SemiBold, size, &text, room).max(9.0);
++    let width = ui.measure(Face::SemiBold, size, &text);
++    let f = line_progress(lines, i, now);
++    let letters: Vec<char> = text.chars().collect();
++    let lit = (letters.len() as f32 * f).floor() as usize;
++    let frac = letters.len() as f32 * f - lit as f32;
++    let mut pen = x + (w - width) / 2.0;
++    let sung: String = letters[..lit.min(letters.len())].iter().collect();
++    if !sung.is_empty() {
++        ui.text(Face::SemiBold, size, pen, ty + 0.8, col(accent, 0.38 * appear), &sung);
++        pen += ui.text(Face::SemiBold, size, pen, ty, col(accent, appear), &sung);
++    }
++    if let Some(c) = letters.get(lit) {
++        let s = c.to_string();
++        pen += ui.text(Face::SemiBold, size, pen, ty, col(blend(CREAM, accent, frac), (0.55 + 0.45 * frac) * appear), &s);
++    }
++    if lit + 1 < letters.len() {
++        let rest: String = letters[lit + 1..].iter().collect();
++        ui.text(Face::SemiBold, size, pen, ty, col(CREAM, 0.55 * appear), &rest);
++    }
++}
++
+ /// `text` cut with an ellipsis to fit `room` dp.
+ fn fit_text(ui: &Ui<'_>, face: Face, size: f32, text: &str, room: f32) -> String {
+     if ui.measure(face, size, text) <= room {
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 60cd607..ac519d7 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -336,7 +336,7 @@ const HUD_ROWS: &[Row] = &[
+     Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "false", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirikGaya", label: "Letak lirik", hint: "menyatu dengan bar musik, atau terpisah (dipindah sendiri di editor HUD)", default: "menyatu", control: Control::Choice(&[("menyatu", "Menyatu"), ("terpisah", "Terpisah")]) },
+-    Row { section: None, key: "kirana:lirikBaris", label: "Baris lirik", hint: "satu baris saja, atau tiga dengan baris sebelum & sesudahnya", default: "3", control: Control::Choice(&[("1", "1 baris"), ("3", "3 baris")]) },
++    Row { section: None, key: "kirana:lirikBaris", label: "Baris lirik", hint: "satu baris saja, atau tiga dengan baris sebelum & sesudahnya", default: "1", control: Control::Choice(&[("1", "1 baris"), ("3", "3 baris")]) },
+     Row { section: None, key: "kirana:musikWaktu", label: "Waktu lagu", hint: "menit berjalan dan durasi di bawah bar", default: "true", control: Control::Toggle },
+     Row {
+         section: None,
+-- 
+2.56.1
+

@@ -1,0 +1,1519 @@
+From 21cf65ada6cebb495b9f6ac073e961e388f550be Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:39:53 +0700
+Subject: [PATCH 15/16] Kirana: semua HUD bisa dipindah & diubah ukurannya
+ (kirana-hud.txt, editor HUD), bar musik + lirik (MPRIS/LRCLIB), halaman HUD &
+ musik
+
+---
+ crates/horizon-client-render/src/hud.rs       |  31 +
+ crates/horizon-client/src/game.rs             |  18 +
+ .../src/game/interface/hud_editor.rs          | 236 +++++--
+ .../src/game/interface/kirana_hub.rs          |   4 +-
+ .../src/game/interface/kirana_hud.rs          | 202 ++++++
+ .../src/game/interface/kirana_music.rs        | 598 ++++++++++++++++++
+ .../src/game/interface/kirana_pause.rs        |   2 +
+ .../src/game/interface/kirana_settings.rs     |  82 ++-
+ .../src/game/interface/play_keys.rs           |   3 +
+ .../src/game/native_hooks/shared.rs           |   2 +
+ 10 files changed, 1135 insertions(+), 43 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_hud.rs
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_music.rs
+
+diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
+index fa38fe1..0083021 100644
+--- a/crates/horizon-client-render/src/hud.rs
++++ b/crates/horizon-client-render/src/hud.rs
+@@ -2754,6 +2754,37 @@ impl HudBatch {
+     /// triangles) are clipped as polygons.
+     /// Scale the vertices pushed since `start` about `(cx, cy)` (a GUI pose
+     /// matrix of translate, scale, translate back).
++    /// Moves what was drawn since `start` (Kirana's HUD layout): a point at `from` goes to `to`
++    /// and everything scales by `s` around it, the clips of its runs with it (GUI-space
++    /// scissors and the item models' pixel clips).
++    pub fn place_since(&mut self, start: usize, from: [f32; 2], to: [f32; 2], s: f32) {
++        let map = |x: f32, y: f32| [to[0] + (x - from[0]) * s, to[1] + (y - from[1]) * s];
++        for v in &mut self.vertices[start..] {
++            v.pos = map(v.pos[0], v.pos[1]);
++        }
++        let scale = self.scale;
++        let start = start as u32;
++        for (range, blend) in &mut self.blends {
++            if range.start < start {
++                continue;
++            }
++            let gui = |c: [u32; 4]| {
++                let [x0, y0, x1, y1] = c.map(f32::from_bits);
++                let (a, b) = (map(x0, y0), map(x1, y1));
++                [a[0], a[1], b[0], b[1]].map(f32::to_bits)
++            };
++            let pixels = |c: [u32; 4]| {
++                let [x0, y0, x1, y1] = c.map(|v| v as f32 / scale);
++                let (a, b) = (map(x0, y0), map(x1, y1));
++                [a[0], a[1], b[0], b[1]].map(|v| (v * scale).max(0.0) as u32)
++            };
++            match blend {
++                Blend::GuiFill(_, Some(c)) | Blend::PackBlitClipped(_, c) => *c = gui(*c),
++                Blend::Depth(c) | Blend::DepthGlint(c) | Blend::DepthScene { clip: c, .. } => *c = pixels(*c),
++                _ => {}
++            }
++        }
++    }
+     pub fn scale_since(&mut self, start: usize, cx: f32, cy: f32, sx: f32, sy: f32) {
+         for v in &mut self.vertices[start..] {
+             v.pos[0] = cx + (v.pos[0] - cx) * sx;
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index e2deba2..53bb9be 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1038,6 +1038,9 @@ struct Game<'a> {
+     /// Kirana's pause menu (`kirana_pause`) and options hub (`kirana_hub`).
+     kirana_pause: kirana_pause::KiranaPause,
+     kirana_hub: kirana_hub::KiranaHub,
++    /// Kirana's HUD layout (`kirana_hud`) and music widget (`kirana_music`).
++    kirana_hud: kirana_hud::KiranaHud,
++    kirana_music: kirana_music::KiranaMusic,
+     lod_source_attempted: bool,
+     /// Whether the next far terrain created should arm its world-entry
+     /// first-load hold (`Lod::arm_first_load`).
+@@ -5360,6 +5363,7 @@ impl Game<'_> {
+         );
+         // The mods' layers (`register_gui_layers`) draw among vanilla's while the HUD shows.
+         self.hud_layer_next = show_hud.then_some(0);
++        self.kirana_hud.drawn.clear();
+         self.ui.room = self.hud_room(w, h, show_hud);
+         let mut guide_from = 0;
+         let mut draws = std::mem::take(&mut self.hud_draws);
+@@ -5628,6 +5632,10 @@ impl Game<'_> {
+             self.gui_layer("minecraft:scoreboard_sidebar", batch, |g, batch| {
+                 g.draw_scoreboard(batch);
+             });
++            // Kirana's music bar and lyric, a layer the player places like the others
++            if self.screen != Screen::Paused {
++                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
++            }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+                     g.draw_subtitles(batch);
+@@ -10741,6 +10749,14 @@ impl Game<'_> {
+                     {
+                         return Ok(());
+                     }
++                    // Kirana's music buttons answer while the mouse is free
++                    if pressed
++                        && button == MouseButton::Left
++                        && matches!(self.screen, Screen::Chat | Screen::Paused)
++                        && self.kirana_music_click()
++                    {
++                        return Ok(());
++                    }
+                     match self.screen {
+                         Screen::Playing => {
+                             if pressed && !self.captured {
+@@ -11669,6 +11685,8 @@ impl<'a> Game<'a> {
+             kirana_video: Default::default(),
+             kirana_pause: Default::default(),
+             kirana_hub: Default::default(),
++            kirana_hud: Default::default(),
++            kirana_music: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+             far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
+index 458b28d..4295fb2 100644
+--- a/crates/horizon-client/src/game/interface/hud_editor.rs
++++ b/crates/horizon-client/src/game/interface/hud_editor.rs
+@@ -3,23 +3,39 @@
+ //! widgets), resizes with the wheel and sends back to its corner with a right click; buttons
+ //! for the text colour, shadow, boxes and their opacity, and Reset. Opened from the PvP & HUD
+ //! page or its key. Nothing here reaches the server.
++//!
++//! Started from Kirana, every vanilla HUD layer (hotbar, health, boss bar, scoreboard, chat…)
++//! and Kirana's music move here too (`kirana_hud`): a layer with nothing on screen now stands
++//! in as a named frame, and the buttons are Kirana's, low on the screen, out of the HUD's way.
++use super::kirana_hud::{KiranaHud, MOVABLE};
+ use super::{Game, Screen};
++use crate::ui_theme::{Face, Ui};
+ use horizon_client::{
+     hud::{HudBatch, rgba},
++    menu_style::hud_colour,
+     pvp::Opt,
+     pvp_hud::{self, Layout, Place, WidgetId},
+     text::Text,
+     ui,
+ };
+ 
++/// What the editor moves: a PvP widget or a HUD layer (`kirana_hud::MOVABLE`).
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Item {
++    Pvp(WidgetId),
++    Layer(&'static str),
++}
++
+ #[derive(Default)]
+ pub(super) struct HudEditor {
+     /// The widget held, and where the cursor took it from its top left corner.
+-    drag: Option<(WidgetId, f32, f32)>,
++    drag: Option<(Item, f32, f32)>,
+     /// The lines the dragged box snapped to: a vertical one at x, a horizontal one at y.
+     guides: (Option<f32>, Option<f32>),
+     /// Opened from the PvP & HUD page: Done goes back there.
+     from_options: bool,
++    /// Kirana's layout as the last frame drew it: the screen in dp, and GUI pixels to dp.
++    dp: (f32, f32, f32),
+ }
+ 
+ /// The style buttons, two to a row, then Reset and Done.
+@@ -36,6 +52,9 @@ const GAP: f32 = 4.0;
+ const FRAME: u32 = 0xB0FF_FFFF;
+ const FRAME_HOT: u32 = 0xFFFF_FF55;
+ const GUIDE: u32 = 0xFF55_FFFF;
++/// Kirana's frames: cream, rose when held or hovered.
++const K_FRAME: u32 = 0x99F4_ECE1;
++const K_FRAME_HOT: u32 = 0xFFE8_708F;
+ 
+ /// The buttons' places, in the middle of the screen: style buttons, then Reset and Done.
+ fn buttons((w, h): (f32, f32)) -> [(f32, f32); 6] {
+@@ -53,6 +72,18 @@ fn buttons((w, h): (f32, f32)) -> [(f32, f32); 6] {
+     ]
+ }
+ 
++/// Kirana's two buttons (Reset, Done) in dp, under the middle of the screen: `[x, y, w, h]`.
++fn kirana_buttons(ui_w: f32, ui_h: f32) -> [[f32; 4]; 2] {
++    let (w, h, gap) = (150.0, 40.0, 12.0);
++    let y = (ui_h * 0.64).round();
++    let left = ((ui_w - 2.0 * w - gap) / 2.0).round();
++    [[left, y, w, h], [left + w + gap, y, w, h]]
++}
++
++fn kirana() -> bool {
++    horizon_client::level_loading::kirana_mode()
++}
++
+ impl Game<'_> {
+     /// Opens the editor over the game, from the page (`from_options`) or the key.
+     pub(super) fn open_hud_editor(&mut self, from_options: bool) {
+@@ -71,6 +102,9 @@ impl Game<'_> {
+     pub(super) fn close_hud_editor(&mut self) {
+         let from_options = self.pvp.editor.take().is_some_and(|e| e.from_options);
+         self.settings.save(&Self::options_path());
++        if kirana() {
++            self.kirana_hud.save();
++        }
+         if from_options {
+             self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
+         } else {
+@@ -103,18 +137,54 @@ impl Game<'_> {
+         };
+         Text::option_name_value(Text::translate(opt.caption_key(), &[]), value)
+     }
+-    /// The topmost widget under the cursor.
+-    fn widget_under_cursor(&self) -> Option<(WidgetId, [f32; 4])> {
++    /// Every frame the editor shows, bottom first: the HUD layers (from Kirana), then the PvP
++    /// widgets. A layer that drew nothing this frame stands in at its place (`true`).
++    fn editor_boxes(&self) -> Vec<(Item, [f32; 4], bool)> {
++        let mut out = Vec::new();
++        if kirana() {
++            let screen = self.gui_size();
++            for (id, _) in MOVABLE {
++                match self.kirana_hud.drawn.iter().find(|(k, ..)| k == id) {
++                    Some((_, rect, _)) => out.push((Item::Layer(id), *rect, false)),
++                    None => {
++                        let base = super::kirana_hud::stand_in(id, screen);
++                        let (_, to, s) = KiranaHud::transform(self.kirana_hud.peek(id), base, screen);
++                        out.push((Item::Layer(id), [to[0], to[1], base[2] * s, base[3] * s], true));
++                    }
++                }
++            }
++        }
++        out.extend(self.pvp.boxes.iter().map(|&(id, r)| (Item::Pvp(id), r, false)));
++        out
++    }
++    /// The topmost frame under the cursor.
++    fn item_under_cursor(&self) -> Option<(Item, [f32; 4])> {
+         let (cx, cy) = self.cursor;
+-        self.pvp
+-            .boxes
+-            .iter()
++        self.editor_boxes()
++            .into_iter()
+             .rev()
+-            .copied()
+-            .find(|(_, [x, y, w, h])| cx >= *x && cx < x + w && cy >= *y && cy < y + h)
++            .find(|(_, [x, y, w, h], _)| cx >= *x && cx < x + w && cy >= *y && cy < y + h)
++            .map(|(item, r, _)| (item, r))
++    }
++    fn place_of(&mut self, item: Item) -> &mut Place {
++        match item {
++            Item::Pvp(id) => self.settings.extras.pvp.layout.get_mut(id),
++            Item::Layer(id) => self.kirana_hud.get_mut(id),
++        }
++    }
++    fn save_places(&mut self) {
++        self.settings.save(&Self::options_path());
++        if kirana() {
++            self.kirana_hud.save();
++        }
+     }
+     pub(super) fn draw_hud_editor(&mut self, batch: &mut HudBatch) {
+         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
++        if kirana() {
++            self.draw_kirana_hud_editor(batch);
++            self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
++            return;
++        }
+         let atlas = &self.gui.atlas;
+         let (w, h) = (batch.width, batch.height);
+         let colour = |c: u32| {
+@@ -122,8 +192,8 @@ impl Game<'_> {
+             rgba(r, g, b, a)
+         };
+         let held = self.pvp.editor.as_ref().and_then(|e| e.drag).map(|d| d.0);
+-        let hot = held.or(self.widget_under_cursor().map(|(id, _)| id));
+-        for &(id, [x, y, bw, bh]) in &self.pvp.boxes {
++        let hot = held.or(self.item_under_cursor().map(|(id, _)| id));
++        for (id, [x, y, bw, bh], _) in self.editor_boxes() {
+             let c = colour(if Some(id) == hot { FRAME_HOT } else { FRAME });
+             batch.fill(atlas, x - 1.0, y - 1.0, bw + 2.0, 1.0, c);
+             batch.fill(atlas, x - 1.0, y + bh, bw + 2.0, 1.0, c);
+@@ -158,55 +228,141 @@ impl Game<'_> {
+         }
+         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+     }
++    /// Kirana's editor: soft frames with names, stand-ins for what isn't on screen, snapping
++    /// guides, a hint and Reset / Done in Kirana's glass.
++    fn draw_kirana_hud_editor(&mut self, batch: &mut HudBatch) {
++        let boxes = self.editor_boxes();
++        let held = self.pvp.editor.as_ref().and_then(|e| e.drag).map(|d| d.0);
++        let hot = held.or(self.item_under_cursor().map(|(id, _)| id));
++        let guides = self.pvp.editor.as_ref().map_or((None, None), |e| e.guides);
++        let scale = batch.scale;
++        let (gw, gh) = (batch.width, batch.height);
++        let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
++        let k = scale / ui.density;
++        if let Some(e) = &mut self.pvp.editor {
++            e.dp = (ui.w, ui.h, k);
++        }
++        let c = |rgb: u32, a: f32| hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
++        // a light veil so the frames read over any world
++        ui.rounded(0.0, 0.0, ui.w, ui.h, 0.0, c(0x16131c, 0.25));
++        for (item, [x, y, w, h], stand_in) in &boxes {
++            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
++            let is_hot = Some(*item) == hot;
++            if *stand_in {
++                ui.rounded(x, y, w, h, 6.0, c(0x16131c, 0.55));
++            }
++            ui.rounded(x, y, w, h, 6.0, c(0xe8708f, if is_hot { 0.16 } else { 0.0 }));
++            ui.border(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, if is_hot { K_FRAME_HOT } else { K_FRAME });
++            let name = match item {
++                Item::Layer(id) => MOVABLE.iter().find(|(m, _)| m == id).map_or("", |(_, n)| *n).to_owned(),
++                Item::Pvp(id) => horizon_client::lang::get_or(&format!("horizon.pvp.hud_{}", id.name()), id.name()),
++            };
++            if *stand_in || is_hot {
++                let size = ui.fit(Face::SemiBold, 11.0, &name, (w - 8.0).max(20.0)).max(7.0);
++                let tw = ui.measure(Face::SemiBold, size, &name);
++                ui.text(Face::SemiBold, size, x + (w - tw) / 2.0, y + (h - size * 1.45) / 2.0, c(0xf4ece1, if *stand_in { 0.85 } else { 1.0 }), &name);
++            }
++        }
++        if let Some(gx) = guides.0 {
++            ui.rounded(gx * k, 0.0, 1.0, gh * k, 0.0, c(0xf2c46d, 0.9));
++        }
++        if let Some(gy) = guides.1 {
++            ui.rounded(0.0, gy * k, gw * k, 1.0, 0.0, c(0xf2c46d, 0.9));
++        }
++        let [reset, done] = kirana_buttons(ui.w, ui.h);
++        let hint = "seret untuk memindah · roda mouse untuk ukuran · klik kanan: kembali ke tempat asal";
++        let size = ui.fit(Face::Regular, 12.5, hint, ui.w - 60.0);
++        let hw = ui.measure(Face::Regular, size, hint) + 36.0;
++        let hx = ((ui.w - hw) / 2.0).round();
++        ui.rounded(hx, reset[1] - 48.0, hw, 34.0, 17.0, c(0x16131c, 0.8));
++        ui.border(hx, reset[1] - 48.0, hw, 34.0, 17.0, c(0xffffff, 0.14));
++        ui.text(Face::Regular, size, hx + 18.0, reset[1] - 48.0 + (34.0 - size * 1.45) / 2.0, c(0xf4ece1, 0.85), hint);
++        let cursor = ui.cursor;
++        for (r, label, primary) in [(reset, "Reset semua", false), (done, "Selesai", true)] {
++            let over = cursor.0 >= r[0] && cursor.0 < r[0] + r[2] && cursor.1 >= r[1] && cursor.1 < r[1] + r[3];
++            let fill = match (primary, over) {
++                (true, true) => c(0xf38aa6, 1.0),
++                (true, false) => c(0xe8708f, 1.0),
++                (false, true) => c(0x2a2433, 0.95),
++                (false, false) => c(0x16131c, 0.85),
++            };
++            ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, fill);
++            ui.border(r[0], r[1], r[2], r[3], r[3] / 2.0, c(0xffffff, if primary { 0.2 } else { 0.16 }));
++            let tw = ui.measure(Face::SemiBold, 13.5, label);
++            ui.text(Face::SemiBold, 13.5, r[0] + (r[2] - tw) / 2.0, r[1] + (r[3] - 13.5 * 1.45) / 2.0, if primary { c(0x16131c, 1.0) } else { c(0xf4ece1, 0.92) }, label);
++        }
++        ui.finish();
++    }
+     /// A press: a button, else the widget under the cursor (right button: back to its corner).
+     pub(super) fn hud_editor_press(&mut self, right: bool) {
+         let size = self.gui_size();
+-        for (i, &(x, y)) in buttons(size).iter().enumerate() {
+-            if right || !ui::hovered(self.cursor, x, y, BUTTON_W, BUTTON_H) {
+-                continue;
+-            }
+-            let back = self.has_shift_down();
+-            let pvp = &mut self.settings.extras.pvp;
+-            match i {
+-                3 if !pvp.hud.background => return,
+-                0..4 => STYLE[i].cycle(pvp, back),
+-                4 => pvp.layout = Layout::default(),
+-                _ => {
+-                    self.audio.play_button_click();
++        if kirana() {
++            // Kirana's two buttons, in dp
++            let (dp_w, dp_h, to_dp) = self.pvp.editor.as_ref().map_or((0.0, 0.0, 1.0), |e| e.dp);
++            let (cx, cy) = (self.cursor.0 * to_dp, self.cursor.1 * to_dp);
++            for (i, r) in kirana_buttons(dp_w, dp_h).iter().enumerate() {
++                if right || !(cx >= r[0] && cx < r[0] + r[2] && cy >= r[1] && cy < r[1] + r[3]) {
++                    continue;
++                }
++                self.audio.play_button_click();
++                if i == 0 {
++                    self.settings.extras.pvp.layout = Layout::default();
++                    self.kirana_hud.reset();
++                    self.save_places();
++                } else {
+                     self.close_hud_editor();
+-                    return;
+                 }
++                return;
++            }
++        } else {
++            for (i, &(x, y)) in buttons(size).iter().enumerate() {
++                if right || !ui::hovered(self.cursor, x, y, BUTTON_W, BUTTON_H) {
++                    continue;
++                }
++                let back = self.has_shift_down();
++                let pvp = &mut self.settings.extras.pvp;
++                match i {
++                    3 if !pvp.hud.background => return,
++                    0..4 => STYLE[i].cycle(pvp, back),
++                    4 => pvp.layout = Layout::default(),
++                    _ => {
++                        self.audio.play_button_click();
++                        self.close_hud_editor();
++                        return;
++                    }
++                }
++                self.audio.play_button_click();
++                self.settings.save(&Self::options_path());
++                return;
+             }
+-            self.audio.play_button_click();
+-            self.settings.save(&Self::options_path());
+-            return;
+         }
+-        let Some((id, [x, y, _, _])) = self.widget_under_cursor() else {
++        let Some((item, [x, y, _, _])) = self.item_under_cursor() else {
+             return;
+         };
+         if right {
+-            *self.settings.extras.pvp.layout.get_mut(id) = Place::default();
+-            self.settings.save(&Self::options_path());
++            *self.place_of(item) = Place::default();
++            self.save_places();
+         } else if let Some(e) = &mut self.pvp.editor {
+-            e.drag = Some((id, self.cursor.0 - x, self.cursor.1 - y));
++            e.drag = Some((item, self.cursor.0 - x, self.cursor.1 - y));
+         }
+     }
+     /// The cursor moved: the held widget follows, snapping to edges near it.
+     pub(super) fn hud_editor_drag(&mut self) {
+-        let Some((id, dx, dy)) = self.pvp.editor.as_ref().and_then(|e| e.drag) else {
++        let Some((item, dx, dy)) = self.pvp.editor.as_ref().and_then(|e| e.drag) else {
+             return;
+         };
+-        let Some(&(_, [_, _, w, h])) = self.pvp.boxes.iter().find(|(b, _)| *b == id) else {
++        let boxes = self.editor_boxes();
++        let Some(&(_, [_, _, w, h], _)) = boxes.iter().find(|(b, ..)| *b == item) else {
+             return;
+         };
+         let screen = self.gui_size();
+-        let others = || self.pvp.boxes.iter().filter(|(b, _)| *b != id);
+-        let xs: Vec<(f32, f32)> = others().map(|(_, r)| (r[0], r[2])).collect();
+-        let ys: Vec<(f32, f32)> = others().map(|(_, r)| (r[1], r[3])).collect();
++        let others = || boxes.iter().filter(|(b, _, stand_in)| *b != item && !stand_in);
++        let xs: Vec<(f32, f32)> = others().map(|(_, r, _)| (r[0], r[2])).collect();
++        let ys: Vec<(f32, f32)> = others().map(|(_, r, _)| (r[1], r[3])).collect();
+         let (x, gx) = pvp_hud::snap(self.cursor.0 - dx, w, screen.0, &xs);
+         let (y, gy) = pvp_hud::snap(self.cursor.1 - dy, h, screen.1, &ys);
+         let at = pvp_hud::to_fractions((x, y), (w, h), screen);
+-        self.settings.extras.pvp.layout.get_mut(id).at = Some(at);
++        self.place_of(item).at = Some(at);
+         if let Some(e) = &mut self.pvp.editor {
+             e.guides = (gx, gy);
+         }
+@@ -216,22 +372,22 @@ impl Game<'_> {
+             && e.drag.take().is_some()
+         {
+             e.guides = (None, None);
+-            self.settings.save(&Self::options_path());
++            self.save_places();
+         }
+     }
+     /// The wheel over a widget resizes it by 10%.
+     pub(super) fn hud_editor_scroll(&mut self, amount: f64) {
+-        let Some((id, _)) = self.widget_under_cursor() else {
++        let Some((item, _)) = self.item_under_cursor() else {
+             return;
+         };
+-        let place = self.settings.extras.pvp.layout.get_mut(id);
++        let place = self.place_of(item);
+         let (lo, hi) = pvp_hud::SCALES;
+         place.scale = if amount > 0.0 {
+             place.scale.saturating_add(10).min(hi)
+         } else {
+             place.scale.saturating_sub(10).max(lo)
+         };
+-        self.settings.save(&Self::options_path());
++        self.save_places();
+     }
+ }
+ 
+diff --git a/crates/horizon-client/src/game/interface/kirana_hub.rs b/crates/horizon-client/src/game/interface/kirana_hub.rs
+index fc0f035..cc39388 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hub.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hub.rs
+@@ -22,11 +22,12 @@ mod glyph {
+     pub const BOX: [&str; 9] = [".#######.", "#.......#", "#########", "#...#...#", "#..###..#", "#...#...#", "#.......#", "#.......#", "#########"];
+     pub const EYE: [&str; 9] = [".........", "...###...", ".##...##.", "#...#...#", "#..###..#", "#...#...#", ".##...##.", "...###...", "........."];
+     pub const SHIRT: [&str; 9] = [".##...##.", "####.####", "#########", "#.#####.#", "..#####..", "..#####..", "..#####..", "..#####..", "..#####.."];
++    pub const HUD: [&str; 9] = ["#########", "#.......#", "#.###...#", "#.......#", "#.......#", "#....##.#", "#...###.#", "#.......#", "#########"];
+     pub const STAR: [&str; 9] = ["....#....", "....#....", "...###...", "#########", ".#######.", "..#####..", "..##.##..", ".##...##.", "#.......#"];
+ }
+ 
+ /// The hub's tiles: label, what is inside, icon, the page it opens.
+-const TILES: [(&str, &str, &[&str; 9], Page); 10] = [
++const TILES: [(&str, &str, &[&str; 9], Page); 11] = [
+     ("Video", "grafis, medan jauh, layar", &glyph::MONITOR, Page::Graphics),
+     ("Suara", "musik, efek, suasana", &glyph::SPEAKER, Page::Sound),
+     ("Kontrol", "tombol & mouse", &glyph::KEYS, Page::Controls),
+@@ -35,6 +36,7 @@ const TILES: [(&str, &str, &[&str; 9], Page); 10] = [
+     ("Paket sumber", "resource pack aktif", &glyph::BOX, Page::Packs),
+     ("Aksesibilitas", "narator, kontras, efek", &glyph::EYE, Page::Accessibility),
+     ("Penyesuaian rupa", "lapisan skin & tangan", &glyph::SHIRT, Page::Skin),
++    ("HUD & musik", "letak HUD, bar lagu & lirik", &glyph::HUD, Page::Pvp),
+     ("Daring", "server & undangan", &icon::LINK, Page::Online),
+     ("Kredit", "lisensi & atribusi", &glyph::STAR, Page::Credits),
+ ];
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+new file mode 100644
+index 0000000..3e938a7
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -0,0 +1,202 @@
++//! Kirana's HUD layout: every vanilla HUD layer (hotbar, health, boss bar, scoreboard, chat,
++//! title…) and Kirana's own (the music) can sit where the player puts it, at its own size.
++//! A layer draws where vanilla draws it; then, when the player placed it, what it drew moves
++//! there (`HudBatch::place_since`), as fractions of the room the screen leaves around its box,
++//! so it stays on screen at any window size and keeps its edge when it grows (a longer
++//! scoreboard, the chat opening). Unplaced layers stay exactly vanilla's.
++//!
++//! Kept in `kirana-hud.txt` in the player's folder: `layer:fx,fy,scale` (`fx` empty: vanilla's
++//! place, only resized). The HUD editor (`hud_editor`) moves them with the PvP widgets.
++use super::Game;
++use horizon_client::hud::HudBatch;
++use horizon_client::pvp_hud::{self, Place};
++
++/// The layers the player can move: id, name in the editor.
++pub(super) const MOVABLE: [(&str, &str); 15] = [
++    ("minecraft:hotbar", "Hotbar"),
++    ("minecraft:player_health", "Darah & lapar"),
++    ("minecraft:contextual_info_bar", "Bar XP"),
++    ("minecraft:selected_item_name", "Nama barang"),
++    ("minecraft:effects", "Efek"),
++    ("minecraft:boss_overlay", "Bar bos"),
++    ("minecraft:vehicle_health", "Darah tunggangan"),
++    ("minecraft:overlay_message", "Pesan aksi"),
++    ("minecraft:title", "Judul"),
++    ("minecraft:scoreboard_sidebar", "Scoreboard"),
++    ("minecraft:subtitle_overlay", "Subtitle"),
++    ("minecraft:chat", "Obrolan"),
++    ("minecraft:crosshair", "Crosshair"),
++    ("minecraft:tab_list", "Daftar pemain"),
++    (MUSIC, "Musik & lirik"),
++];
++pub(super) const MUSIC: &str = "kirana:musik";
++
++/// Where a layer stands in when it has nothing to show (the editor's frame): vanilla's place
++/// and a typical size, `[x, y, w, h]` in GUI pixels.
++pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
++    let mid = (w / 2.0).floor();
++    match id {
++        "minecraft:hotbar" => [mid - 91.0, h - 22.0, 182.0, 22.0],
++        "minecraft:player_health" => [mid - 91.0, h - 39.0, 182.0, 10.0],
++        "minecraft:contextual_info_bar" => [mid - 91.0, h - 29.0, 182.0, 5.0],
++        "minecraft:selected_item_name" => [mid - 40.0, h - 59.0, 80.0, 9.0],
++        "minecraft:effects" => [w - 51.0, 1.0, 50.0, 24.0],
++        "minecraft:boss_overlay" => [mid - 91.0, 2.0, 182.0, 17.0],
++        "minecraft:vehicle_health" => [mid + 10.0, h - 49.0, 81.0, 9.0],
++        "minecraft:overlay_message" => [mid - 60.0, h - 72.0, 120.0, 9.0],
++        "minecraft:title" => [mid - 80.0, (h / 2.0) - 30.0, 160.0, 40.0],
++        "minecraft:scoreboard_sidebar" => [w - 82.0, (h / 2.0) - 40.0, 80.0, 80.0],
++        "minecraft:subtitle_overlay" => [w - 122.0, h - 62.0, 120.0, 40.0],
++        "minecraft:chat" => [2.0, h - 40.0 - 90.0, 320.0, 90.0],
++        "minecraft:crosshair" => [mid - 8.0, (h / 2.0) - 8.0, 15.0, 15.0],
++        "minecraft:tab_list" => [mid - 80.0, 10.0, 160.0, 60.0],
++        MUSIC => super::kirana_music::default_rect((w, h)),
++        _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
++    }
++}
++
++#[derive(Default)]
++pub(super) struct KiranaHud {
++    loaded: bool,
++    places: Vec<(String, Place)>,
++    /// Where each moved layer drew this frame, after its move, `[x, y, w, h]` (the editor's
++    /// frames), and how it was moved: (from, to, scale) for mapping clicks into it.
++    pub(super) drawn: Vec<(String, [f32; 4], ([f32; 2], [f32; 2], f32))>,
++}
++
++impl KiranaHud {
++    fn path() -> std::path::PathBuf {
++        horizon_client::logging::player_dir().join("kirana-hud.txt")
++    }
++    fn load(&mut self) {
++        if self.loaded {
++            return;
++        }
++        self.loaded = true;
++        let text = std::fs::read_to_string(Self::path()).unwrap_or_default();
++        for line in text.lines() {
++            // the id has a colon of its own: the place is after the last one
++            let Some((id, value)) = line.rsplit_once(':') else { continue };
++            let mut parts = value.split(',');
++            let (x, y, s) = (parts.next(), parts.next(), parts.next());
++            let frac = |v: Option<&str>| v.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
++            let scale = s.and_then(|s| s.parse::<u8>().ok()).unwrap_or(100).clamp(pvp_hud::SCALES.0, pvp_hud::SCALES.1);
++            self.places.push((id.to_owned(), Place { at: frac(x).zip(frac(y)), scale }));
++        }
++    }
++    pub(super) fn save(&self) {
++        let text: String = self
++            .places
++            .iter()
++            .filter(|(_, p)| *p != Place::default())
++            .map(|(id, p)| match p.at {
++                Some((x, y)) => format!("{id}:{x:.4},{y:.4},{}\n", p.scale),
++                None => format!("{id}:,,{}\n", p.scale),
++            })
++            .collect();
++        if let Err(e) = std::fs::write(Self::path(), text) {
++            log::warn!("Kirana: kirana-hud.txt not saved: {e}");
++        }
++    }
++    /// The place without reading the file (the HUD read it already this frame).
++    pub(super) fn peek(&self, id: &str) -> Place {
++        self.places.iter().find(|(k, _)| k == id).map(|(_, p)| *p).unwrap_or_default()
++    }
++    pub(super) fn get(&mut self, id: &str) -> Place {
++        self.load();
++        self.places.iter().find(|(k, _)| k == id).map(|(_, p)| *p).unwrap_or_default()
++    }
++    pub(super) fn get_mut(&mut self, id: &str) -> &mut Place {
++        self.load();
++        let at = match self.places.iter().position(|(k, _)| k == id) {
++            Some(at) => at,
++            None => {
++                self.places.push((id.to_owned(), Place::default()));
++                self.places.len() - 1
++            }
++        };
++        &mut self.places[at].1
++    }
++    pub(super) fn reset(&mut self) {
++        self.load();
++        self.places.clear();
++    }
++
++    /// Where a `[x, y, w, h]` box (vanilla's) goes at `place` on a `screen`: (from, to, scale).
++    pub(super) fn transform(place: Place, [x, y, w, h]: [f32; 4], screen: (f32, f32)) -> ([f32; 2], [f32; 2], f32) {
++        let s = f32::from(place.scale) / 100.0;
++        let size = (w * s, h * s);
++        let to = match place.at {
++            Some(at) => {
++                let (tx, ty) = pvp_hud::from_fractions(at, size, screen);
++                [tx, ty]
++            }
++            // resized where vanilla has it, around its middle
++            None => [x + (w - size.0) / 2.0, y + (h - size.1) / 2.0],
++        };
++        ([x, y], to, s)
++    }
++}
++
++impl Game<'_> {
++    /// After layer `id` drew from vertex `start`: moves it where the player placed it, and keeps
++    /// its box for the editor.
++    pub(super) fn kirana_place_layer(&mut self, id: &str, batch: &mut HudBatch, start: usize) {
++        if !horizon_client::level_loading::kirana_mode() || !MOVABLE.iter().any(|(m, _)| *m == id) {
++            return;
++        }
++        let Some([x0, y0, x1, y1]) = batch
++            .vertices
++            .get(start..)
++            .unwrap_or_default()
++            .iter()
++            .map(|v| v.pos)
++            .filter(|[x, y]| x.is_finite() && y.is_finite())
++            .fold(None, |b: Option<[f32; 4]>, [x, y]| Some(b.map_or([x, y, x, y], |b| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)])))
++        else {
++            return;
++        };
++        let rect = [x0, y0, x1 - x0, y1 - y0];
++        let place = self.kirana_hud.get(id);
++        let screen = (batch.width, batch.height);
++        let (from, to, s) = KiranaHud::transform(place, rect, screen);
++        if place != Place::default() {
++            batch.place_since(start, from, to, s);
++        }
++        let moved = [to[0], to[1], rect[2] * s, rect[3] * s];
++        self.kirana_hud.drawn.retain(|(k, ..)| k != id);
++        self.kirana_hud.drawn.push((id.to_owned(), moved, (from, to, s)));
++    }
++
++    /// A Kirana layer (the music): drawn at its own place, then moved as the vanilla ones are.
++    pub(super) fn kirana_layer(&mut self, id: &str, batch: &mut HudBatch, draw: impl FnOnce(&mut Self, &mut HudBatch)) {
++        let start = batch.vertices.len();
++        draw(self, batch);
++        self.kirana_place_layer(id, batch, start);
++    }
++
++    /// A point on the screen inside layer `id` as it was before its move (for clicks on what it
++    /// drew), when it drew this frame.
++    pub(super) fn kirana_unplace(&self, id: &str, (x, y): (f32, f32)) -> Option<(f32, f32)> {
++        let (_, _, (from, to, s)) = self.kirana_hud.drawn.iter().find(|(k, ..)| k == id)?;
++        Some((from[0] + (x - to[0]) / s, from[1] + (y - to[1]) / s))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_placed_box_keeps_its_edge_as_it_grows() {
++        // put at the bottom right: a taller box still ends at the screen's bottom right
++        let place = Place { at: Some((1.0, 1.0)), scale: 100 };
++        let (_, to, _) = KiranaHud::transform(place, [0.0, 0.0, 80.0, 40.0], (400.0, 300.0));
++        assert_eq!(to, [320.0, 260.0]);
++        let (_, to, _) = KiranaHud::transform(place, [0.0, 0.0, 80.0, 90.0], (400.0, 300.0));
++        assert_eq!(to, [320.0, 210.0]);
++        // only resized: around its own middle
++        let (_, to, s) = KiranaHud::transform(Place { at: None, scale: 200 }, [100.0, 100.0, 20.0, 10.0], (400.0, 300.0));
++        assert_eq!((to, s), ([90.0, 95.0], 2.0));
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+new file mode 100644
+index 0000000..dd3f6ab
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -0,0 +1,598 @@
++//! Kirana's music HUD: what the computer is playing (Spotify, a browser's YouTube, any MPRIS
++//! player) in a glass bar with previous / play-pause / next, and under it the song's lyric line,
++//! its words lighting up as they are sung.
++//!
++//! The player is read over D-Bus with `busctl` once a second on a thread of its own (position
++//! runs on between reads); the lyrics come from LRCLIB (line-synced LRC), kept on disk. A line's
++//! words are timed by spreading the line over its letters: LRC has no word times.
++//!
++//! The widget is the HUD layer `kirana:musik` (`kirana_hud`): the player puts it anywhere.
++//! Its buttons answer clicks while the mouse is free (pause menu, chat); the keys are
++//! Alt+← / Alt+↓ / Alt+→ (or Ctrl+Alt, or none: `kirana.txt` `musikPintas`).
++use super::Game;
++use super::kirana_pause::draw_icon;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{hud::HudBatch, menu_style::hud_colour};
++use std::sync::{Arc, Mutex, mpsc};
++use std::time::{Duration, Instant};
++
++const INK: u32 = 0x16131c;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const ROSE_HOT: u32 = 0xf38aa6;
++
++/// The bar's size and the gap to the lyric pill, in dp.
++const BAR_W: f32 = 340.0;
++const BAR_H: f32 = 58.0;
++const GAP: f32 = 8.0;
++const LYRIC_H: f32 = 38.0;
++
++mod glyph {
++    pub const NOTE: [&str; 9] = ["....#####", "....#####", "....#...#", "....#...#", "....#...#", ".####.###", "#####.###", "#####....", ".###....."];
++    pub const PREV: [&str; 9] = [".........", "#.....#..", "#....##..", "#...###..", "#..####..", "#...###..", "#....##..", "#.....#..", "........."];
++    pub const NEXT: [&str; 9] = [".........", "..#.....#", "..##....#", "..###...#", "..####..#", "..###...#", "..##....#", "..#.....#", "........."];
++    pub const PLAY: [&str; 9] = [".........", "..#......", "..###....", "..#####..", "..######.", "..#####..", "..###....", "..#......", "........."];
++    pub const PAUSE: [&str; 9] = [".........", ".##...##.", ".##...##.", ".##...##.", ".##...##.", ".##...##.", ".##...##.", ".##...##.", "........."];
++}
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) enum Control {
++    Previous,
++    PlayPause,
++    Next,
++}
++
++impl Control {
++    fn method(self) -> &'static str {
++        match self {
++            Control::Previous => "Previous",
++            Control::PlayPause => "PlayPause",
++            Control::Next => "Next",
++        }
++    }
++}
++
++/// What the player plays now, as the thread last read it.
++#[derive(Clone, Debug, Default)]
++pub(super) struct Song {
++    pub player: String,
++    pub title: String,
++    pub artist: String,
++    pub playing: bool,
++    /// Position in seconds when read, and when.
++    pub position: f64,
++    pub read_at: Option<Instant>,
++    pub length: f64,
++    /// Line-synced lyrics: (start in seconds, line). None while looking, empty when none.
++    pub lyrics: Option<Arc<Vec<(f64, String)>>>,
++}
++
++impl Song {
++    fn now(&self) -> f64 {
++        let run = if self.playing { self.read_at.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
++        let p = self.position + run;
++        if self.length > 0.0 { p.min(self.length) } else { p }
++    }
++}
++
++#[derive(Default)]
++pub(super) struct KiranaMusic {
++    started: bool,
++    song: Arc<Mutex<Option<Song>>>,
++    tx: Option<mpsc::Sender<Control>>,
++    /// The buttons drawn this frame, in GUI pixels before the layer's move.
++    hits: Vec<([f32; 4], Control)>,
++    pub(super) settings_read: bool,
++    pub(super) on: bool,
++    pub(super) lyrics: bool,
++    /// "alt", "ctrlalt" or "off".
++    pub(super) keys: String,
++    /// The line shown and when it changed (its words fade in).
++    line: Option<(usize, Instant)>,
++}
++
++impl KiranaMusic {
++    fn read_settings(&mut self) {
++        if self.settings_read {
++            return;
++        }
++        self.settings_read = true;
++        let text = std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).unwrap_or_default();
++        let get = |k: &str| text.lines().filter_map(|l| l.split_once(':')).find(|(key, _)| key.trim() == k).map(|(_, v)| v.trim().to_owned());
++        self.on = get("musik").is_none_or(|v| v != "false");
++        self.lyrics = get("lirik").is_none_or(|v| v != "false");
++        self.keys = get("musikPintas").unwrap_or_else(|| "alt".into());
++    }
++
++    /// A row of the settings page changed one of the music's keys.
++    pub(super) fn set(&mut self, key: &str, value: &str) {
++        match key {
++            "musik" => self.on = value != "false",
++            "lirik" => self.lyrics = value != "false",
++            "musikPintas" => self.keys = value.to_owned(),
++            _ => {}
++        }
++    }
++
++    fn start(&mut self) {
++        if self.started {
++            return;
++        }
++        self.started = true;
++        let (tx, rx) = mpsc::channel();
++        self.tx = Some(tx);
++        let song = self.song.clone();
++        std::thread::Builder::new().name("kirana-musik".into()).spawn(move || watch(song, rx)).ok();
++    }
++
++    pub(super) fn send(&self, c: Control) {
++        if let Some(tx) = &self.tx {
++            let _ = tx.send(c);
++        }
++    }
++
++    fn song(&self) -> Option<Song> {
++        self.song.lock().ok()?.clone()
++    }
++}
++
++// ---------------------------------------------------------------- the player, over D-Bus
++
++fn busctl(args: &[&str]) -> Option<String> {
++    let out = std::process::Command::new("busctl").arg("--user").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
++    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
++}
++
++/// The MPRIS players on the session bus.
++fn players() -> Vec<String> {
++    let Some(out) = busctl(&["--json=short", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames"]) else {
++        return Vec::new();
++    };
++    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap_or_default();
++    v["data"][0].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|n| n.starts_with("org.mpris.MediaPlayer2.")).map(str::to_owned).collect()
++}
++
++/// One player's status, song and position.
++fn read(player: &str) -> Option<Song> {
++    let out = busctl(&["--json=short", "get-property", player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlaybackStatus", "Metadata", "Position"])?;
++    let mut lines = out.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap_or_default());
++    let (status, meta, position) = (lines.next()?, lines.next()?, lines.next().unwrap_or_default());
++    let status = status["data"].as_str()?.to_owned();
++    if status == "Stopped" {
++        return None;
++    }
++    let m = &meta["data"];
++    let title = m["xesam:title"]["data"].as_str().unwrap_or_default().to_owned();
++    if title.is_empty() {
++        return None;
++    }
++    let artist = match &m["xesam:artist"]["data"] {
++        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
++        serde_json::Value::String(s) => s.clone(),
++        _ => String::new(),
++    };
++    let micros = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0) / 1e6;
++    Some(Song {
++        player: player.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next().unwrap_or_default().to_owned(),
++        title,
++        artist,
++        playing: status == "Playing",
++        position: micros(&position["data"]),
++        read_at: Some(Instant::now()),
++        length: micros(&m["mpris:length"]["data"]),
++        lyrics: None,
++    })
++}
++
++/// The thread: reads the player once a second, looks the lyrics up when the song changes and
++/// passes the buttons on.
++fn watch(song: Arc<Mutex<Option<Song>>>, rx: mpsc::Receiver<Control>) {
++    let demo = std::env::var_os("KIRANA_MUSIK_DEMO").is_some();
++    let mut current: Option<String> = None;
++    let mut lyrics: Option<Arc<Vec<(f64, String)>>> = None;
++    let (ltx, lrx) = mpsc::channel::<(String, Arc<Vec<(f64, String)>>)>();
++    let started = Instant::now();
++    loop {
++        // the playing one first, then any paused
++        let found = if demo {
++            Some(Song { player: "spotify".into(), title: "Evaluasi".into(), artist: "Hindia".into(), playing: true, position: 24.0 + started.elapsed().as_secs_f64(), read_at: Some(Instant::now()), length: 263.0, lyrics: None })
++        } else {
++            let mut best: Option<Song> = None;
++            for p in players() {
++                if let Some(s) = read(&p) {
++                    let better = best.as_ref().is_none_or(|b| (s.playing && !b.playing) || (s.playing == b.playing && s.player == "spotify"));
++                    if better {
++                        best = Some(s);
++                    }
++                }
++            }
++            best
++        };
++        let key = found.as_ref().map(|s| format!("{}\u{1}{}", s.artist, s.title));
++        if key != current {
++            current = key.clone();
++            lyrics = None;
++            if let (Some(s), Some(key)) = (&found, key) {
++                let (tx, artist, title, length) = (ltx.clone(), s.artist.clone(), s.title.clone(), s.length);
++                std::thread::spawn(move || {
++                    let lines = find_lyrics(&artist, &title, length);
++                    let _ = tx.send((key, Arc::new(lines)));
++                });
++            }
++        }
++        while let Ok((key, l)) = lrx.try_recv() {
++            if Some(&key) == current.as_ref() {
++                lyrics = Some(l);
++            }
++        }
++        if let Ok(mut s) = song.lock() {
++            *s = found.map(|mut f| {
++                f.lyrics = lyrics.clone();
++                f
++            });
++        }
++        // a second, or a button
++        if let Ok(c) = rx.recv_timeout(Duration::from_millis(900)) {
++            let player = song.lock().ok().and_then(|s| s.as_ref().map(|s| s.player.clone()));
++            if let Some(p) = player
++                && !demo
++            {
++                let name = players().into_iter().find(|n| n.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next() == Some(p.as_str()));
++                if let Some(name) = name {
++                    busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
++                }
++            }
++            std::thread::sleep(Duration::from_millis(120));
++        }
++    }
++}
++
++// ---------------------------------------------------------------- lyrics
++
++fn encode(text: &str) -> String {
++    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
++}
++
++/// A video's title without what isn't the song's: "(Official Music Video)", "[Lirik]",
++/// "Artist - " in front.
++fn clean_title(title: &str, artist: &str) -> String {
++    let mut t = String::new();
++    let mut depth = 0;
++    for c in title.chars() {
++        match c {
++            '(' | '[' => depth += 1,
++            ')' | ']' => depth = (depth - 1).max(0),
++            _ if depth == 0 => t.push(c),
++            _ => {}
++        }
++    }
++    let mut t = t.trim().to_owned();
++    if let Some((before, after)) = t.split_once(" - ")
++        && (before.eq_ignore_ascii_case(artist) || artist.is_empty() || artist.to_lowercase().contains(&before.to_lowercase()))
++    {
++        t = after.trim().to_owned();
++    }
++    for tail in [" Official Music Video", " Official Video", " Lyrics", " Lirik", " Audio"] {
++        if t.to_lowercase().ends_with(&tail.to_lowercase()) {
++            t.truncate(t.len() - tail.len());
++        }
++    }
++    t.trim().to_owned()
++}
++
++fn parse_lrc(text: &str) -> Vec<(f64, String)> {
++    let mut out = Vec::new();
++    for line in text.lines() {
++        let mut rest = line.trim();
++        let mut times = Vec::new();
++        while let Some(stripped) = rest.strip_prefix('[') {
++            let Some(end) = stripped.find(']') else { break };
++            let tag = &stripped[..end];
++            if let Some((m, s)) = tag.split_once(':')
++                && let (Ok(m), Ok(s)) = (m.parse::<f64>(), s.parse::<f64>())
++            {
++                times.push(m * 60.0 + s);
++            }
++            rest = stripped[end + 1..].trim();
++        }
++        for t in times {
++            out.push((t, rest.to_owned()));
++        }
++    }
++    out.sort_by(|a, b| a.0.total_cmp(&b.0));
++    out
++}
++
++fn lyrics_cache(artist: &str, title: &str) -> Option<std::path::PathBuf> {
++    let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
++    let name: String = format!("{artist}-{title}").chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(120).collect();
++    Some(base.join("kirana/lirik").join(format!("{name}.lrc")))
++}
++
++fn find_lyrics(artist: &str, title: &str, length: f64) -> Vec<(f64, String)> {
++    let cache = lyrics_cache(artist, title);
++    if let Some(text) = cache.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
++        return parse_lrc(&text);
++    }
++    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).user_agent(concat!("Kirana (https://github.com/ClairePopol/kirana) ", env!("CARGO_PKG_VERSION"))).build();
++    let fetch = |url: String| -> Option<serde_json::Value> { serde_json::from_str(&agent.get(&url).call().ok()?.into_string().ok()?).ok() };
++    let clean = clean_title(title, artist);
++    let mut synced: Option<String> = None;
++    let mut q = format!("https://lrclib.net/api/get?artist_name={}&track_name={}", encode(artist), encode(&clean));
++    if length > 0.0 {
++        q.push_str(&format!("&duration={}", length.round() as i64));
++    }
++    if let Some(v) = fetch(q) {
++        synced = v["syncedLyrics"].as_str().map(str::to_owned);
++    }
++    if synced.is_none()
++        && let Some(v) = fetch(format!("https://lrclib.net/api/search?q={}", encode(&format!("{artist} {clean}"))))
++    {
++        // the version as long as the one playing (another cut's lines would come early or late)
++        let off = |x: &serde_json::Value| if length > 0.0 { (x["duration"].as_f64().unwrap_or(0.0) - length).abs() } else { 0.0 };
++        synced = v
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter(|x| x["syncedLyrics"].as_str().is_some_and(|l| !l.is_empty()) && off(x) < 30.0)
++            .min_by(|a, b| off(a).total_cmp(&off(b)))
++            .and_then(|x| x["syncedLyrics"].as_str().map(str::to_owned));
++    }
++    // none found: not kept, the next play asks again
++    let Some(text) = synced else { return Vec::new() };
++    if let Some(p) = &cache {
++        if let Some(dir) = p.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let _ = std::fs::write(p, &text);
++    }
++    parse_lrc(&text)
++}
++
++/// How far into line `i` the singing is, 0..1: the line's letters spread over the time it is
++/// sung (about 85 ms a letter, never past the next line).
++fn line_progress(lines: &[(f64, String)], i: usize, now: f64) -> f32 {
++    let (start, text) = &lines[i];
++    let next = lines.get(i + 1).map_or(start + 6.0, |l| l.0);
++    let sung = (text.chars().count() as f64 * 0.085 + 0.5).min(next - start).max(0.3);
++    (((now - start) / sung) as f32).clamp(0.0, 1.0)
++}
++
++// ---------------------------------------------------------------- drawing
++
++/// The widget's place before the player moves it: top middle, under the boss bars, in GUI px.
++pub(super) fn default_rect((w, h): (f32, f32)) -> [f32; 4] {
++    let k = (w / 1040.0).min(h / 700.0).max(0.25);
++    let (bw, bh) = (BAR_W * k, (BAR_H + GAP + LYRIC_H) * k);
++    [((w - bw) / 2.0).round(), 24.0, bw, bh]
++}
++
++impl Game<'_> {
++    /// The music bar and lyric, when something plays (or its stand-in in the HUD editor).
++    pub(super) fn draw_kirana_music(&mut self, batch: &mut HudBatch) {
++        if !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        self.kirana_music.read_settings();
++        let editing = self.hud_editing();
++        if !self.kirana_music.on && !editing {
++            return;
++        }
++        self.kirana_music.start();
++        let song = self.kirana_music.song().or_else(|| {
++            editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])) , ..Song::default() })
++        });
++        let Some(song) = song else {
++            self.kirana_music.hits.clear();
++            return;
++        };
++        let now = song.now();
++        let scale = batch.scale;
++        let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
++        let to_gui = ui.density / scale;
++        let [gx, gy, _, _] = default_rect((ui.w * to_gui, ui.h * to_gui));
++        let (x, y) = (gx / to_gui, gy / to_gui);
++        let t = self.kirana_music_clock();
++        let free = self.screen != super::Screen::Playing;
++        let cursor = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor).map(|(cx, cy)| (cx / to_gui, cy / to_gui));
++        let hits = &mut self.kirana_music.hits;
++        hits.clear();
++
++        // the bar: glass with the light on its top edge
++        ui.rounded(x, y, BAR_W, BAR_H, 22.0, col(INK, 0.66));
++        ui.rounded(x, y, BAR_W, BAR_H / 2.0, 22.0, col(0xffffff, 0.035));
++        ui.border(x, y, BAR_W, BAR_H, 22.0, col(0xffffff, 0.16));
++        ui.rounded(x + 22.0, y + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.28));
++        // the disc: dancing bars while playing, a note while paused
++        let (dx, dy) = (x + 10.0, y + 10.0);
++        ui.rounded(dx, dy, 38.0, 38.0, 19.0, col(ROSE, 0.2));
++        if song.playing {
++            for k in 0..4 {
++                let wave = ((t * (5.0 + k as f32 * 1.3) + k as f32 * 1.7).sin() * 0.5 + 0.5) * 0.75 + 0.25;
++                let h = 6.0 + 14.0 * wave;
++                ui.rounded(dx + 9.0 + k as f32 * 5.5, dy + 29.0 - h, 3.5, h, 1.5, col(ROSE_HOT, 0.95));
++            }
++        } else {
++            draw_icon(&mut ui, &glyph::NOTE, dx + 11.0, dy + 11.0, 16.0, col(ROSE_HOT, 0.9));
++        }
++        // title, artist and the player
++        let tx = x + 60.0;
++        let room = BAR_W - 60.0 - 112.0;
++        let title_size = ui.fit(Face::SemiBold, 13.5, &song.title, room).max(10.5);
++        let title = fit_text(&ui, Face::SemiBold, title_size, &song.title, room);
++        ui.text(Face::SemiBold, title_size, tx, y + 10.0, col(CREAM, 1.0), &title);
++        let who = if song.artist.is_empty() { song.player.clone() } else { format!("{} · {}", song.artist, song.player) };
++        let who = fit_text(&ui, Face::Regular, 11.0, &who, room);
++        ui.text(Face::Regular, 11.0, tx, y + 29.0, col(CREAM, 0.55), &who);
++        // progress
++        let (px, pw) = (tx, room);
++        ui.rounded(px, y + BAR_H - 10.0, pw, 3.0, 1.5, col(0xffffff, 0.14));
++        if song.length > 0.0 {
++            let f = (now / song.length).clamp(0.0, 1.0) as f32;
++            ui.rounded(px, y + BAR_H - 10.0, (pw * f).max(3.0), 3.0, 1.5, col(ROSE, 0.95));
++        }
++        // the buttons
++        let cy = y + BAR_H / 2.0;
++        for (k, (c, glyph, big)) in [(Control::Previous, &glyph::PREV, false), (Control::PlayPause, if song.playing { &glyph::PAUSE } else { &glyph::PLAY }, true), (Control::Next, &glyph::NEXT, false)].into_iter().enumerate() {
++            let r = if big { 17.0 } else { 14.0 };
++            let bx = x + BAR_W - 104.0 + k as f32 * 34.0 + if k == 2 { 4.0 } else { 0.0 };
++            let over = free && cursor.is_some_and(|(mx, my)| (mx - bx).powi(2) + (my - cy).powi(2) <= r * r);
++            if big {
++                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(if over { ROSE_HOT } else { ROSE }, 1.0));
++                ui.rounded(bx - r + 3.0, cy - r + 1.0, r * 2.0 - 6.0, r, r - 3.0, col(0xffffff, 0.12));
++            } else {
++                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(0xffffff, if over { 0.18 } else { 0.07 }));
++            }
++            let s = if big { 13.0 } else { 11.0 };
++            draw_icon(&mut ui, glyph, bx - s / 2.0, cy - s / 2.0, s, col(if big { INK } else { CREAM }, 0.95));
++            hits.push(([(bx - r) * to_gui, (cy - r) * to_gui, r * 2.0 * to_gui, r * 2.0 * to_gui], c));
++        }
++
++        // the lyric line
++        let lines = song.lyrics.clone();
++        if self.kirana_music.lyrics
++            && let Some(lines) = lines.filter(|l| !l.is_empty())
++        {
++            let i = lines.iter().rposition(|(s, _)| *s <= now + 0.15);
++            if let Some(i) = i.filter(|&i| !lines[i].1.trim().is_empty()) {
++                let since = match self.kirana_music.line {
++                    Some((shown, at)) if shown == i => at,
++                    _ => {
++                        let at = Instant::now();
++                        self.kirana_music.line = Some((i, at));
++                        at
++                    }
++                };
++                let appear = (since.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
++                let text = lines[i].1.trim().to_owned();
++                let size = ui.fit(Face::SemiBold, 14.5, &text, BAR_W + 120.0).max(10.0);
++                let width = ui.measure(Face::SemiBold, size, &text);
++                let pw = width + 36.0;
++                let (lx, ly) = (x + (BAR_W - pw) / 2.0, y + BAR_H + GAP);
++                ui.rounded(lx, ly, pw, LYRIC_H, LYRIC_H / 2.0, col(INK, 0.58 * (0.4 + 0.6 * appear)));
++                ui.border(lx, ly, pw, LYRIC_H, LYRIC_H / 2.0, col(0xffffff, 0.12));
++                ui.rounded(lx + 18.0, ly + 1.0, pw - 36.0, 1.0, 0.0, col(0xffffff, 0.2));
++                // the words sung so far bright rose, the one being sung filling letter by
++                // letter, the rest waiting in cream
++                let f = line_progress(&lines, i, now);
++                let letters: Vec<char> = text.chars().collect();
++                let lit = (letters.len() as f32 * f).floor() as usize;
++                let frac = letters.len() as f32 * f - lit as f32;
++                let mut pen = lx + 18.0;
++                let ty = ly + (LYRIC_H - size * 1.45) / 2.0;
++                let sung: String = letters[..lit.min(letters.len())].iter().collect();
++                if !sung.is_empty() {
++                    // a soft glow under what is sung
++                    ui.text(Face::SemiBold, size, pen, ty + 0.6, col(ROSE, 0.35 * appear), &sung);
++                    pen += ui.text(Face::SemiBold, size, pen, ty, col(ROSE_HOT, appear), &sung);
++                }
++                if let Some(c) = letters.get(lit) {
++                    let s = c.to_string();
++                    let a = 0.5 + 0.5 * frac;
++                    pen += ui.text(Face::SemiBold, size, pen, ty, col(blend(CREAM, ROSE_HOT, frac), a * appear), &s);
++                }
++                if lit + 1 < letters.len() {
++                    let rest: String = letters[lit + 1..].iter().collect();
++                    ui.text(Face::SemiBold, size, pen, ty, col(CREAM, 0.5 * appear), &rest);
++                }
++            }
++        }
++        ui.finish();
++    }
++
++    /// Seconds since the music widget first drew: its bars' animation clock.
++    fn kirana_music_clock(&self) -> f32 {
++        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++        START.get_or_init(Instant::now).elapsed().as_secs_f32()
++    }
++
++    /// A press while the mouse is free (pause menu, chat): the music's buttons take it first.
++    pub(super) fn kirana_music_click(&mut self) -> bool {
++        if !horizon_client::level_loading::kirana_mode() || !self.kirana_music.on {
++            return false;
++        }
++        let Some((x, y)) = self.kirana_unplace(super::kirana_hud::MUSIC, self.cursor) else { return false };
++        let Some(c) = self.kirana_music.hits.iter().find(|([hx, hy, hw, hh], _)| x >= *hx && x < hx + hw && y >= *hy && y < hy + hh).map(|(_, c)| *c) else {
++            return false;
++        };
++        self.audio.play_button_click();
++        self.kirana_music.send(c);
++        true
++    }
++
++    /// Alt (or Ctrl+Alt) with ←, ↓ or →: previous, play/pause, next.
++    pub(super) fn kirana_music_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
++        use winit::keyboard::KeyCode;
++        if !horizon_client::level_loading::kirana_mode() || !self.kirana_music.on {
++            return false;
++        }
++        self.kirana_music.read_settings();
++        let (alt, ctrl) = (self.modifiers.alt_key(), self.modifiers.control_key());
++        let wanted = match self.kirana_music.keys.as_str() {
++            "off" => return false,
++            "ctrlalt" => alt && ctrl,
++            _ => alt && !ctrl,
++        };
++        if !wanted {
++            return false;
++        }
++        let c = match key {
++            KeyCode::ArrowLeft => Control::Previous,
++            KeyCode::ArrowDown => Control::PlayPause,
++            KeyCode::ArrowRight => Control::Next,
++            _ => return false,
++        };
++        self.kirana_music.start();
++        self.kirana_music.send(c);
++        true
++    }
++}
++
++/// `text` cut with an ellipsis to fit `room` dp.
++fn fit_text(ui: &Ui<'_>, face: Face, size: f32, text: &str, room: f32) -> String {
++    if ui.measure(face, size, text) <= room {
++        return text.to_owned();
++    }
++    let mut chars: Vec<char> = text.chars().collect();
++    while !chars.is_empty() {
++        chars.pop();
++        let t: String = chars.iter().collect::<String>() + "…";
++        if ui.measure(face, size, &t) <= room {
++            return t;
++        }
++    }
++    String::new()
++}
++
++fn blend(a: u32, b: u32, t: f32) -> u32 {
++    let t = t.clamp(0.0, 1.0);
++    let ch = |s: u32| -> f32 { ((a >> s) & 0xff) as f32 * (1.0 - t) + ((b >> s) & 0xff) as f32 * t };
++    ((ch(16) as u32) << 16) | ((ch(8) as u32) << 8) | ch(0) as u32
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn video_titles_lose_what_is_not_the_song() {
++        assert_eq!(clean_title("Hindia - Evaluasi (Official Music Video)", "Hindia"), "Evaluasi");
++        assert_eq!(clean_title("Evaluasi [Lirik]", "Hindia"), "Evaluasi");
++        assert_eq!(clean_title("Bertaut", "Nadin Amizah"), "Bertaut");
++    }
++
++    #[test]
++    fn lrc_lines_come_in_time_order() {
++        let l = parse_lrc("[00:23.74] Biarlah\n[00:02.70] Yang tak bisa terobati\n[ar:Hindia]\n[01:00.00][02:00.00] ulang");
++        assert_eq!(l.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2.7, 23.74, 60.0, 120.0]);
++        assert_eq!(l[1].1, "Biarlah");
++        // half the letters' time in: about half lit
++        let lines = vec![(10.0, "abcdefghij".to_owned()), (20.0, "x".to_owned())];
++        let f = line_progress(&lines, 0, 10.0 + (10.0 * 0.085 + 0.5) / 2.0);
++        assert!((f - 0.5).abs() < 0.01);
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
+index dca9d70..b1ed61f 100644
+--- a/crates/horizon-client/src/game/interface/kirana_pause.rs
++++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
+@@ -185,6 +185,8 @@ impl Game<'_> {
+         for ([x, y, w, h], label, active) in &state.widgets {
+             horizon_client::widgets::record(label, [x * to_gui, y * to_gui, w * to_gui, h * to_gui], *active);
+         }
++        // the music bar over the blur, sharp and clickable while paused
++        self.kirana_layer(super::kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
+     }
+ 
+     /// A click on Kirana's pause menu: the button under the pointer, as vanilla's would.
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 3df7e1d..a9af6f4 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -41,6 +41,8 @@ enum Control {
+     /// One of a list of numbers, on a slider.
+     Steps(&'static [i64], fn(i64) -> String),
+     Float { min: f64, max: f64, step: f64, show: fn(f64) -> String },
++    /// A button that does something (`aksi:` keys): its label.
++    Action(&'static str),
+ }
+ 
+ struct Row {
+@@ -317,9 +319,46 @@ const SKIN_ROWS: &[Row] = &[
+     Row { section: Some("TANGAN"), key: "mainHand", label: "Tangan utama", hint: "", default: "right", control: Control::Choice(&[("left", "Kiri"), ("right", "Kanan")]) },
+ ];
+ 
++macro_rules! pvp_toggle {
++    ($section:expr, $id:literal, $label:literal, $hint:literal) => {
++        Row { section: $section, key: concat!("pvp:", $id), label: $label, hint: $hint, default: "false", control: Control::Toggle }
++    };
++}
++
++/// "HUD & musik": where everything on the HUD sits, the extra widgets and the music bar.
++const HUD_ROWS: &[Row] = &[
++    Row { section: Some("POSISI"), key: "aksi:hudEditor", label: "Atur posisi HUD", hint: "seret hotbar, scoreboard, chat, bar bos, musik… ke mana saja", default: "", control: Control::Action("Atur") },
++    Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "true", control: Control::Toggle },
++    Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
++    Row {
++        section: None,
++        key: "kirana:musikPintas",
++        label: "Tombol pintas",
++        hint: "+ ← sebelumnya · ↓ jeda/lanjut · → berikutnya",
++        default: "alt",
++        control: Control::Choice(&[("alt", "Alt"), ("ctrlalt", "Ctrl+Alt"), ("off", "Mati")]),
++    },
++    pvp_toggle!(Some("WIDGET TAMBAHAN"), "hud_fps", "FPS", "frame per detik"),
++    pvp_toggle!(None, "hud_coords", "Koordinat", "posisi & arah hadap"),
++    pvp_toggle!(None, "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
++    pvp_toggle!(None, "hud_cps", "Klik per detik", ""),
++    pvp_toggle!(None, "hud_clock", "Jam", "waktu di komputer"),
++    pvp_toggle!(None, "hud_ping", "Ping", "di server"),
++    pvp_toggle!(None, "hud_armour", "Armor", "zirah & ketahanannya"),
++    pvp_toggle!(None, "hud_effects", "Efek aktif", "dengan sisa waktunya"),
++    pvp_toggle!(None, "hud_held", "Jumlah barang dipegang", ""),
++    pvp_toggle!(None, "hud_speed", "Kecepatan", "blok per detik"),
++    pvp_toggle!(None, "hud_reach", "Jangkauan pukulan", ""),
++    pvp_toggle!(None, "hud_combo", "Kombo", ""),
++    pvp_toggle!(None, "hud_server", "Alamat server", ""),
++    pvp_toggle!(Some("GAYA WIDGET"), "hud_background", "Kotak di belakang widget", ""),
++    pvp_toggle!(None, "hud_shadow", "Bayangan teks", ""),
++];
++
+ /// The pages Kirana draws itself: Video Settings and Music & Sound.
+ fn page_rows(page: Page) -> (&'static str, &'static str, &'static [Row], bool) {
+     match page {
++        Page::Pvp => ("HUD & musik", "letak HUD, bar musik & widget · berlaku langsung", HUD_ROWS, false),
+         Page::Sound => ("Musik & suara", "berlaku langsung · tersimpan otomatis", SOUND_ROWS, false),
+         Page::Chat => ("Obrolan", "berlaku langsung · tersimpan otomatis", CHAT_ROWS, false),
+         Page::Accessibility => ("Aksesibilitas", "berlaku langsung · tersimpan otomatis", ACCESS_ROWS, false),
+@@ -341,6 +380,8 @@ enum Hit {
+     Slider(usize, [f32; 2]),
+     /// Every setting (true) or the simple view.
+     Mode(bool),
++    /// A row's button.
++    Action(usize),
+ }
+ 
+ /// The screen's state between frames: scroll, the places it drew (clicks are tested against the
+@@ -388,6 +429,7 @@ impl KiranaVideo {
+ 
+ /// The settings' current values by row key, read once a frame.
+ struct Values {
++    pvp: horizon_client::pvp::Pvp,
+     file: horizon_client::options_file::OptionsFile,
+     gfx: HashMap<String, String>,
+ }
+@@ -400,6 +442,9 @@ impl Values {
+         if let Some(k) = key.strip_prefix("gfx:") {
+             return self.gfx.get(k).cloned();
+         }
++        if let Some(id) = key.strip_prefix("pvp:") {
++            return pvp_opt(id).and_then(|o| o.switch(&self.pvp)).map(|b| b.to_string());
++        }
+         let v = self.file.describe(key)?;
+         let v = v.get("value").unwrap_or(&v);
+         Some(match v {
+@@ -479,6 +524,12 @@ fn auto_base() -> (i64, i64, &'static str, i64, i64) {
+     (rd, lod, far, split, sim)
+ }
+ 
++/// A PvP & HUD option by its id (`hud_fps`).
++fn pvp_opt(id: &str) -> Option<horizon_client::pvp::Opt> {
++    let key = format!("horizon.pvp.{id}");
++    horizon_client::pvp::Opt::ALL.iter().copied().find(|o| o.caption_key() == key)
++}
++
+ fn col(rgb: u32, alpha: f32) -> u32 {
+     hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
+ }
+@@ -509,7 +560,7 @@ impl Game<'_> {
+     /// Whether one of Kirana's pages stands in for the options page shown now (Video Settings,
+     /// Music & Sound).
+     pub(super) fn kirana_video_shown(&self) -> bool {
+-        horizon_client::level_loading::kirana_mode() && matches!(self.ui.options.page(), Page::Graphics | Page::Sound | Page::Chat | Page::Accessibility | Page::Skin)
++        horizon_client::level_loading::kirana_mode() && matches!(self.ui.options.page(), Page::Graphics | Page::Sound | Page::Chat | Page::Accessibility | Page::Skin | Page::Pvp)
+     }
+ 
+     /// The rows of the Kirana page shown now.
+@@ -519,13 +570,27 @@ impl Game<'_> {
+ 
+     fn kirana_values(&self) -> Values {
+         let gfx = self.settings.horizon.serialize().lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+-        Values { file: self.settings.to_file(), gfx }
++        Values { pvp: self.settings.extras.pvp.clone(), file: self.settings.to_file(), gfx }
+     }
+ 
+     /// Set one row's key and apply it; `save` false while a slider is dragged.
+     fn kirana_apply(&mut self, key: &str, value: &str, save: bool) -> Result<()> {
++        if let Some(id) = key.strip_prefix("pvp:") {
++            if let Some(o) = pvp_opt(id)
++                && o.switch(&self.settings.extras.pvp).map(|b| b.to_string()).as_deref() != Some(value)
++            {
++                o.cycle(&mut self.settings.extras.pvp, false);
++            }
++            return self.handle_option_events(vec![Event::Changed]);
++        }
++        if key == "aksi:hudEditor" {
++            self.kirana_video.open = false;
++            self.open_hud_editor(true);
++            return Ok(());
++        }
+         if let Some(k) = key.strip_prefix("kirana:") {
+             self.kirana_video.kirana_set(k, value);
++            self.kirana_music.set(k, value);
+             match k {
+                 "farSplit" => horizon_client::lod::kirana_set_far_split(value.parse().unwrap_or(1)),
+                 "farSmart" => horizon_client::lod::kirana_set_far_smart(value != "false"),
+@@ -709,6 +774,11 @@ impl Game<'_> {
+                 self.audio.play_button_click();
+                 self.kirana_chip(row, k)?;
+             }
++            Hit::Action(row) => {
++                self.audio.play_button_click();
++                let key = self.kirana_rows()[row].key;
++                self.kirana_apply(key, "", true)?;
++            }
+             Hit::Mode(full) => {
+                 self.audio.play_button_click();
+                 self.kirana_video.kirana_set("settingsAll", if full { "true" } else { "false" });
+@@ -812,6 +882,14 @@ fn draw_row(ui: &mut Ui<'_>, video: &mut KiranaVideo, values: &Values, i: usize,
+     }
+     let value = values.get(video, row.key).unwrap_or_else(|| row.default.to_owned());
+     match &row.control {
++        Control::Action(label) => {
++            let w = ui.measure(Face::SemiBold, 12.0, label) + 34.0;
++            let b = [right - w, mid - 15.0, w, 30.0];
++            let over = inside(cursor, b);
++            ui.rounded(b[0], b[1], b[2], b[3], 15.0, col(if over { 0xf38aa6 } else { ROSE }, 1.0));
++            ui.text_centered(Face::SemiBold, 12.0, b[0] + w / 2.0, b[1] + 7.0, col(INK, 1.0), label);
++            video.hits.push((rect, Hit::Action(i)));
++        }
+         Control::Toggle => {
+             let on = value == "true";
+             let sw = [right - 40.0, mid - 11.0, 40.0, 22.0];
+diff --git a/crates/horizon-client/src/game/interface/play_keys.rs b/crates/horizon-client/src/game/interface/play_keys.rs
+index a7f1674..82acd1a 100644
+--- a/crates/horizon-client/src/game/interface/play_keys.rs
++++ b/crates/horizon-client/src/game/interface/play_keys.rs
+@@ -35,6 +35,9 @@ impl Game<'_> {
+             }
+             return Ok(false);
+         }
++        if self.kirana_music_key(key) {
++            return Ok(true);
++        }
+         if self.sort_key_press(key)
+             || horizon_client::keybinds::key_name(key)
+                 .is_some_and(|name| self.hud_editor_key_press(name))
+diff --git a/crates/horizon-client/src/game/native_hooks/shared.rs b/crates/horizon-client/src/game/native_hooks/shared.rs
+index 427dfc6..d2ab4db 100644
+--- a/crates/horizon-client/src/game/native_hooks/shared.rs
++++ b/crates/horizon-client/src/game/native_hooks/shared.rs
+@@ -2312,6 +2312,8 @@ impl Game<'_> {
+         self.native_gui_layer_pre(layer, batch, &mut canceled);
+         let start = batch.vertices.len();
+         let drawn = (!canceled).then(|| draw(self, batch));
++        // Kirana: where the player put this layer
++        self.kirana_place_layer(layer, batch, start);
+         let vertices = batch.vertices.get(start..).unwrap_or_default();
+         self.hud_layers_drawn.record(layer, vertices);
+         self.native_gui_layer_post(layer, batch);
+-- 
+2.56.1
+

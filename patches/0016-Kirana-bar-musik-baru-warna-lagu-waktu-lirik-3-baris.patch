@@ -1,0 +1,288 @@
+From ee4b6d228dbd206c2293b5ca703c30c00418f7d0 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:03:00 +0700
+Subject: [PATCH 16/16] Kirana: bar musik baru (warna lagu, waktu, lirik 3
+ baris), musik mati sampai dipasang dari Toko
+
+---
+ .../src/game/interface/kirana_music.rs        | 202 +++++++++++-------
+ .../src/game/interface/kirana_settings.rs     |   2 +-
+ 2 files changed, 125 insertions(+), 79 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index dd3f6ab..2ab8e22 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -18,14 +18,12 @@ use std::time::{Duration, Instant};
+ 
+ const INK: u32 = 0x16131c;
+ const CREAM: u32 = 0xf4ece1;
+-const ROSE: u32 = 0xe8708f;
+-const ROSE_HOT: u32 = 0xf38aa6;
+ 
+ /// The bar's size and the gap to the lyric pill, in dp.
+-const BAR_W: f32 = 340.0;
+-const BAR_H: f32 = 58.0;
+-const GAP: f32 = 8.0;
+-const LYRIC_H: f32 = 38.0;
++const BAR_W: f32 = 400.0;
++const BAR_H: f32 = 72.0;
++const GAP: f32 = 10.0;
++const LYRIC_H: f32 = 92.0;
+ 
+ mod glyph {
+     pub const NOTE: [&str; 9] = ["....#####", "....#####", "....#...#", "....#...#", "....#...#", ".####.###", "#####.###", "#####....", ".###....."];
+@@ -103,7 +101,7 @@ impl KiranaMusic {
+         self.settings_read = true;
+         let text = std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).unwrap_or_default();
+         let get = |k: &str| text.lines().filter_map(|l| l.split_once(':')).find(|(key, _)| key.trim() == k).map(|(_, v)| v.trim().to_owned());
+-        self.on = get("musik").is_none_or(|v| v != "false");
++        self.on = get("musik").is_some_and(|v| v == "true");
+         self.lyrics = get("lirik").is_none_or(|v| v != "false");
+         self.keys = get("musikPintas").unwrap_or_else(|| "alt".into());
+     }
+@@ -402,102 +400,134 @@ impl Game<'_> {
+         let hits = &mut self.kirana_music.hits;
+         hits.clear();
+ 
+-        // the bar: glass with the light on its top edge
+-        ui.rounded(x, y, BAR_W, BAR_H, 22.0, col(INK, 0.66));
+-        ui.rounded(x, y, BAR_W, BAR_H / 2.0, 22.0, col(0xffffff, 0.035));
+-        ui.border(x, y, BAR_W, BAR_H, 22.0, col(0xffffff, 0.16));
+-        ui.rounded(x + 22.0, y + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.28));
+-        // the disc: dancing bars while playing, a note while paused
+-        let (dx, dy) = (x + 10.0, y + 10.0);
+-        ui.rounded(dx, dy, 38.0, 38.0, 19.0, col(ROSE, 0.2));
++        let accent = accent_of(&song.title, &song.artist);
++        // the bar: glass with the light on its top edge and a glow of the song's colour
++        ui.rounded(x - 3.0, y - 3.0, BAR_W + 6.0, BAR_H + 6.0, 27.0, col(accent, 0.10));
++        ui.rounded(x, y, BAR_W, BAR_H, 24.0, col(INK, 0.72));
++        ui.rounded(x, y, BAR_W, BAR_H / 2.0, 24.0, col(0xffffff, 0.04));
++        ui.rounded(x, y + BAR_H - 20.0, BAR_W, 20.0, 24.0, col(accent, 0.06));
++        ui.border(x, y, BAR_W, BAR_H, 24.0, col(0xffffff, 0.16));
++        ui.rounded(x + 24.0, y + 1.0, BAR_W - 48.0, 1.0, 0.0, col(0xffffff, 0.3));
++        // the disc: a ring in the song's colour with dancing bars, a note while paused
++        let (dx, dy) = (x + 12.0, y + 10.0);
++        ui.rounded(dx, dy, 52.0, 52.0, 26.0, col(accent, 0.20));
++        ui.border(dx, dy, 52.0, 52.0, 26.0, col(accent, 0.55));
++        ui.rounded(dx + 6.0, dy + 6.0, 40.0, 40.0, 20.0, col(INK, 0.55));
+         if song.playing {
+-            for k in 0..4 {
+-                let wave = ((t * (5.0 + k as f32 * 1.3) + k as f32 * 1.7).sin() * 0.5 + 0.5) * 0.75 + 0.25;
+-                let h = 6.0 + 14.0 * wave;
+-                ui.rounded(dx + 9.0 + k as f32 * 5.5, dy + 29.0 - h, 3.5, h, 1.5, col(ROSE_HOT, 0.95));
++            for k in 0..5 {
++                let wave = ((t * (4.5 + k as f32 * 1.1) + k as f32 * 1.9).sin() * 0.5 + 0.5) * 0.8 + 0.2;
++                let h = 5.0 + 20.0 * wave;
++                ui.rounded(dx + 12.0 + k as f32 * 6.0, dy + 38.0 - h, 3.5, h, 1.7, col(accent, 0.95));
+             }
+         } else {
+-            draw_icon(&mut ui, &glyph::NOTE, dx + 11.0, dy + 11.0, 16.0, col(ROSE_HOT, 0.9));
++            draw_icon(&mut ui, &glyph::NOTE, dx + 15.0, dy + 15.0, 22.0, col(accent, 0.85));
+         }
+-        // title, artist and the player
+-        let tx = x + 60.0;
+-        let room = BAR_W - 60.0 - 112.0;
+-        let title_size = ui.fit(Face::SemiBold, 13.5, &song.title, room).max(10.5);
++        // title, artist · player
++        let tx = x + 76.0;
++        let room = BAR_W - 76.0 - 124.0;
++        let title_size = ui.fit(Face::SemiBold, 14.5, &song.title, room).max(11.0);
+         let title = fit_text(&ui, Face::SemiBold, title_size, &song.title, room);
+-        ui.text(Face::SemiBold, title_size, tx, y + 10.0, col(CREAM, 1.0), &title);
++        ui.text(Face::SemiBold, title_size, tx, y + 11.0, col(CREAM, 1.0), &title);
+         let who = if song.artist.is_empty() { song.player.clone() } else { format!("{} · {}", song.artist, song.player) };
+-        let who = fit_text(&ui, Face::Regular, 11.0, &who, room);
+-        ui.text(Face::Regular, 11.0, tx, y + 29.0, col(CREAM, 0.55), &who);
+-        // progress
+-        let (px, pw) = (tx, room);
+-        ui.rounded(px, y + BAR_H - 10.0, pw, 3.0, 1.5, col(0xffffff, 0.14));
++        let who = fit_text(&ui, Face::Regular, 11.5, &who, room);
++        ui.text(Face::Regular, 11.5, tx, y + 31.0, col(CREAM, 0.58), &who);
++        // progress with a knob, and the times
++        let (px, pw) = (tx, BAR_W - 76.0 - 18.0);
++        let ty = y + 52.0;
++        ui.rounded(px, ty, pw, 4.0, 2.0, col(0xffffff, 0.14));
+         if song.length > 0.0 {
+             let f = (now / song.length).clamp(0.0, 1.0) as f32;
+-            ui.rounded(px, y + BAR_H - 10.0, (pw * f).max(3.0), 3.0, 1.5, col(ROSE, 0.95));
++            ui.rounded(px, ty, (pw * f).max(4.0), 4.0, 2.0, col(accent, 1.0));
++            ui.rounded(px + pw * f - 4.5, ty - 2.5, 9.0, 9.0, 4.5, col(CREAM, 1.0));
++            let left = format!("{}:{:02}", (now as u32) / 60, (now as u32) % 60);
++            let all = format!("{}:{:02}", (song.length as u32) / 60, (song.length as u32) % 60);
++            ui.text(Face::Mono, 9.5, px, ty + 8.0, col(CREAM, 0.5), &left);
++            let aw = ui.measure(Face::Mono, 9.5, &all);
++            ui.text(Face::Mono, 9.5, px + pw - aw, ty + 8.0, col(CREAM, 0.5), &all);
+         }
+         // the buttons
+-        let cy = y + BAR_H / 2.0;
++        let cy = y + 26.0;
+         for (k, (c, glyph, big)) in [(Control::Previous, &glyph::PREV, false), (Control::PlayPause, if song.playing { &glyph::PAUSE } else { &glyph::PLAY }, true), (Control::Next, &glyph::NEXT, false)].into_iter().enumerate() {
+-            let r = if big { 17.0 } else { 14.0 };
+-            let bx = x + BAR_W - 104.0 + k as f32 * 34.0 + if k == 2 { 4.0 } else { 0.0 };
++            let r = if big { 18.0 } else { 14.0 };
++            let bx = x + BAR_W - 100.0 + k as f32 * 36.0;
+             let over = free && cursor.is_some_and(|(mx, my)| (mx - bx).powi(2) + (my - cy).powi(2) <= r * r);
+             if big {
+-                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(if over { ROSE_HOT } else { ROSE }, 1.0));
+-                ui.rounded(bx - r + 3.0, cy - r + 1.0, r * 2.0 - 6.0, r, r - 3.0, col(0xffffff, 0.12));
++                ui.rounded(bx - r - 2.0, cy - r - 2.0, r * 2.0 + 4.0, r * 2.0 + 4.0, r + 2.0, col(accent, 0.22));
++                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(if over { 0xffffff } else { accent }, if over { 0.95 } else { 1.0 }));
++                ui.rounded(bx - r + 3.0, cy - r + 1.0, r * 2.0 - 6.0, r, r - 3.0, col(0xffffff, 0.16));
+             } else {
+-                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(0xffffff, if over { 0.18 } else { 0.07 }));
++                ui.rounded(bx - r, cy - r, r * 2.0, r * 2.0, r, col(0xffffff, if over { 0.2 } else { 0.07 }));
+             }
+-            let s = if big { 13.0 } else { 11.0 };
+-            draw_icon(&mut ui, glyph, bx - s / 2.0, cy - s / 2.0, s, col(if big { INK } else { CREAM }, 0.95));
++            let sz = if big { 14.0 } else { 11.0 };
++            draw_icon(&mut ui, glyph, bx - sz / 2.0, cy - sz / 2.0, sz, col(if big { INK } else { CREAM }, 0.95));
+             hits.push(([(bx - r) * to_gui, (cy - r) * to_gui, r * 2.0 * to_gui, r * 2.0 * to_gui], c));
+         }
+ 
+-        // the lyric line
++        // the lyrics: the line before and after faded, the one being sung large with its letters lighting up
+         let lines = song.lyrics.clone();
+         if self.kirana_music.lyrics
+             && let Some(lines) = lines.filter(|l| !l.is_empty())
+         {
+             let i = lines.iter().rposition(|(s, _)| *s <= now + 0.15);
+-            if let Some(i) = i.filter(|&i| !lines[i].1.trim().is_empty()) {
+-                let since = match self.kirana_music.line {
+-                    Some((shown, at)) if shown == i => at,
+-                    _ => {
+-                        let at = Instant::now();
+-                        self.kirana_music.line = Some((i, at));
+-                        at
+-                    }
+-                };
+-                let appear = (since.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
+-                let text = lines[i].1.trim().to_owned();
+-                let size = ui.fit(Face::SemiBold, 14.5, &text, BAR_W + 120.0).max(10.0);
+-                let width = ui.measure(Face::SemiBold, size, &text);
+-                let pw = width + 36.0;
+-                let (lx, ly) = (x + (BAR_W - pw) / 2.0, y + BAR_H + GAP);
+-                ui.rounded(lx, ly, pw, LYRIC_H, LYRIC_H / 2.0, col(INK, 0.58 * (0.4 + 0.6 * appear)));
+-                ui.border(lx, ly, pw, LYRIC_H, LYRIC_H / 2.0, col(0xffffff, 0.12));
+-                ui.rounded(lx + 18.0, ly + 1.0, pw - 36.0, 1.0, 0.0, col(0xffffff, 0.2));
+-                // the words sung so far bright rose, the one being sung filling letter by
+-                // letter, the rest waiting in cream
+-                let f = line_progress(&lines, i, now);
+-                let letters: Vec<char> = text.chars().collect();
+-                let lit = (letters.len() as f32 * f).floor() as usize;
+-                let frac = letters.len() as f32 * f - lit as f32;
+-                let mut pen = lx + 18.0;
+-                let ty = ly + (LYRIC_H - size * 1.45) / 2.0;
+-                let sung: String = letters[..lit.min(letters.len())].iter().collect();
+-                if !sung.is_empty() {
+-                    // a soft glow under what is sung
+-                    ui.text(Face::SemiBold, size, pen, ty + 0.6, col(ROSE, 0.35 * appear), &sung);
+-                    pen += ui.text(Face::SemiBold, size, pen, ty, col(ROSE_HOT, appear), &sung);
++            let key = i.map_or(usize::MAX, |i| i);
++            let since = match self.kirana_music.line {
++                Some((shown, at)) if shown == key => at,
++                _ => {
++                    let at = Instant::now();
++                    self.kirana_music.line = Some((key, at));
++                    at
+                 }
+-                if let Some(c) = letters.get(lit) {
+-                    let s = c.to_string();
+-                    let a = 0.5 + 0.5 * frac;
+-                    pen += ui.text(Face::SemiBold, size, pen, ty, col(blend(CREAM, ROSE_HOT, frac), a * appear), &s);
++            };
++            let appear = (since.elapsed().as_secs_f32() / 0.3).clamp(0.0, 1.0);
++            let ly = y + BAR_H + GAP;
++            ui.rounded(x, ly, BAR_W, LYRIC_H, 22.0, col(INK, 0.66));
++            ui.rounded(x, ly, BAR_W, LYRIC_H / 2.0, 22.0, col(0xffffff, 0.035));
++            ui.border(x, ly, BAR_W, LYRIC_H, 22.0, col(0xffffff, 0.13));
++            ui.rounded(x + 22.0, ly + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.24));
++            let room = BAR_W - 40.0;
++            let faded = |ui: &mut Ui<'_>, text: &str, size: f32, yy: f32, a: f32| {
++                let t = text.trim();
++                if t.is_empty() {
++                    return;
+                 }
+-                if lit + 1 < letters.len() {
+-                    let rest: String = letters[lit + 1..].iter().collect();
+-                    ui.text(Face::SemiBold, size, pen, ty, col(CREAM, 0.5 * appear), &rest);
++                let t = fit_text(ui, Face::Medium, size, t, room);
++                let w = ui.measure(Face::Medium, size, &t);
++                ui.text(Face::Medium, size, x + (BAR_W - w) / 2.0, yy, col(CREAM, a), &t);
++            };
++            if let Some(p) = i.and_then(|i| i.checked_sub(1)) {
++                faded(&mut ui, &lines[p].1, 11.5, ly + 12.0 + (1.0 - appear) * 6.0, 0.34);
++            }
++            let upcoming = i.map_or(0, |i| i + 1);
++            if let Some(n) = lines.get(upcoming) {
++                faded(&mut ui, &n.1, 11.5, ly + LYRIC_H - 26.0, 0.38);
++            }
++            if let Some(i) = i {
++                let text = lines[i].1.trim().to_owned();
++                if text.is_empty() {
++                    let w = ui.measure(Face::SemiBold, 16.0, "• • •");
++                    ui.text(Face::SemiBold, 16.0, x + (BAR_W - w) / 2.0, ly + 33.0, col(accent, 0.7 * appear), "• • •");
++                } else {
++                    let size = ui.fit(Face::SemiBold, 16.5, &text, room).max(10.0);
++                    let width = ui.measure(Face::SemiBold, size, &text);
++                    let f = line_progress(&lines, i, now);
++                    let letters: Vec<char> = text.chars().collect();
++                    let lit = (letters.len() as f32 * f).floor() as usize;
++                    let frac = letters.len() as f32 * f - lit as f32;
++                    let mut pen = x + (BAR_W - width) / 2.0;
++                    let ty = ly + 31.0 + (1.0 - appear) * 5.0;
++                    let sung: String = letters[..lit.min(letters.len())].iter().collect();
++                    if !sung.is_empty() {
++                        ui.text(Face::SemiBold, size, pen, ty + 0.8, col(accent, 0.38 * appear), &sung);
++                        pen += ui.text(Face::SemiBold, size, pen, ty, col(accent, appear), &sung);
++                    }
++                    if let Some(c) = letters.get(lit) {
++                        let s = c.to_string();
++                        pen += ui.text(Face::SemiBold, size, pen, ty, col(blend(CREAM, accent, frac), (0.55 + 0.45 * frac) * appear), &s);
++                    }
++                    if lit + 1 < letters.len() {
++                        let rest: String = letters[lit + 1..].iter().collect();
++                        ui.text(Face::SemiBold, size, pen, ty, col(CREAM, 0.55 * appear), &rest);
++                    }
+                 }
+             }
+         }
+@@ -568,6 +598,22 @@ fn fit_text(ui: &Ui<'_>, face: Face, size: f32, text: &str, room: f32) -> String
+     String::new()
+ }
+ 
++/// A colour for the song, from its name: the same song always gets the same one.
++fn accent_of(title: &str, artist: &str) -> u32 {
++    let mut h: u32 = 2166136261;
++    for b in title.bytes().chain(artist.bytes()) {
++        h = (h ^ b as u32).wrapping_mul(16777619);
++    }
++    let hue = (h % 360) as f32 / 60.0;
++    let (sat, lig) = (0.62f32, 0.70f32);
++    let c = (1.0 - (2.0 * lig - 1.0).abs()) * sat;
++    let xx = c * (1.0 - (hue % 2.0 - 1.0).abs());
++    let (r, g, b) = match hue as u32 { 0 => (c, xx, 0.0), 1 => (xx, c, 0.0), 2 => (0.0, c, xx), 3 => (0.0, xx, c), 4 => (xx, 0.0, c), _ => (c, 0.0, xx) };
++    let m = lig - c / 2.0;
++    let q = |v: f32| (((v + m) * 255.0).round() as u32).min(255);
++    (q(r) << 16) | (q(g) << 8) | q(b)
++}
++
+ fn blend(a: u32, b: u32, t: f32) -> u32 {
+     let t = t.clamp(0.0, 1.0);
+     let ch = |s: u32| -> f32 { ((a >> s) & 0xff) as f32 * (1.0 - t) + ((b >> s) & 0xff) as f32 * t };
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index a9af6f4..aac761e 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -328,7 +328,7 @@ macro_rules! pvp_toggle {
+ /// "HUD & musik": where everything on the HUD sits, the extra widgets and the music bar.
+ const HUD_ROWS: &[Row] = &[
+     Row { section: Some("POSISI"), key: "aksi:hudEditor", label: "Atur posisi HUD", hint: "seret hotbar, scoreboard, chat, bar bos, musik… ke mana saja", default: "", control: Control::Action("Atur") },
+-    Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "true", control: Control::Toggle },
++    Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "false", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
+     Row {
+         section: None,
+-- 
+2.56.1
+
