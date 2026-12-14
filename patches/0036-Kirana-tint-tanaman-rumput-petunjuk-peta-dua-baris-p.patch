@@ -1,0 +1,164 @@
+From b29df289e22538996a98436875c6b58460feebea Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:24:58 +0700
+Subject: [PATCH 2/3] Kirana: tint tanaman rumput, petunjuk peta dua baris,
+ pencatat waktu peta (KIRANA_MAP_TIMING), pendaftaran blok hanya saat tile
+ berubah
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 20 +++++++------
+ crates/horizon-client/src/extras_hud.rs       | 10 ++++---
+ .../src/game/interface/extras.rs              | 30 ++++++++++++++++++-
+ .../src/game/interface/kirana_hud.rs          |  5 ++++
+ .../src/game/modding/native_block_sprites.rs  |  9 +++++-
+ 5 files changed, 59 insertions(+), 15 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index ac556d9..05ff700 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -454,20 +454,22 @@ impl Minimap {
+                     continue;
+                 }
+                 let tile = scan_tile(chunk, palette, air, layer, world.revision);
+-                // block states the map has not seen: their looks are asked for
+-                for i in 0..256 {
+-                    for k in 0..DEPTH {
+-                        let id = tile.below[i * DEPTH + k];
+-                        if id != AIR_MARK && !self.textures.contains_key(&u32::from(id)) && self.asked.insert(u32::from(id)) {
+-                            self.wanted.insert(u32::from(id), [key.0 * 16 + (i % 16) as i32, i32::from(tile.height[i]) - k as i32, key.1 * 16 + (i / 16) as i32]);
+-                        }
+-                    }
+-                }
+                 if self.tiles.get(&key).is_none_or(|t| {
+                     t.color != tile.color || t.height != tile.height || t.depth != tile.depth || t.below != tile.below
+                 }) {
+                     self.changed = true;
+                 }
++                // block states the map has not seen are asked for, when the column's blocks are new or changed
++                if self.tiles.get(&key).is_none_or(|t| t.below != tile.below) {
++                    for i in 0..256 {
++                        for k in 0..DEPTH {
++                            let id = tile.below[i * DEPTH + k];
++                            if id != AIR_MARK && !self.textures.contains_key(&u32::from(id)) && self.asked.insert(u32::from(id)) {
++                                self.wanted.insert(u32::from(id), [key.0 * 16 + (i % 16) as i32, i32::from(tile.height[i]) - k as i32, key.1 * 16 + (i / 16) as i32]);
++                            }
++                        }
++                    }
++                }
+                 self.tiles.insert(key, tile);
+                 scanned += 1;
+                 if started.elapsed() >= budget {
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index 27f5e3a..0e20c27 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -45,10 +45,12 @@ pub fn draw_minimap(
+         // A framed card over the game, the world left as it is (a dimmed screen looks like a pause).
+         let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0 - 6.0).round());
+         batch.fill(atlas, x - 2.0, y - 2.0, size + 4.0, size + 4.0, 0xFF3d_3446);
+-        let hint = "Klik-tahan geser   Roda mouse atau - / =  zoom   Home  pusatkan   N  diorama / datar   M  tutup";
+-        let tw = HudBatch::text_width(atlas, hint);
+-        batch.fill(atlas, ((batch.width - tw) / 2.0 - 6.0).round(), y + size + 8.0, tw + 12.0, 14.0, 0x9010_0d15);
+-        batch.text(atlas, hint, ((batch.width - tw) / 2.0).round(), y + size + 11.0, rgba(235, 228, 215, 255), true);
++        for (k, hint) in ["Klik-tahan: geser   Roda mouse atau - / = : zoom   Home: pusatkan", "N: diorama / datar   M: tutup"].into_iter().enumerate() {
++            let tw = HudBatch::text_width(atlas, hint);
++            let yy = y + size + 8.0 + k as f32 * 14.0;
++            batch.fill(atlas, ((batch.width - tw) / 2.0 - 6.0).round(), yy, tw + 12.0, 13.0, 0x9010_0d15);
++            batch.text(atlas, hint, ((batch.width - tw) / 2.0).round(), yy + 2.0, rgba(235, 228, 215, 255), true);
++        }
+         (x, y)
+     } else {
+         corners.place(corner, size, size)
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 1b845db..6e53a09 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -181,6 +181,7 @@ impl Game<'_> {
+         // The chunks the image can reach (its corners when it turns).
+         let reach = view.reach();
+         let radius = ((reach / 16.0).ceil() as i32 + 1).min(self.settings.render_distance.max(2));
++        let timing_started = std::time::Instant::now();
+         self.extras.minimap.update(
+             &self.world,
+             self.res.facts(),
+@@ -200,7 +201,11 @@ impl Game<'_> {
+             let looks = self.minimap_looks(&wanted);
+             self.extras.minimap.set_textures(looks);
+         }
+-        if !self.extras.minimap.compose(view) {
++        let scanned_in = timing_started.elapsed();
++        let compose_started = std::time::Instant::now();
++        let composed = self.extras.minimap.compose(view);
++        map_timing(scanned_in, composed.then(|| compose_started.elapsed()));
++        if !composed {
+             return;
+         }
+         let Some(rect) = self.gui.atlas.sprites.get(MINIMAP_SPRITE).copied() else {
+@@ -311,3 +316,26 @@ impl Game<'_> {
+         if harmful { 50.0 } else { 25.0 }
+     }
+ }
++
++/// With `KIRANA_MAP_TIMING` set, once a second: how long the map's scan and compose took (worst, total).
++fn map_timing(scan: Duration, compose: Option<Duration>) {
++    use std::sync::{Mutex, OnceLock};
++    static ON: OnceLock<bool> = OnceLock::new();
++    if !*ON.get_or_init(|| std::env::var_os("KIRANA_MAP_TIMING").is_some()) {
++        return;
++    }
++    static CELL: OnceLock<Mutex<(std::time::Instant, f64, f64, u32, f64, u32)>> = OnceLock::new();
++    let cell = CELL.get_or_init(|| Mutex::new((std::time::Instant::now(), 0.0, 0.0, 0, 0.0, 0)));
++    let Ok(mut t) = cell.lock() else { return };
++    t.1 += scan.as_secs_f64() * 1000.0;
++    if let Some(c) = compose {
++        t.2 = t.2.max(c.as_secs_f64() * 1000.0);
++        t.4 += c.as_secs_f64() * 1000.0;
++        t.3 += 1;
++    }
++    t.5 += 1;
++    if t.0.elapsed() >= Duration::from_secs(1) {
++        eprintln!("MAPA: {} frame · pindai {:.1} ms total · {} susun · susun terlama {:.1} ms · susun total {:.0} ms", t.5, t.1, t.3, t.2, t.4);
++        *t = (std::time::Instant::now(), 0.0, 0.0, 0, 0.0, 0);
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 4c59098..b207468 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -524,7 +524,12 @@ impl Game<'_> {
+         let (gw, gh) = (batch.width, batch.height);
+         let (x0, y1) = (4.0, gh - 4.0);
+         let _ = gw;
++        // The preview turns toward the cursor, which the game holds at the screen's middle (above
++        // this box): it would tilt back and look up. Aim it level, a little toward the screen.
++        let (cx, cy) = (x0 + KARAKTER_W / 2.0, y1 - KARAKTER_H / 2.0);
++        let cursor = std::mem::replace(&mut self.cursor, (cx + 24.0, cy));
+         self.draw_player_preview(batch, x0, y1 - KARAKTER_H, x0 + KARAKTER_W, y1, KARAKTER_H * 0.44, 0.0625);
++        self.cursor = cursor;
+     }
+ 
+     /// M opens / closes the big map, − and = zoom it (the small one too): Kirana's minimap.
+diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+index e4e159d..9586902 100644
+--- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
++++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+@@ -219,7 +219,14 @@ impl Game<'_> {
+             .zip(picks)
+             .filter_map(|((state, pos), pick)| {
+                 let (top, side) = pick?;
+-                let tint = |idx: i32| (idx >= 0).then(|| self.block_tint_color(BlockStateId(*state), idx, *pos)).flatten();
++                // grass plants are grey textures the biome colours: when the block's own tint is not found, the grass
++                // block's is used
++                let plant = self.pack.context.assets.registry.state(BlockStateId(*state)).is_some_and(|b| b.name.contains("grass") && !b.name.contains("block") || b.name.contains("fern"));
++                let grass = horizon_client::block_sprites::parse_state(self.pack.context.assets.registry, "minecraft:grass_block");
++                let tint = |idx: i32| {
++                    let own = (idx >= 0).then(|| self.block_tint_color(BlockStateId(*state), idx, *pos)).flatten();
++                    own.or_else(|| if plant { grass.and_then(|g| self.block_tint_color(g, 0, *pos)) } else { None })
++                };
+                 Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tint(top.1))?, patch(side.0, tint(side.1))?)))
+             })
+             .collect()
+-- 
+2.56.1
+

@@ -1,0 +1,315 @@
+From a4ec0e298f5bb4a8cf49c26901186d57ce731807 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:49:49 +0700
+Subject: [PATCH 3/3] Kirana: warna rumput dan daun peta mengikuti biome
+ setempat (tint per 4x4 blok), petunjuk peta tidak terpotong
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 77 +++++++++++++++----
+ crates/horizon-client/src/extras_hud.rs       |  2 +-
+ .../src/game/interface/extras.rs              |  5 ++
+ .../src/game/modding/native_block_sprites.rs  | 57 ++++++++++++--
+ 4 files changed, 119 insertions(+), 22 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 05ff700..c0b061f 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -384,6 +384,10 @@ pub struct Minimap {
+     wanted: FxHashMap<u32, [i32; 3]>,
+     /// Block states already asked for.
+     asked: std::collections::HashSet<u32>,
++    /// The biome's grass and foliage colours of each chunk met so far, and the chunks still to ask.
++    tile_tints: FxHashMap<(i32, i32), TileTints>,
++    tints_wanted: Vec<(i32, i32)>,
++    tints_asked: std::collections::HashSet<(i32, i32)>,
+ }
+ 
+ /// A block's texture seen from above and from the side, each 8 x 8 texels of RGB, and the top's
+@@ -393,9 +397,16 @@ pub struct MapPatch {
+     pub top: [[u8; 3]; 64],
+     pub side: [[u8; 3]; 64],
+     pub avg: [u8; 3],
++    /// What colours each face: 0 nothing (the texels are final), 1 the biome's grass, 2 its foliage.
++    pub top_kind: u8,
++    pub side_kind: u8,
+ }
++/// The colour the biome gives grass and foliage, per 4 x 4 blocks of a chunk (16 squares, row by row).
++pub type TileTints = [[[u8; 3]; 2]; 16];
++const GRASS_DEFAULT: [u8; 3] = [121, 192, 90];
++const FOLIAGE_DEFAULT: [u8; 3] = [89, 174, 48];
+ impl MapPatch {
+-    /// A patch from two 8 x 8 grids.
++    /// A patch from two 8 x 8 grids, with nothing left to colour.
+     pub fn new(top: [[u8; 3]; 64], side: [[u8; 3]; 64]) -> Self {
+         let mut sum = [0u32; 3];
+         for p in &top {
+@@ -403,7 +414,13 @@ impl MapPatch {
+                 *s += u32::from(*c);
+             }
+         }
+-        Self { top, side, avg: [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8] }
++        Self { top, side, avg: [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8], top_kind: 0, side_kind: 0 }
++    }
++    /// The same, with faces the biome still colours.
++    pub fn with_kinds(mut self, top_kind: u8, side_kind: u8) -> Self {
++        self.top_kind = top_kind;
++        self.side_kind = side_kind;
++        self
+     }
+ }
+ impl Minimap {
+@@ -411,10 +428,13 @@ impl Minimap {
+     pub fn clear(&mut self) {
+         let palette = self.palette.take();
+         let (textures, asked) = (std::mem::take(&mut self.textures), std::mem::take(&mut self.asked));
++        let (tile_tints, tints_asked) = (std::mem::take(&mut self.tile_tints), std::mem::take(&mut self.tints_asked));
+         *self = Self {
+             palette,
+             textures,
+             asked,
++            tile_tints,
++            tints_asked,
+             ..Self::default()
+         };
+     }
+@@ -470,6 +490,9 @@ impl Minimap {
+                         }
+                     }
+                 }
++                if self.tints_asked.insert(key) && !self.tile_tints.contains_key(&key) {
++                    self.tints_wanted.push(key);
++                }
+                 self.tiles.insert(key, tile);
+                 scanned += 1;
+                 if started.elapsed() >= budget {
+@@ -546,7 +569,7 @@ impl Minimap {
+                         let b = brightness(color, height, north, depth, x + z);
+                         match textures.get(&state) {
+                             // the block's own texture, lit as the map item lights its colour
+-                            Some(p) if color & WALL == 0 && color != WATER => {
++                            Some(p) if color & WALL == 0 && color != WATER && p.top_kind == 0 => {
+                                 let m = [180u32, 220, 255, 135][usize::from(b & 3)];
+                                 [(u32::from(p.avg[0]) * m / 255) as u8, (u32::from(p.avg[1]) * m / 255) as u8, (u32::from(p.avg[2]) * m / 255) as u8, 255]
+                             }
+@@ -573,8 +596,23 @@ impl Minimap {
+         }
+         self.changed = true;
+     }
++    /// Chunks whose biome colours are not known yet (at most `max`).
++    pub fn take_tint_requests(&mut self, max: usize) -> Vec<(i32, i32)> {
++        let n = self.tints_wanted.len().min(max);
++        self.tints_wanted.drain(..n).collect()
++    }
++    /// Give chunks their biome colours.
++    pub fn set_tile_tints(&mut self, items: Vec<((i32, i32), TileTints)>) {
++        for (key, tints) in items {
++            self.tile_tints.insert(key, tints);
++        }
++        self.changed = true;
++    }
+     /// Forget the looks (the resources changed: a resource pack turned on or off).
+     pub fn forget_textures(&mut self) {
++        self.tile_tints.clear();
++        self.tints_asked.clear();
++        self.tints_wanted.clear();
+         self.textures.clear();
+         self.asked.clear();
+         self.wanted.clear();
+@@ -646,9 +684,19 @@ fn fill_quad(image: &mut [u8], p: [(f32, f32); 4], rgba: [u8; 4]) {
+     }
+ }
+ 
++/// The colour a face takes from the biome: its kind (0 none, 1 grass, 2 foliage) over the cell's tints.
++fn face_tint(kind: u8, tints: &[[u8; 3]; 2]) -> Option<[u8; 3]> {
++    match kind {
++        1 => Some(tints[0]),
++        2 => Some(tints[1]),
++        _ => None,
++    }
++}
++
+ /// Fills the parallelogram `o + u * e1 + v * e2` (u, v in 0..1) from an 8 x 8 texture, times
+ /// `shade`; `repeat` tiles the texture along v (a tall side shows one texture per block).
+-fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32), tex: &[[u8; 3]; 64], shade: f32, repeat: f32) {
++fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32), tex: &[[u8; 3]; 64], shade: f32, repeat: f32, tint: Option<[u8; 3]>) {
++    let k = tint.map_or([shade; 3], |t| [shade * f32::from(t[0]) / 255.0, shade * f32::from(t[1]) / 255.0, shade * f32::from(t[2]) / 255.0]);
+     let det = e1.0 * e2.1 - e1.1 * e2.0;
+     if det.abs() < 1e-3 {
+         return;
+@@ -670,9 +718,9 @@ fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32)
+             let t = (v * repeat).fract();
+             let c = tex[(((t * 8.0) as usize).min(7)) * 8 + ((u * 8.0) as usize).min(7)];
+             let o = (y as usize * SIZE + x as usize) * 4;
+-            image[o] = (f32::from(c[0]) * shade).min(255.0) as u8;
+-            image[o + 1] = (f32::from(c[1]) * shade).min(255.0) as u8;
+-            image[o + 2] = (f32::from(c[2]) * shade).min(255.0) as u8;
++            image[o] = (f32::from(c[0]) * k[0]).min(255.0) as u8;
++            image[o + 1] = (f32::from(c[1]) * k[1]).min(255.0) as u8;
++            image[o + 2] = (f32::from(c[2]) * k[2]).min(255.0) as u8;
+             image[o + 3] = 255;
+         }
+     }
+@@ -702,6 +750,8 @@ impl Minimap {
+             top: u16,
+             /// The plant standing on the ground, if any.
+             tuft: Option<u16>,
++            /// The biome's grass and foliage colours here.
++            tints: [[u8; 3]; 2],
+         }
+         let mut grid: Vec<Option<Spot>> = vec![None; side * side];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+@@ -731,6 +781,7 @@ impl Minimap {
+                     stack,
+                     top: stack.first().copied().unwrap_or(t.state[i] as u16),
+                     tuft: (k > 0).then(|| t.below[i * DEPTH]),
++                    tints: self.tile_tints.get(&key).map_or([GRASS_DEFAULT, FOLIAGE_DEFAULT], |tt| tt[(((z & 15) >> 2) * 4 + ((x & 15) >> 2)) as usize]),
+                 });
+             }
+         }
+@@ -797,7 +848,7 @@ impl Minimap {
+                                 Some(p) => {
+                                     let o = corner(t0, -0.5);
+                                     let (e1, e2) = ((corner(t0, 0.5).0 - o.0, corner(t0, 0.5).1 - o.1), (corner(t1, -0.5).0 - o.0, corner(t1, -0.5).1 - o.1));
+-                                    fill_textured(&mut self.image, o, e1, e2, &p.side, (if b_idx == 1 { 0.86 } else { 0.70 }) * deep, 1.0);
++                                    fill_textured(&mut self.image, o, e1, e2, &p.side, (if b_idx == 1 { 0.86 } else { 0.70 }) * deep, 1.0, face_tint(p.side_kind, &spot.tints));
+                                 }
+                                 None => {
+                                     let col = packed_rgba(spot.color, b_idx);
+@@ -811,7 +862,7 @@ impl Minimap {
+                             let o = project(fa - 0.5, fb - 0.5, hh);
+                             let rel = |q: (f32, f32)| (q.0 - o.0, q.1 - o.1);
+                             match look {
+-                                Some(p) => fill_textured(&mut self.image, o, rel(project(fa + 0.5, fb - 0.5, hh)), rel(project(fa - 0.5, fb + 0.5, hh)), &p.top, 0.6, 1.0),
++                                Some(p) => fill_textured(&mut self.image, o, rel(project(fa + 0.5, fb - 0.5, hh)), rel(project(fa - 0.5, fb + 0.5, hh)), &p.top, 0.6, 1.0, face_tint(p.top_kind, &spot.tints)),
+                                 None => fill_quad(&mut self.image, [o, project(fa + 0.5, fb - 0.5, hh), project(fa + 0.5, fb + 0.5, hh), project(fa - 0.5, fb + 0.5, hh)], shaded(packed_rgba(spot.color, 2), 0.6)),
+                             }
+                         }
+@@ -825,7 +876,7 @@ impl Minimap {
+                 match if water { None } else { self.textures.get(&u32::from(spot.top)) } {
+                     Some(p) => {
+                         let o = top[0];
+-                        fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, shade, 1.0);
++                        fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
+                     }
+                     None => fill_quad(&mut self.image, top, shaded(packed_rgba(spot.color, top_b), shade)),
+                 }
+@@ -834,9 +885,9 @@ impl Minimap {
+                     let ht = fh + 0.5;
+                     let o = project(fa - 0.25, fb - 0.25, ht);
+                     let rel = |p: (f32, f32)| (p.0 - o.0, p.1 - o.1);
+-                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa + 0.25, fb - 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.86, 1.0);
+-                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa - 0.25, fb + 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.70, 1.0);
+-                    fill_textured(&mut self.image, o, rel(project(fa + 0.25, fb - 0.25, ht)), rel(project(fa - 0.25, fb + 0.25, ht)), &p.top, shade, 1.0);
++                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa + 0.25, fb - 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.86, 1.0, face_tint(p.side_kind, &spot.tints));
++                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa - 0.25, fb + 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.70, 1.0, face_tint(p.side_kind, &spot.tints));
++                    fill_textured(&mut self.image, o, rel(project(fa + 0.25, fb - 0.25, ht)), rel(project(fa - 0.25, fb + 0.25, ht)), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
+                 }
+             }
+         }
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index 0e20c27..1abc70b 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -43,7 +43,7 @@ pub fn draw_minimap(
+     } = *look;
+     let (x, y) = if centered {
+         // A framed card over the game, the world left as it is (a dimmed screen looks like a pause).
+-        let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0 - 6.0).round());
++        let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0 - 17.0).max(2.0).round());
+         batch.fill(atlas, x - 2.0, y - 2.0, size + 4.0, size + 4.0, 0xFF3d_3446);
+         for (k, hint) in ["Klik-tahan: geser   Roda mouse atau - / = : zoom   Home: pusatkan", "N: diorama / datar   M: tutup"].into_iter().enumerate() {
+             let tw = HudBatch::text_width(atlas, hint);
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 6e53a09..67ee7b8 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -201,6 +201,11 @@ impl Game<'_> {
+             let looks = self.minimap_looks(&wanted);
+             self.extras.minimap.set_textures(looks);
+         }
++        let tint_requests = self.extras.minimap.take_tint_requests(24);
++        if !tint_requests.is_empty() {
++            let tints = self.minimap_tile_tints(&tint_requests);
++            self.extras.minimap.set_tile_tints(tints);
++        }
+         let scanned_in = timing_started.elapsed();
+         let compose_started = std::time::Instant::now();
+         let composed = self.extras.minimap.compose(view);
+diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+index 9586902..9fb48cd 100644
+--- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
++++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+@@ -214,20 +214,61 @@ impl Game<'_> {
+             }
+             Some(out)
+         };
++        let registry = self.pack.context.assets.registry;
++        let grass_state = horizon_client::block_sprites::parse_state(registry, "minecraft:grass_block");
++        let leaves_state = horizon_client::block_sprites::parse_state(registry, "minecraft:oak_leaves");
+         wanted
+             .iter()
+             .zip(picks)
+             .filter_map(|((state, pos), pick)| {
+                 let (top, side) = pick?;
+-                // grass plants are grey textures the biome colours: when the block's own tint is not found, the grass
+-                // block's is used
+-                let plant = self.pack.context.assets.registry.state(BlockStateId(*state)).is_some_and(|b| b.name.contains("grass") && !b.name.contains("block") || b.name.contains("fern"));
+-                let grass = horizon_client::block_sprites::parse_state(self.pack.context.assets.registry, "minecraft:grass_block");
+-                let tint = |idx: i32| {
+-                    let own = (idx >= 0).then(|| self.block_tint_color(BlockStateId(*state), idx, *pos)).flatten();
+-                    own.or_else(|| if plant { grass.and_then(|g| self.block_tint_color(g, 0, *pos)) } else { None })
++                let id = BlockStateId(*state);
++                let name = registry.state(id).map(|b| b.name.to_string()).unwrap_or_default();
++                let leafy = name.contains("leaves") || name.contains("vine");
++                let grassy = name.contains("grass") || name.contains("fern") || name.contains("sugar_cane");
++                let grass_ref = grass_state.and_then(|g| self.block_tint_color(g, 0, *pos));
++                let leaf_ref = leaves_state.and_then(|l| self.block_tint_color(l, 0, *pos));
++                // what colours a face: the biome's grass (1) or foliage (2), left to the map to apply where it is
++                // drawn; a fixed colour (birch, spruce) is applied here; none (0)
++                let classify = |idx: i32| -> (u8, Option<u32>) {
++                    if idx < 0 {
++                        return (0, None);
++                    }
++                    match self.block_tint_color(id, idx, *pos) {
++                        Some(c) if grass_ref == Some(c) && leaf_ref != Some(c) => (1, None),
++                        Some(c) if leaf_ref == Some(c) && grass_ref != Some(c) => (2, None),
++                        Some(c) if grass_ref == Some(c) => (if leafy { 2 } else { 1 }, None),
++                        Some(c) => (0, Some(c)),
++                        None if grassy => (1, None),
++                        None if leafy => (2, None),
++                        None => (0, None),
++                    }
+                 };
+-                Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tint(top.1))?, patch(side.0, tint(side.1))?)))
++                let ((tk, tfix), (sk, sfix)) = (classify(top.1), classify(side.1));
++                Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tfix)?, patch(side.0, sfix)?).with_kinds(tk, sk)))
++            })
++            .collect()
++    }
++    /// The biome's grass and foliage colours for chunks, in 4 x 4 squares of 4 blocks each: what the minimap's
++    /// grass and leaves are coloured with where they stand.
++    pub(in crate::game) fn minimap_tile_tints(&self, keys: &[(i32, i32)]) -> Vec<((i32, i32), horizon_client::minimap::TileTints)> {
++        let registry = self.pack.context.assets.registry;
++        let grass = horizon_client::block_sprites::parse_state(registry, "minecraft:grass_block");
++        let leaves = horizon_client::block_sprites::parse_state(registry, "minecraft:oak_leaves");
++        let rgb = |c: u32| [(c >> 16 & 255) as u8, (c >> 8 & 255) as u8, (c & 255) as u8];
++        keys.iter()
++            .map(|&(cx, cz)| {
++                let mut t: horizon_client::minimap::TileTints = [[[121, 192, 90], [89, 174, 48]]; 16];
++                for (sq, tint) in t.iter_mut().enumerate() {
++                    let pos = [cx * 16 + (sq as i32 % 4) * 4 + 2, 70, cz * 16 + (sq as i32 / 4) * 4 + 2];
++                    if let Some(c) = grass.and_then(|g| self.block_tint_color(g, 0, pos)) {
++                        tint[0] = rgb(c);
++                    }
++                    if let Some(c) = leaves.and_then(|l| self.block_tint_color(l, 0, pos)) {
++                        tint[1] = rgb(c);
++                    }
++                }
++                ((cx, cz), t)
+             })
+             .collect()
+     }
+-- 
+2.56.1
+
