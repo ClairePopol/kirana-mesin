@@ -1,0 +1,439 @@
+From d9b890255d69523457d05878c9e78d6a1c7cdb4e Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:41:13 +0700
+Subject: [PATCH] Kirana: peta lebih ringan (minimap kecil 256 px, susun ulang
+ tiap 2 blok dan 150 ms, pindai ulang tile jarang), batas FPS otomatis ke
+ refresh rate monitor
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 107 ++++++++++--------
+ .../src/game/interface/extras.rs              |  14 ++-
+ .../src/game/interface/kirana_hud.rs          |  15 ++-
+ .../src/game/interface/options.rs             |  13 +++
+ 4 files changed, 95 insertions(+), 54 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index c0b061f..83dbacd 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -24,7 +24,7 @@ const WALL: u8 = 0x80;
+ const WATER: u8 = 12;
+ const LAVA: u8 = 4;
+ /// A tile whose chunk changed is rescanned at most this often.
+-const RESCAN: Duration = Duration::from_secs(1);
++const RESCAN: Duration = Duration::from_secs(3);
+ 
+ /// What the map shows of each column.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -249,8 +249,10 @@ pub struct View {
+ impl View {
+     /// Whether the image for `self` would look different from `other`'s.
+     fn differs(&self, other: &View) -> bool {
+-        let moved = ((self.x - other.x).abs().max((self.z - other.z).abs()) as f32)
+-            >= self.blocks_per_pixel / 4.0;
++        // the diorama is redrawn when the view has moved a cell or two (the small map two), the flat map
++        // when it has moved a quarter pixel
++        let step = if self.diorama { diorama_scale(self.blocks_per_pixel.max(0.1)).0 as f32 * if self.round { 2.0 } else { 1.0 } } else { self.blocks_per_pixel / 4.0 };
++        let moved = ((self.x - other.x).abs().max((self.z - other.z).abs()) as f32) >= step;
+         let turned = self.rotate && (self.yaw - other.yaw).abs() >= 0.5;
+         moved
+             || turned
+@@ -295,7 +297,7 @@ impl View {
+             let c = f64::from(cell);
+             return (c * (a * r[0] + b * f[0]), c * (a * r[1] + b * f[1]));
+         }
+-        let bpp = f64::from(self.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
++        let bpp = f64::from(self.blocks_per_pixel) * FLAT_SIZE / (if self.round { SIZE / 2 } else { SIZE }) as f64;
+         (bpp * (f64::from(du) * r[0] - f64::from(dv) * f[0]), bpp * (f64::from(du) * r[1] - f64::from(dv) * f[1]))
+     }
+     /// The player's arrow, in degrees clockwise from up, for `yaw` (0 faces south).
+@@ -317,9 +319,10 @@ impl View {
+         if self.diorama {
+             let (cell, s, _) = diorama_scale(bpp);
+             // columns each way at the image's corners, times the cell, along the diagonal
+-            return (SIZE as f32 * 0.75 / s).ceil() * cell as f32 * std::f32::consts::SQRT_2;
++            let side = if self.round { SIZE / 2 } else { SIZE };
++            return (side as f32 * 0.75 / s).ceil() * cell as f32 * std::f32::consts::SQRT_2;
+         }
+-        SIZE as f32 / 2.0 * bpp * (FLAT_SIZE as f32 / SIZE as f32) * std::f32::consts::SQRT_2
++        FLAT_SIZE as f32 / 2.0 * bpp * std::f32::consts::SQRT_2
+     }
+ }
+ 
+@@ -375,6 +378,8 @@ pub struct Minimap {
+     pub image: Vec<u8>,
+     /// When the diorama was last composed (it is redrawn at most every few frames).
+     last_diorama: Option<Instant>,
++    /// The side of the image as last composed: the small round map is half the big one's.
++    pub side: usize,
+     /// The ground height at the diorama's centre and its scale, as last composed (to place the arrow).
+     ground_h: i16,
+     shown_scale: (i32, f32, f32),
+@@ -468,7 +473,8 @@ impl Minimap {
+                 let stale = match self.tiles.get(&key) {
+                     None => true,
+                     Some(t) if t.layer != layer => true,
+-                    Some(t) => t.revision != world.revision && t.scanned.elapsed() >= RESCAN,
++                    // the tiles near the player are looked at again sooner than the far ones
++                    Some(t) => t.revision != world.revision && t.scanned.elapsed() >= RESCAN + Duration::from_secs(2 * ring as u64).min(Duration::from_secs(20)),
+                 };
+                 if !stale {
+                     continue;
+@@ -512,21 +518,23 @@ impl Minimap {
+         }
+         if view.diorama
+             && self.composed.is_some_and(|c| c.diorama)
+-            && self.last_diorama.is_some_and(|t| t.elapsed() < DIORAMA_EVERY)
++            && self.last_diorama.is_some_and(|t| t.elapsed() < if view.round { DIORAMA_EVERY_SMALL } else { DIORAMA_EVERY })
+         {
+             return false;
+         }
+         self.changed = false;
+         self.composed = Some(view);
+-        self.image.resize(SIZE * SIZE * 4, 0);
++        let side = if view.round { SIZE / 2 } else { SIZE };
++        self.side = side;
++        self.image.resize(side * side * 4, 0);
+         if view.diorama {
+             self.last_diorama = Some(Instant::now());
+             self.compose_diorama(view);
+             return true;
+         }
+         let (r, f) = view.axes();
+-        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
+-        let half = SIZE as f64 / 2.0;
++        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / side as f64;
++        let half = side as f64 / 2.0;
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+         let textures = &self.textures;
+         let mut column = |x: i32, z: i32| -> Option<(u8, i16, u8, u32)> {
+@@ -542,10 +550,10 @@ impl Minimap {
+             let i = ((z & 15) * 16 + (x & 15)) as usize;
+             Some((tile.color[i], tile.height[i], tile.depth[i], tile.state[i]))
+         };
+-        for j in 0..SIZE {
+-            for i in 0..SIZE {
++        for j in 0..side {
++            for i in 0..side {
+                 let (u, v) = (i as f64 + 0.5 - half, j as f64 + 0.5 - half);
+-                let o = (j * SIZE + i) * 4;
++                let o = (j * side + i) * 4;
+                 let edge = if view.round {
+                     let d = (u * u + v * v).sqrt();
+                     if d > half {
+@@ -554,7 +562,7 @@ impl Minimap {
+                     }
+                     d > half - 1.5
+                 } else {
+-                    i == 0 || j == 0 || i == SIZE - 1 || j == SIZE - 1
++                    i == 0 || j == 0 || i == side - 1 || j == side - 1
+                 };
+                 if edge {
+                     self.image[o..o + 4].copy_from_slice(&BORDER);
+@@ -628,7 +636,7 @@ impl Minimap {
+             let (a, b) = ((right / f64::from(cell)) as f32, (ahead / f64::from(cell)) as f32);
+             return ((a - b) * s, -(a + b) * s * 0.5 - (y - f32::from(self.ground_h)) * hs);
+         }
+-        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
++        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / (if view.round { SIZE / 2 } else { SIZE }) as f64;
+         ((right / bpp) as f32, (-ahead / bpp) as f32)
+     }
+     pub fn tile_count(&self) -> usize {
+@@ -643,8 +651,10 @@ fn diorama_scale(bpp: f32) -> (i32, f32, f32) {
+     (cell, 5.0 * cell as f32 / bpp, (4.0 / bpp).max(1.0))
+ }
+ const DIORAMA_BACK: [u8; 4] = [16, 14, 24, 215];
+-/// The diorama is redrawn at most this often: it is the heaviest image to compose.
+-const DIORAMA_EVERY: Duration = Duration::from_millis(60);
++/// The diorama is redrawn at most this often: it is the heaviest image to compose (the big map when it is
++/// dragged, the small one always on the screen).
++const DIORAMA_EVERY: Duration = Duration::from_millis(70);
++const DIORAMA_EVERY_SMALL: Duration = Duration::from_millis(150);
+ 
+ /// `rgba` with its colour times `f`.
+ fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
+@@ -653,14 +663,14 @@ fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
+ }
+ 
+ /// Fills a quad (convex, any winding) with `rgba`, pixel centres inside it.
+-fn fill_quad(image: &mut [u8], p: [(f32, f32); 4], rgba: [u8; 4]) {
++fn fill_quad(image: &mut [u8], side: usize, p: [(f32, f32); 4], rgba: [u8; 4]) {
+     let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+     for q in p {
+         top = top.min(q.1);
+         bottom = bottom.max(q.1);
+     }
+     let y0 = (top - 0.5).ceil().max(0.0) as i32;
+-    let y1 = ((bottom - 0.5).floor()).min(SIZE as f32 - 1.0) as i32;
++    let y1 = ((bottom - 0.5).floor()).min(side as f32 - 1.0) as i32;
+     for y in y0..=y1 {
+         let yc = y as f32 + 0.5;
+         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+@@ -676,9 +686,9 @@ fn fill_quad(image: &mut [u8], p: [(f32, f32); 4], rgba: [u8; 4]) {
+             continue;
+         }
+         let x0 = (lo - 0.5).ceil().max(0.0) as i32;
+-        let x1 = ((hi - 0.5).floor()).min(SIZE as f32 - 1.0) as i32;
++        let x1 = ((hi - 0.5).floor()).min(side as f32 - 1.0) as i32;
+         for x in x0..=x1 {
+-            let o = (y as usize * SIZE + x as usize) * 4;
++            let o = (y as usize * side + x as usize) * 4;
+             image[o..o + 4].copy_from_slice(&rgba);
+         }
+     }
+@@ -695,7 +705,7 @@ fn face_tint(kind: u8, tints: &[[u8; 3]; 2]) -> Option<[u8; 3]> {
+ 
+ /// Fills the parallelogram `o + u * e1 + v * e2` (u, v in 0..1) from an 8 x 8 texture, times
+ /// `shade`; `repeat` tiles the texture along v (a tall side shows one texture per block).
+-fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32), tex: &[[u8; 3]; 64], shade: f32, repeat: f32, tint: Option<[u8; 3]>) {
++fn fill_textured(image: &mut [u8], side: usize, o: (f32, f32), e1: (f32, f32), e2: (f32, f32), tex: &[[u8; 3]; 64], shade: f32, repeat: f32, tint: Option<[u8; 3]>) {
+     let k = tint.map_or([shade; 3], |t| [shade * f32::from(t[0]) / 255.0, shade * f32::from(t[1]) / 255.0, shade * f32::from(t[2]) / 255.0]);
+     let det = e1.0 * e2.1 - e1.1 * e2.0;
+     if det.abs() < 1e-3 {
+@@ -705,8 +715,8 @@ fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32)
+     let ys = [o.1, o.1 + e1.1, o.1 + e2.1, o.1 + e1.1 + e2.1];
+     let (x_lo, x_hi) = (xs.iter().cloned().fold(f32::MAX, f32::min), xs.iter().cloned().fold(f32::MIN, f32::max));
+     let (y_lo, y_hi) = (ys.iter().cloned().fold(f32::MAX, f32::min), ys.iter().cloned().fold(f32::MIN, f32::max));
+-    let (x0, x1) = ((x_lo - 0.5).ceil().max(0.0) as i32, (x_hi - 0.5).floor().min(SIZE as f32 - 1.0) as i32);
+-    let (y0, y1) = ((y_lo - 0.5).ceil().max(0.0) as i32, (y_hi - 0.5).floor().min(SIZE as f32 - 1.0) as i32);
++    let (x0, x1) = ((x_lo - 0.5).ceil().max(0.0) as i32, (x_hi - 0.5).floor().min(side as f32 - 1.0) as i32);
++    let (y0, y1) = ((y_lo - 0.5).ceil().max(0.0) as i32, (y_hi - 0.5).floor().min(side as f32 - 1.0) as i32);
+     for y in y0..=y1 {
+         for x in x0..=x1 {
+             let (dx, dy) = (x as f32 + 0.5 - o.0, y as f32 + 0.5 - o.1);
+@@ -717,7 +727,7 @@ fn fill_textured(image: &mut [u8], o: (f32, f32), e1: (f32, f32), e2: (f32, f32)
+             }
+             let t = (v * repeat).fract();
+             let c = tex[(((t * 8.0) as usize).min(7)) * 8 + ((u * 8.0) as usize).min(7)];
+-            let o = (y as usize * SIZE + x as usize) * 4;
++            let o = (y as usize * side + x as usize) * 4;
+             image[o] = (f32::from(c[0]) * k[0]).min(255.0) as u8;
+             image[o + 1] = (f32::from(c[1]) * k[1]).min(255.0) as u8;
+             image[o + 2] = (f32::from(c[2]) * k[2]).min(255.0) as u8;
+@@ -734,10 +744,11 @@ impl Minimap {
+         let (r, f) = view.axes();
+         let bpp = view.blocks_per_pixel.max(0.1);
+         let (cell, s, hs) = diorama_scale(bpp);
+-        let half = SIZE as f32 / 2.0;
+-        let n = ((SIZE as f32 * 0.75 / s).ceil() as i32 + 2).max(4);
+-        let side = (2 * n + 1) as usize;
+-        let at = |a: i32, b: i32| ((b + n) as usize) * side + (a + n) as usize;
++        let side = self.side;
++        let half = side as f32 / 2.0;
++        let n = ((side as f32 * 0.75 / s).ceil() as i32 + 2).max(4);
++        let gside = (2 * n + 1) as usize;
++        let at = |a: i32, b: i32| ((b + n) as usize) * gside + (a + n) as usize;
+         /// What stands in one cell of the grid: its ground (under any plants), and the blocks below.
+         #[derive(Clone, Copy)]
+         struct Spot<'t> {
+@@ -753,7 +764,7 @@ impl Minimap {
+             /// The biome's grass and foliage colours here.
+             tints: [[u8; 3]; 2],
+         }
+-        let mut grid: Vec<Option<Spot>> = vec![None; side * side];
++        let mut grid: Vec<Option<Spot>> = vec![None; gside * gside];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+         for b in -n..=n {
+             for a in -n..=n {
+@@ -800,7 +811,7 @@ impl Minimap {
+                 let (fa, fb, fh) = (a as f32, b as f32, f32::from(spot.h));
+                 // off the image: nothing to draw
+                 let (cx, cy) = project(fa, fb, fh);
+-                if cx < -2.0 * s || cx > SIZE as f32 + 2.0 * s || cy < -2.0 * s || cy > SIZE as f32 + 40.0 * hs {
++                if cx < -2.0 * s || cx > side as f32 + 2.0 * s || cy < -2.0 * s || cy > side as f32 + 40.0 * hs {
+                     continue;
+                 }
+                 let water = spot.color == WATER;
+@@ -848,11 +859,11 @@ impl Minimap {
+                                 Some(p) => {
+                                     let o = corner(t0, -0.5);
+                                     let (e1, e2) = ((corner(t0, 0.5).0 - o.0, corner(t0, 0.5).1 - o.1), (corner(t1, -0.5).0 - o.0, corner(t1, -0.5).1 - o.1));
+-                                    fill_textured(&mut self.image, o, e1, e2, &p.side, (if b_idx == 1 { 0.86 } else { 0.70 }) * deep, 1.0, face_tint(p.side_kind, &spot.tints));
++                                    fill_textured(&mut self.image, side, o, e1, e2, &p.side, (if b_idx == 1 { 0.86 } else { 0.70 }) * deep, 1.0, face_tint(p.side_kind, &spot.tints));
+                                 }
+                                 None => {
+                                     let col = packed_rgba(spot.color, b_idx);
+-                                    fill_quad(&mut self.image, [corner(t0, -0.5), corner(t0, 0.5), corner(t1, 0.5), corner(t1, -0.5)], shaded(col, deep));
++                                    fill_quad(&mut self.image, side, [corner(t0, -0.5), corner(t0, 0.5), corner(t1, 0.5), corner(t1, -0.5)], shaded(col, deep));
+                                 }
+                             }
+                         }
+@@ -862,8 +873,8 @@ impl Minimap {
+                             let o = project(fa - 0.5, fb - 0.5, hh);
+                             let rel = |q: (f32, f32)| (q.0 - o.0, q.1 - o.1);
+                             match look {
+-                                Some(p) => fill_textured(&mut self.image, o, rel(project(fa + 0.5, fb - 0.5, hh)), rel(project(fa - 0.5, fb + 0.5, hh)), &p.top, 0.6, 1.0, face_tint(p.top_kind, &spot.tints)),
+-                                None => fill_quad(&mut self.image, [o, project(fa + 0.5, fb - 0.5, hh), project(fa + 0.5, fb + 0.5, hh), project(fa - 0.5, fb + 0.5, hh)], shaded(packed_rgba(spot.color, 2), 0.6)),
++                                Some(p) => fill_textured(&mut self.image, side, o, rel(project(fa + 0.5, fb - 0.5, hh)), rel(project(fa - 0.5, fb + 0.5, hh)), &p.top, 0.6, 1.0, face_tint(p.top_kind, &spot.tints)),
++                                None => fill_quad(&mut self.image, side, [o, project(fa + 0.5, fb - 0.5, hh), project(fa + 0.5, fb + 0.5, hh), project(fa - 0.5, fb + 0.5, hh)], shaded(packed_rgba(spot.color, 2), 0.6)),
+                             }
+                         }
+                     }
+@@ -876,26 +887,26 @@ impl Minimap {
+                 match if water { None } else { self.textures.get(&u32::from(spot.top)) } {
+                     Some(p) => {
+                         let o = top[0];
+-                        fill_textured(&mut self.image, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
++                        fill_textured(&mut self.image, side, o, (top[1].0 - o.0, top[1].1 - o.1), (top[3].0 - o.0, top[3].1 - o.1), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
+                     }
+-                    None => fill_quad(&mut self.image, top, shaded(packed_rgba(spot.color, top_b), shade)),
++                    None => fill_quad(&mut self.image, side, top, shaded(packed_rgba(spot.color, top_b), shade)),
+                 }
+                 // a plant: a small block on the ground
+                 if let Some(p) = spot.tuft.and_then(|t| self.textures.get(&u32::from(t))) {
+                     let ht = fh + 0.5;
+                     let o = project(fa - 0.25, fb - 0.25, ht);
+                     let rel = |p: (f32, f32)| (p.0 - o.0, p.1 - o.1);
+-                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa + 0.25, fb - 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.86, 1.0, face_tint(p.side_kind, &spot.tints));
+-                    fill_textured(&mut self.image, project(fa - 0.25, fb - 0.25, fh), rel(project(fa - 0.25, fb + 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.70, 1.0, face_tint(p.side_kind, &spot.tints));
+-                    fill_textured(&mut self.image, o, rel(project(fa + 0.25, fb - 0.25, ht)), rel(project(fa - 0.25, fb + 0.25, ht)), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
++                    fill_textured(&mut self.image, side, project(fa - 0.25, fb - 0.25, fh), rel(project(fa + 0.25, fb - 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.86, 1.0, face_tint(p.side_kind, &spot.tints));
++                    fill_textured(&mut self.image, side, project(fa - 0.25, fb - 0.25, fh), rel(project(fa - 0.25, fb + 0.25, fh)), rel(project(fa - 0.25, fb - 0.25, ht)), &p.side, 0.70, 1.0, face_tint(p.side_kind, &spot.tints));
++                    fill_textured(&mut self.image, side, o, rel(project(fa + 0.25, fb - 0.25, ht)), rel(project(fa - 0.25, fb + 0.25, ht)), &p.top, shade, 1.0, face_tint(p.top_kind, &spot.tints));
+                 }
+             }
+         }
+         // the rim: round for the small map, a square frame for the big one
+-        let hf = SIZE as f32 / 2.0;
+-        for j in 0..SIZE {
+-            for i in 0..SIZE {
+-                let o = (j * SIZE + i) * 4;
++        let hf = side as f32 / 2.0;
++        for j in 0..side {
++            for i in 0..side {
++                let o = (j * side + i) * 4;
+                 if view.round {
+                     let d = (((i as f32 + 0.5 - hf).powi(2)) + ((j as f32 + 0.5 - hf).powi(2))).sqrt();
+                     if d > hf {
+@@ -903,7 +914,7 @@ impl Minimap {
+                     } else if d > hf - 2.5 {
+                         self.image[o..o + 4].copy_from_slice(&BORDER);
+                     }
+-                } else if i < 2 || j < 2 || i >= SIZE - 2 || j >= SIZE - 2 {
++                } else if i < 2 || j < 2 || i >= side - 2 || j >= side - 2 {
+                     self.image[o..o + 4].copy_from_slice(&BORDER);
+                 }
+             }
+@@ -1093,7 +1104,7 @@ mod tests {
+             0
+         );
+         for t in map.tiles.values_mut() {
+-            t.scanned -= RESCAN;
++            t.scanned -= RESCAN + Duration::from_secs(30);
+         }
+         assert_eq!(
+             map.update(
+@@ -1183,7 +1194,7 @@ mod tests {
+         view.round = true;
+         map.compose(view);
+         assert_eq!(map.image[3], 0);
+-        assert_eq!(&map.image[(SIZE / 2 * SIZE) * 4..(SIZE / 2 * SIZE) * 4 + 4], &BORDER);
++        assert_eq!(&map.image[(map.side / 2 * map.side) * 4..(map.side / 2 * map.side) * 4 + 4], &BORDER);
+         // A small move recomposes only once it is visible.
+         view.x += 0.1;
+         assert!(!map.compose(view));
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 67ee7b8..a6e6b9e 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -26,7 +26,7 @@ pub(super) struct ExtrasState {
+     /// Left and right mouse buttons: held, and their clicks.
+     mouse: [bool; 2],
+     cps: [Cps; 2],
+-    minimap: Minimap,
++    pub(super) minimap: Minimap,
+     /// The dimension the minimap's tiles belong to.
+     minimap_dim: Option<Dim>,
+     /// The resources generation the minimap's block looks were made for.
+@@ -220,8 +220,8 @@ impl Game<'_> {
+         self.map_patches.push(horizon_client::font::Patch {
+             x: (rect.u0 * w).round() as u32,
+             y: (rect.v0 * h).round() as u32,
+-            width: minimap::SIZE as u32,
+-            height: minimap::SIZE as u32,
++            width: self.extras.minimap.side as u32,
++            height: self.extras.minimap.side as u32,
+             rgba: self.extras.minimap.image.clone(),
+         });
+     }
+@@ -283,14 +283,18 @@ impl Game<'_> {
+         if let Some((map_corner, map_size, view)) = map
+             && visible(map_corner)
+             && !self.extras.minimap.image.is_empty()
+-            && let Some(image) = atlas.sprites.get(MINIMAP_SPRITE).copied()
++            && let Some(mut image) = atlas.sprites.get(MINIMAP_SPRITE).copied()
+         {
++            // the small round map is composed at half the sprite's side: its corner of the sprite only
++            let part = self.extras.minimap.side as f32 / minimap::SIZE as f32;
++            image.u1 = image.u0 + (image.u1 - image.u0) * part;
++            image.v1 = image.v0 + (image.v1 - image.v0) * part;
+             let arrow = view.arrow(view.yaw);
+             let north = view.shows_north().then(|| view.north());
+             // the player's arrow stands where the player is on the image (the map may be dragged)
+             let arrow_off = self.player.as_ref().map_or((0.0, 0.0), |p| {
+                 let (ox, oy) = self.extras.minimap.offset_of(&view, p.position.x - view.x, p.position.z - view.z, p.position.y as f32);
+-                let k = map_size / minimap::SIZE as f32;
++                let k = map_size / self.extras.minimap.side.max(1) as f32;
+                 (ox * k, oy * k)
+             });
+             let look = extras_hud::MinimapLook {
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index b207468..1ee5483 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -538,6 +538,19 @@ impl Game<'_> {
+         if !horizon_client::level_loading::kirana_mode() || self.screen != super::Screen::Playing || self.modifiers.alt_key() || self.modifiers.control_key() {
+             return false;
+         }
++        if key == KeyCode::KeyJ {
++            // test hook until the assistant asks: mark the chests holding what is in the hand (again: clear)
++            if self.kirana_chests.marks.is_empty() {
++                if let Some(stack) = self.main_hand_key() {
++                    let name = stack.item.trim_start_matches("minecraft:").to_owned();
++                    let answer = self.kirana_chest_mark(&name);
++                    self.system_message(horizon_client::text::Text::literal(answer));
++                }
++            } else {
++                self.kirana_chest_clear_marks();
++            }
++            return true;
++        }
+         let m = &mut self.kirana_hud.map;
+         match key {
+             KeyCode::KeyM => {
+@@ -698,7 +711,7 @@ impl Game<'_> {
+             return;
+         }
+         let Some((_, size, view)) = self.minimap_shown() else { return };
+-        let k = horizon_client::minimap::SIZE as f32 / size.max(1.0);
++        let k = self.extras.minimap.side.max(1) as f32 / size.max(1.0);
+         let (wx, wz) = view.drag_world((self.cursor.0 - previous.0) * k, (self.cursor.1 - previous.1) * k);
+         let pan = &mut self.kirana_hud.map.pan;
+         pan[0] = (pan[0] - wx).clamp(-30000.0, 30000.0);
+diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
+index e36baca..b6028a9 100644
+--- a/crates/horizon-client/src/game/interface/options.rs
++++ b/crates/horizon-client/src/game/interface/options.rs
+@@ -881,6 +881,19 @@ impl Game<'_> {
+             has_overlay: false,
+         };
+         let limit = framerate_limit(self.settings.max_fps as i32, context);
++        // Kirana: unlimited frames keep the GPU at full power (and hot) for pictures the screen never shows, so
++        // "unlimited" means the monitor's refresh rate (switch it off with `fpsauto:false` in kirana.txt)
++        let limit = if horizon_client::level_loading::kirana_mode() && self.settings.max_fps >= 260 && super::kirana_hud::feature_on("fpsauto") {
++            let hz = self
++                .window
++                .as_ref()
++                .and_then(|w| w.current_monitor())
++                .and_then(|m| m.refresh_rate_millihertz())
++                .map_or(120, |mhz| (mhz as f32 / 1000.0).round() as i32);
++            limit.min(hz.clamp(30, 360))
++        } else {
++            limit
++        };
+         let limit = self
+             .settings
+             .horizon
+-- 
+2.56.1
+
