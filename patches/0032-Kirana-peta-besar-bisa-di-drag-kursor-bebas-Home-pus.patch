@@ -1,0 +1,713 @@
+From 0df2bfa40c7907e9cce6af7971ebc3c8e934ba9e Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:06:33 +0700
+Subject: [PATCH 1/2] Kirana: peta besar bisa di-drag (kursor bebas, Home
+ pusatkan), lantai di bawah kanopi/atap, panah pemain di posisi asli, saklar
+ fitur bawaan (peta, diorama, panel sistem) dari kirana.txt
+
+---
+ crates/horizon-client-render/src/minimap.rs   |  43 ++++
+ crates/horizon-client/src/extras_hud.rs       |  11 +-
+ crates/horizon-client/src/game.rs             |   5 +
+ .../horizon-client/src/game/entities/pvp.rs   |   2 +-
+ .../src/game/interface/extras.rs              |  18 +-
+ .../src/game/interface/hud_editor.rs          | 215 ++++++++++++++++--
+ .../src/game/interface/kirana_hud.rs          |  66 +++++-
+ .../src/game/interface/kirana_music.rs        |  27 +++
+ 8 files changed, 358 insertions(+), 29 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 8ec1266..daf512d 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -285,6 +285,19 @@ impl View {
+         let len = (sx * sx + sy * sy).sqrt().max(1e-6);
+         ((sx / len) as f32, (sy / len) as f32)
+     }
++    /// How far the world moved under the image when it is dragged by (`du`, `dv`) texels (right, down): the
++    /// view's centre moves the other way.
++    pub fn drag_world(&self, du: f32, dv: f32) -> (f64, f64) {
++        let (r, f) = self.axes();
++        if self.diorama {
++            let (cell, s, _) = diorama_scale(self.blocks_per_pixel.max(0.1));
++            let (a, b) = (f64::from(du - 2.0 * dv) / (2.0 * f64::from(s)), f64::from(-du - 2.0 * dv) / (2.0 * f64::from(s)));
++            let c = f64::from(cell);
++            return (c * (a * r[0] + b * f[0]), c * (a * r[1] + b * f[1]));
++        }
++        let bpp = f64::from(self.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
++        (bpp * (f64::from(du) * r[0] - f64::from(dv) * f[0]), bpp * (f64::from(du) * r[1] - f64::from(dv) * f[1]))
++    }
+     /// The player's arrow, in degrees clockwise from up, for `yaw` (0 faces south).
+     pub fn arrow(&self, yaw: f32) -> f32 {
+         if !self.diorama {
+@@ -362,6 +375,9 @@ pub struct Minimap {
+     pub image: Vec<u8>,
+     /// When the diorama was last composed (it is redrawn at most every few frames).
+     last_diorama: Option<Instant>,
++    /// The ground height at the diorama's centre and its scale, as last composed (to place the arrow).
++    ground_h: i16,
++    shown_scale: (i32, f32, f32),
+     /// What each block state looks like from the top and the side, as its textures draw it.
+     textures: FxHashMap<u32, MapPatch>,
+     /// Block states seen but not yet given a look, with a position they stand at (their tint).
+@@ -562,6 +578,19 @@ impl Minimap {
+         self.wanted.clear();
+         self.changed = true;
+     }
++    /// Where a point of the world is on the image, in texels from its centre (x right, y down): the
++    /// player's arrow. `dx`, `dz` are the blocks from the view's centre, `y` the point's height.
++    pub fn offset_of(&self, view: &View, dx: f64, dz: f64, y: f32) -> (f32, f32) {
++        let (r, f) = view.axes();
++        let (right, ahead) = (dx * r[0] + dz * r[1], dx * f[0] + dz * f[1]);
++        if view.diorama {
++            let (cell, s, hs) = if self.shown_scale.1 > 0.0 { self.shown_scale } else { diorama_scale(view.blocks_per_pixel.max(0.1)) };
++            let (a, b) = ((right / f64::from(cell)) as f32, (ahead / f64::from(cell)) as f32);
++            return ((a - b) * s, -(a + b) * s * 0.5 - (y - f32::from(self.ground_h)) * hs);
++        }
++        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / SIZE as f64;
++        ((right / bpp) as f32, (-ahead / bpp) as f32)
++    }
+     pub fn tile_count(&self) -> usize {
+         self.tiles.len()
+     }
+@@ -671,6 +700,8 @@ impl Minimap {
+             top: u16,
+             /// The plant standing on the ground, if any.
+             tuft: Option<u16>,
++            /// The first solid block under an air gap (a tree's canopy, a roof): how far down and what.
++            floor: Option<(u8, u16)>,
+         }
+         let mut grid: Vec<Option<Spot>> = vec![None; side * side];
+         let mut cached: Option<((i32, i32), &Tile)> = None;
+@@ -700,10 +731,13 @@ impl Minimap {
+                     stack,
+                     top: stack.first().copied().unwrap_or(t.state[i] as u16),
+                     tuft: (k > 0).then(|| t.below[i * DEPTH]),
++                    floor: (1..stack.len()).find(|&j| stack[j] != AIR_MARK && stack[j - 1] == AIR_MARK).map(|j| (j as u8, stack[j])),
+                 });
+             }
+         }
+         let ground = grid[at(0, 0)].map_or(64, |c| c.h);
++        self.ground_h = ground;
++        self.shown_scale = (cell, s, hs);
+         for px in self.image.chunks_exact_mut(4) {
+             px.copy_from_slice(&DIORAMA_BACK);
+         }
+@@ -719,6 +753,15 @@ impl Minimap {
+                 if cx < -2.0 * s || cx > SIZE as f32 + 2.0 * s || cy < -2.0 * s || cy > SIZE as f32 + 40.0 * hs {
+                     continue;
+                 }
++                // under an overhang: the ground it covers, in shade
++                if let Some((down, st)) = spot.floor
++                    && let Some(p) = self.textures.get(&u32::from(st))
++                {
++                    let hf = fh - f32::from(down);
++                    let o = project(fa - 0.5, fb - 0.5, hf);
++                    let rel = |q: (f32, f32)| (q.0 - o.0, q.1 - o.1);
++                    fill_textured(&mut self.image, o, rel(project(fa + 0.5, fb - 0.5, hf)), rel(project(fa - 0.5, fb + 0.5, hf)), &p.top, 0.5, 1.0);
++                }
+                 let water = spot.color == WATER;
+                 let top_b = if water { brightness(spot.color, spot.h, None, spot.depth, a + b) } else { 2 };
+                 let top = [project(fa - 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh), project(fa + 0.5, fb + 0.5, fh), project(fa - 0.5, fb + 0.5, fh)];
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index 4c2bf9a..27f5e3a 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -15,6 +15,8 @@ const BACKGROUND: u32 = 0x7800_0000;
+ /// `arrow` degrees clockwise from up, and the rim's N toward `north` when the
+ /// map turns.
+ pub struct MinimapLook {
++    /// Where the player's arrow is from the image's centre, in GUI pixels.
++    pub arrow_off: (f32, f32),
+     pub corner: Corner,
+     pub size: f32,
+     pub image: Rect,
+@@ -37,12 +39,13 @@ pub fn draw_minimap(
+         arrow,
+         north,
+         centered,
++        arrow_off,
+     } = *look;
+     let (x, y) = if centered {
+         // A framed card over the game, the world left as it is (a dimmed screen looks like a pause).
+         let (x, y) = (((batch.width - size) / 2.0).round(), ((batch.height - size) / 2.0 - 6.0).round());
+         batch.fill(atlas, x - 2.0, y - 2.0, size + 4.0, size + 4.0, 0xFF3d_3446);
+-        let hint = "Roda mouse atau - / =  zoom   N  diorama / datar   M  tutup";
++        let hint = "Klik-tahan geser   Roda mouse atau - / =  zoom   Home  pusatkan   N  diorama / datar   M  tutup";
+         let tw = HudBatch::text_width(atlas, hint);
+         batch.fill(atlas, ((batch.width - tw) / 2.0 - 6.0).round(), y + size + 8.0, tw + 12.0, 14.0, 0x9010_0d15);
+         batch.text(atlas, hint, ((batch.width - tw) / 2.0).round(), y + size + 11.0, rgba(235, 228, 215, 255), true);
+@@ -52,11 +55,13 @@ pub fn draw_minimap(
+     };
+     batch.rect_uv(x, y, size, size, image, u32::MAX);
+     let (cx, cy) = (x + size / 2.0, y + size / 2.0);
+-    if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
++    let (ax, ay) = (cx + arrow_off.0, cy + arrow_off.1);
++    let inside = (ax - cx).abs() < size / 2.0 - 4.0 && (ay - cy).abs() < size / 2.0 - 4.0;
++    if let Some(r) = atlas.sprites.get("map/decorations/player").copied().filter(|_| inside) {
+         // MapRenderer's decorations draw the sprite flipped: its arrow
+         // points down the texture, so up on screen is half a turn.
+         let (s, c) = (arrow + 180.0).to_radians().sin_cos();
+-        let p = |dx: f32, dy: f32| [cx + dx * c - dy * s, cy + dx * s + dy * c];
++        let p = |dx: f32, dy: f32| [ax + dx * c - dy * s, ay + dx * s + dy * c];
+         let h = 4.0;
+         batch.quad(
+             [p(-h, h), p(h, h), p(h, -h), p(-h, -h)],
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 58306db..fbd200d 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -10326,6 +10326,10 @@ impl Game<'_> {
+                 return Ok(());
+             }
+             self.key_focus_mouse_press(&event);
++            // Kirana: the big map eats the mouse buttons (a click must not grab the pointer back)
++            if self.kirana_map_event(&event) {
++                return Ok(());
++            }
+             match event {
+                 WindowEvent::CloseRequested => {
+                     if !self.settings.quit_shortcuts
+@@ -10398,6 +10402,7 @@ impl Game<'_> {
+                         let b = Self::gui_metrics(dim, self.settings.gui_scale_inputs());
+                         let previous = self.cursor;
+                         self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
++                        self.kirana_map_drag(previous);
+                         let editor_active = self.active_editor_overlay().is_some();
+                         if !editor_active && self.studio_mouse_dragged(b.width) {
+                             return Ok(());
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index ddc95bb..272dc9b 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -517,7 +517,7 @@ impl Game<'_> {
+                 }
+             });
+         }
+-        if hud.clock {
++        if hud.clock && !horizon_client::level_loading::kirana_mode() {
+             // The time is read once a second, not every frame.
+             if now - state.clock_read >= 1.0 || state.clock.lines.is_empty() {
+                 use chrono::Timelike;
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index c28bfec..1b845db 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -116,20 +116,21 @@ impl Game<'_> {
+     }
+     /// The minimap a mod shows (`native_minimap`): its corner, its side
+     /// in GUI pixels and its view of the player.
+-    fn minimap_shown(&self) -> Option<(Corner, f32, View)> {
++    pub(super) fn minimap_shown(&self) -> Option<(Corner, f32, View)> {
+         let p = self.player.as_ref()?;
+         if self.title.is_some() || self.ui.hide_gui {
+             return None;
+         }
+         let m = self.minimap_wanted()?;
++        let pan = if horizon_client::level_loading::kirana_mode() && self.native_minimap_now().is_none() { self.kirana_hud.map.pan } else { [0.0; 2] };
+         let view = View {
+-            x: p.position.x,
+-            z: p.position.z,
++            x: p.position.x + pan[0],
++            z: p.position.z + pan[1],
+             yaw: self.yaw,
+             rotate: m.rotate,
+             blocks_per_pixel: m.blocks_per_pixel,
+             round: m.round,
+-            diorama: self.native_minimap_now().is_none() && horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.diorama,
++            diorama: self.native_minimap_now().is_none() && horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.diorama && super::kirana_hud::feature_on("diorama"),
+         };
+         Some((m.corner, m.size, view))
+     }
+@@ -139,7 +140,7 @@ impl Game<'_> {
+             return Some(m);
+         }
+         // Kirana's own: on from the start, M opens it big, − and = zoom
+-        if !horizon_client::level_loading::kirana_mode() || self.screen != Screen::Playing {
++        if !horizon_client::level_loading::kirana_mode() || self.screen != Screen::Playing || !super::kirana_hud::feature_on("peta") {
+             return None;
+         }
+         let m = &self.kirana_hud.map;
+@@ -276,7 +277,14 @@ impl Game<'_> {
+         {
+             let arrow = view.arrow(view.yaw);
+             let north = view.shows_north().then(|| view.north());
++            // the player's arrow stands where the player is on the image (the map may be dragged)
++            let arrow_off = self.player.as_ref().map_or((0.0, 0.0), |p| {
++                let (ox, oy) = self.extras.minimap.offset_of(&view, p.position.x - view.x, p.position.z - view.z, p.position.y as f32);
++                let k = map_size / minimap::SIZE as f32;
++                (ox * k, oy * k)
++            });
+             let look = extras_hud::MinimapLook {
++                arrow_off,
+                 corner: map_corner,
+                 size: map_size,
+                 image,
+diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
+index 7785d2c..f046f3e 100644
+--- a/crates/horizon-client/src/game/interface/hud_editor.rs
++++ b/crates/horizon-client/src/game/interface/hud_editor.rs
+@@ -41,6 +41,31 @@ pub(super) struct HudEditor {
+     size_hits: Vec<([f32; 4], Item, i32)>,
+     /// The last frame in use and when: its size buttons stay while the cursor travels to them.
+     sticky: Option<(Item, std::time::Instant)>,
++    /// Kirana: the frames picked (shift / ctrl click, or a box dragged over them).
++    selected: Vec<Item>,
++    /// The others carried along with the one held: item and where the cursor took it.
++    group: Vec<(Item, f32, f32)>,
++    /// A box being dragged over empty space, corner to corner in GUI pixels, and whether it adds.
++    marquee: Option<([f32; 2], [f32; 2], bool)>,
++    /// A corner handle held.
++    resize: Option<Resize>,
++    /// The corner handles drawn: `[x, y, w, h]` in dp, the item, the corner (1 right, 2 bottom).
++    handles: Vec<([f32; 4], Item, u8)>,
++}
++
++/// A corner dragged: every picked frame scales by how far the cursor moved from the
++/// opposite corner, that corner staying where it is.
++struct Resize {
++    corner: u8,
++    start: (f32, f32),
++    primary: Item,
++    /// Each frame as it was: item, box in GUI pixels, scale in percent.
++    items: Vec<(Item, [f32; 4], u8)>,
++}
++
++/// The corner of `[x, y, w, h]`: bit 1 = right, bit 2 = bottom.
++fn corner_of([x, y, w, h]: [f32; 4], corner: u8) -> (f32, f32) {
++    (if corner & 1 != 0 { x + w } else { x }, if corner & 2 != 0 { y + h } else { y })
+ }
+ 
+ /// The style buttons, two to a row, then Reset and Done.
+@@ -249,6 +274,8 @@ impl Game<'_> {
+             e.sticky = Some((item, std::time::Instant::now()));
+         }
+         let guides = self.pvp.editor.as_ref().map_or((None, None), |e| e.guides);
++        let selected = self.pvp.editor.as_ref().map_or_else(Vec::new, |e| e.selected.clone());
++        let marquee = self.pvp.editor.as_ref().and_then(|e| e.marquee);
+         let hot_scale = hot.map(|i| match i {
+             Item::Pvp(id) => self.settings.extras.pvp.layout.get(id).scale,
+             Item::Layer(id) => self.kirana_hud.peek(id).scale,
+@@ -266,7 +293,8 @@ impl Game<'_> {
+         ui.rounded(0.0, 0.0, ui.w, ui.h, 0.0, c(0x16131c, 0.25));
+         for (item, [x, y, w, h], stand_in) in &boxes {
+             let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+-            let is_hot = Some(*item) == hot;
++            let picked = selected.contains(item);
++            let is_hot = Some(*item) == hot || picked;
+             if *stand_in {
+                 ui.rounded(x, y, w, h, 6.0, c(0x16131c, 0.55));
+             }
+@@ -282,6 +310,28 @@ impl Game<'_> {
+                 ui.text(Face::SemiBold, size, x + (w - tw) / 2.0, y + (h - size * 1.45) / 2.0, c(0xf4ece1, if *stand_in { 0.85 } else { 1.0 }), &name);
+             }
+         }
++        // corner handles on every picked frame (and the one under the cursor)
++        let mut handles = Vec::new();
++        for (item, [x, y, w, h], _) in &boxes {
++            if !(selected.contains(item) || Some(*item) == hot) {
++                continue;
++            }
++            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
++            for corner in 0..4u8 {
++                let (hx, hy) = corner_of([x, y, w, h], corner);
++                let r = [hx - 5.0, hy - 5.0, 10.0, 10.0];
++                let over = ui.cursor.0 >= r[0] && ui.cursor.0 < r[0] + r[2] && ui.cursor.1 >= r[1] && ui.cursor.1 < r[1] + r[3];
++                ui.rounded(r[0], r[1], r[2], r[3], 3.0, c(if over { 0xf38aa6 } else { 0xf4ece1 }, 1.0));
++                ui.border(r[0], r[1], r[2], r[3], 3.0, c(0xe8708f, 1.0));
++                handles.push((r, *item, corner));
++            }
++        }
++        if let Some((a, b, _)) = marquee {
++            let (x0, y0) = (a[0].min(b[0]) * k, a[1].min(b[1]) * k);
++            let (x1, y1) = (a[0].max(b[0]) * k, a[1].max(b[1]) * k);
++            ui.rounded(x0, y0, x1 - x0, y1 - y0, 4.0, c(0xe8708f, 0.14));
++            ui.border(x0, y0, x1 - x0, y1 - y0, 4.0, c(0xe8708f, 0.9));
++        }
+         if let Some(gx) = guides.0 {
+             ui.rounded(gx * k, 0.0, 1.0, gh * k, 0.0, c(0xf2c46d, 0.9));
+         }
+@@ -312,7 +362,7 @@ impl Game<'_> {
+             }
+         }
+         let [reset, done] = kirana_buttons(ui.w, ui.h);
+-        let hint = "seret untuk memindah · tombol − + atau roda mouse untuk ukuran · klik kanan: kembali ke tempat asal";
++        let hint = "seret untuk memindah · tarik sudut kotak untuk ukuran · Shift/Ctrl+klik atau seret area kosong untuk pilih banyak · klik kanan: kembali";
+         let size = ui.fit(Face::Regular, 12.5, hint, ui.w - 60.0);
+         let hw = ui.measure(Face::Regular, size, hint) + 36.0;
+         let hx = ((ui.w - hw) / 2.0).round();
+@@ -336,6 +386,7 @@ impl Game<'_> {
+         ui.finish();
+         if let Some(e) = &mut self.pvp.editor {
+             e.size_hits = size_hits;
++            e.handles = handles;
+         }
+     }
+     /// A press: a button, else the widget under the cursor (right button: back to its corner).
+@@ -350,8 +401,10 @@ impl Game<'_> {
+             if let (false, Some((item, step))) = (right, step) {
+                 self.audio.play_button_click();
+                 let (lo, hi) = pvp_hud::SCALES;
+-                let place = self.place_of(item);
+-                place.scale = (i32::from(place.scale) + step).clamp(i32::from(lo), i32::from(hi)) as u8;
++                for it in self.picked_with(item) {
++                    let place = self.place_of(it);
++                    place.scale = (i32::from(place.scale) + step).clamp(i32::from(lo), i32::from(hi)) as u8;
++                }
+                 self.save_places();
+                 return;
+             }
+@@ -391,42 +444,168 @@ impl Game<'_> {
+                 return;
+             }
+         }
++        if kirana() && !right {
++            // a corner handle: start resizing
++            let (_, _, to_dp) = self.pvp.editor.as_ref().map_or((0.0, 0.0, 1.0), |e| e.dp);
++            let (cx, cy) = (self.cursor.0 * to_dp, self.cursor.1 * to_dp);
++            let grab = self.pvp.editor.as_ref().and_then(|e| e.handles.iter().find(|([x, y, w, h], ..)| cx >= *x && cx < x + w && cy >= *y && cy < y + h).map(|(_, i, c)| (*i, *c)));
++            if let Some((item, corner)) = grab {
++                let items = self.picked_with(item);
++                let boxes = self.editor_boxes();
++                let start: Vec<(Item, [f32; 4], u8)> = items
++                    .iter()
++                    .filter_map(|it| boxes.iter().find(|(b, ..)| b == it).map(|(_, r, _)| (*it, *r, self.peek_scale(*it))))
++                    .collect();
++                if let Some(e) = &mut self.pvp.editor {
++                    e.selected = items;
++                    e.resize = Some(Resize { corner, start: self.cursor, primary: item, items: start });
++                }
++                return;
++            }
++        }
+         let Some((item, [x, y, _, _])) = self.item_under_cursor() else {
++            if kirana() && !right {
++                // empty space: start a box to pick frames with
++                let adds = self.has_shift_down() || self.has_control_down();
++                if let Some(e) = &mut self.pvp.editor {
++                    if !adds {
++                        e.selected.clear();
++                    }
++                    e.marquee = Some(([self.cursor.0, self.cursor.1], [self.cursor.0, self.cursor.1], adds));
++                }
++            }
+             return;
+         };
+         if right {
+             *self.place_of(item) = Place::default();
+             self.save_places();
+-        } else if let Some(e) = &mut self.pvp.editor {
+-            e.drag = Some((item, self.cursor.0 - x, self.cursor.1 - y));
++        } else {
++            let toggle = kirana() && (self.has_shift_down() || self.has_control_down());
++            let boxes = self.editor_boxes();
++            let cursor = self.cursor;
++            if let Some(e) = &mut self.pvp.editor {
++                if toggle {
++                    if let Some(i) = e.selected.iter().position(|s| *s == item) {
++                        e.selected.remove(i);
++                        return;
++                    }
++                    e.selected.push(item);
++                } else if !e.selected.contains(&item) {
++                    e.selected = vec![item];
++                }
++                e.drag = Some((item, cursor.0 - x, cursor.1 - y));
++                e.group = e
++                    .selected
++                    .iter()
++                    .filter(|s| **s != item)
++                    .filter_map(|s| boxes.iter().find(|(b, ..)| b == s).map(|(_, r, _)| (*s, cursor.0 - r[0], cursor.1 - r[1])))
++                    .collect();
++            }
++        }
++    }
++    /// `item` and the rest of the picked frames when it is one of them, else just `item`.
++    fn picked_with(&self, item: Item) -> Vec<Item> {
++        match &self.pvp.editor {
++            Some(e) if e.selected.contains(&item) => e.selected.clone(),
++            _ => vec![item],
++        }
++    }
++    fn peek_scale(&self, item: Item) -> u8 {
++        match item {
++            Item::Pvp(id) => self.settings.extras.pvp.layout.get(id).scale,
++            Item::Layer(id) => self.kirana_hud.peek(id).scale,
++        }
++    }
++    /// A corner handle moves: every picked frame scales from the opposite corner.
++    fn hud_editor_resize(&mut self) {
++        let Some((corner, start, primary, items)) = self.pvp.editor.as_ref().and_then(|e| e.resize.as_ref().map(|r| (r.corner, r.start, r.primary, r.items.clone()))) else {
++            return;
++        };
++        let Some(&(_, pbox, _)) = items.iter().find(|(i, ..)| *i == primary) else { return };
++        let anchor = corner_of(pbox, corner ^ 3);
++        let dist = |p: (f32, f32)| ((p.0 - anchor.0).powi(2) + (p.1 - anchor.1).powi(2)).sqrt();
++        let from = dist(start).max(8.0);
++        let ratio = dist((self.cursor.0, self.cursor.1)) / from;
++        let screen = self.gui_size();
++        let (lo, hi) = pvp_hud::SCALES;
++        for (item, rect, scale0) in items {
++            let new = (f32::from(scale0) * ratio).round().clamp(f32::from(lo), f32::from(hi)) as u8;
++            let r = f32::from(new) / f32::from(scale0.max(1));
++            let (w, h) = (rect[2] * r, rect[3] * r);
++            let a = corner_of(rect, corner ^ 3);
++            let x = if corner & 1 != 0 { a.0 } else { a.0 - w };
++            let y = if corner & 2 != 0 { a.1 } else { a.1 - h };
++            let place = self.place_of(item);
++            place.scale = new;
++            place.at = Some(pvp_hud::to_fractions((x, y), (w, h), screen));
+         }
+     }
+     /// The cursor moved: the held widget follows, snapping to edges near it.
+     pub(super) fn hud_editor_drag(&mut self) {
++        if self.pvp.editor.as_ref().is_some_and(|e| e.resize.is_some()) {
++            self.hud_editor_resize();
++            return;
++        }
++        let cursor = self.cursor;
++        if let Some(e) = &mut self.pvp.editor
++            && let Some(m) = &mut e.marquee
++        {
++            m.1 = [cursor.0, cursor.1];
++            return;
++        }
+         let Some((item, dx, dy)) = self.pvp.editor.as_ref().and_then(|e| e.drag) else {
+             return;
+         };
++        let group = self.pvp.editor.as_ref().map_or_else(Vec::new, |e| e.group.clone());
+         let boxes = self.editor_boxes();
+         let Some(&(_, [_, _, w, h], _)) = boxes.iter().find(|(b, ..)| *b == item) else {
+             return;
+         };
+         let screen = self.gui_size();
+-        let others = || boxes.iter().filter(|(b, _, stand_in)| *b != item && !stand_in);
++        let carried: Vec<Item> = group.iter().map(|(i, ..)| *i).collect();
++        let others = || boxes.iter().filter(|(b, _, stand_in)| *b != item && !carried.contains(b) && !stand_in);
+         let xs: Vec<(f32, f32)> = others().map(|(_, r, _)| (r[0], r[2])).collect();
+         let ys: Vec<(f32, f32)> = others().map(|(_, r, _)| (r[1], r[3])).collect();
+         let (x, gx) = pvp_hud::snap(self.cursor.0 - dx, w, screen.0, &xs);
+         let (y, gy) = pvp_hud::snap(self.cursor.1 - dy, h, screen.1, &ys);
+         let at = pvp_hud::to_fractions((x, y), (w, h), screen);
+         self.place_of(item).at = Some(at);
++        // the picked frames that came along keep their distance to the held one
++        for (other, ox, oy) in group {
++            let Some(&(_, [_, _, ow, oh], _)) = boxes.iter().find(|(b, ..)| *b == other) else { continue };
++            let (nx, ny) = (self.cursor.0 - ox, self.cursor.1 - oy);
++            self.place_of(other).at = Some(pvp_hud::to_fractions((nx, ny), (ow, oh), screen));
++        }
+         if let Some(e) = &mut self.pvp.editor {
+             e.guides = (gx, gy);
+         }
+     }
+     pub(super) fn hud_editor_release(&mut self) {
+-        if let Some(e) = &mut self.pvp.editor
+-            && e.drag.take().is_some()
+-        {
+-            e.guides = (None, None);
++        let boxes = self.editor_boxes();
++        let mut save = false;
++        if let Some(e) = &mut self.pvp.editor {
++            if e.resize.take().is_some() {
++                save = true;
++            }
++            if let Some((a, b, adds)) = e.marquee.take() {
++                let (x0, y0, x1, y1) = (a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1]));
++                if x1 - x0 > 3.0 || y1 - y0 > 3.0 {
++                    for (item, [x, y, w, h], _) in &boxes {
++                        let hit = x < &x1 && x + w > x0 && y < &y1 && y + h > y0;
++                        if hit && !e.selected.contains(item) {
++                            e.selected.push(*item);
++                        }
++                    }
++                }
++                let _ = adds;
++            }
++            e.group.clear();
++            if e.drag.take().is_some() {
++                e.guides = (None, None);
++                save = true;
++            }
++        }
++        if save {
+             self.save_places();
+         }
+     }
+@@ -435,13 +614,15 @@ impl Game<'_> {
+         let Some((item, _)) = self.item_under_cursor() else {
+             return;
+         };
+-        let place = self.place_of(item);
+         let (lo, hi) = pvp_hud::SCALES;
+-        place.scale = if amount > 0.0 {
+-            place.scale.saturating_add(10).min(hi)
+-        } else {
+-            place.scale.saturating_sub(10).max(lo)
+-        };
++        for it in self.picked_with(item) {
++            let place = self.place_of(it);
++            place.scale = if amount > 0.0 {
++                place.scale.saturating_add(10).min(hi)
++            } else {
++                place.scale.saturating_sub(10).max(lo)
++            };
++        }
+         self.save_places();
+     }
+ }
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index b9c1a02..f4e13fa 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -81,7 +81,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         KOMPAS => {
+             let r = super::kirana_music::default_rect((w, h));
+             let k = r[2] / 300.0;
+-            [r[0], r[1] + 54.0 * k + 38.0 * k, r[2], 30.0 * k]
++            [r[0] - 90.0 * k, r[1] + 54.0 * k + 38.0 * k, r[2] + 180.0 * k, 30.0 * k]
+         }
+         SISTEM => [6.0, 6.0, 150.0, 64.0],
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+@@ -112,13 +112,31 @@ pub(super) struct MapState {
+     pub zoom: f32,
+     /// The diorama (the land as a model on a table, seen at an angle) or the flat map; N switches.
+     pub diorama: bool,
++    /// How far the big map was dragged from the player, in blocks (east, south).
++    pub pan: [f64; 2],
++    /// The left button is held on the big map.
++    pub dragging: bool,
+ }
+ impl Default for MapState {
+     fn default() -> Self {
+-        Self { big: false, zoom: 1.0, diorama: true }
++        Self { big: false, zoom: 1.0, diorama: true, pan: [0.0; 2], dragging: false }
+     }
+ }
+ 
++/// Whether a built-in is on: `kirana.txt` has `<key>:false` when the player switched it off in the MOD
++/// screen. Read again at most every two seconds.
++pub(super) fn feature_on(key: &str) -> bool {
++    use std::sync::Mutex;
++    static CACHE: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
++    let Ok(mut cache) = CACHE.lock() else { return true };
++    if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(2)) {
++        let text = std::fs::read_to_string(horizon_client::logging::player_dir().join("kirana.txt")).unwrap_or_default();
++        *cache = Some((std::time::Instant::now(), text));
++    }
++    let wanted = format!("{key}:false");
++    !cache.as_ref().is_some_and(|(_, t)| t.lines().any(|l| l.trim() == wanted))
++}
++
+ /// The graphics card as the background thread last read it.
+ #[derive(Default, Clone)]
+ pub(super) struct Gpu {
+@@ -363,6 +381,9 @@ impl Game<'_> {
+         if !horizon_client::level_loading::kirana_mode() || self.player.is_none() {
+             return;
+         }
++        if !feature_on("sistem") {
++            return;
++        }
+         self.kirana_sys_refresh();
+         let t = {
+             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+@@ -493,7 +514,15 @@ impl Game<'_> {
+         }
+         let m = &mut self.kirana_hud.map;
+         match key {
+-            KeyCode::KeyM => m.big = !m.big,
++            KeyCode::KeyM => {
++                // the big map frees the pointer to drag it, and takes it back when it closes
++                m.big = !m.big;
++                m.pan = [0.0; 2];
++                m.dragging = false;
++                let big = m.big;
++                self.capture(!big);
++            }
++            KeyCode::Home => m.pan = [0.0; 2],
+             KeyCode::KeyN => m.diorama = !m.diorama,
+             KeyCode::Minus => m.zoom = (m.zoom * 1.5).min(8.0),
+             KeyCode::Equal => m.zoom = (m.zoom / 1.5).max(0.25),
+@@ -619,3 +648,34 @@ mod tests {
+         assert_eq!((to, s), ([90.0, 95.0], 2.0));
+     }
+ }
++
++impl Game<'_> {
++    /// The big map eats the mouse buttons (the left one drags it); true when `event` was one.
++    pub(in crate::game) fn kirana_map_event(&mut self, event: &winit::event::WindowEvent) -> bool {
++        use winit::event::{ElementState, MouseButton, WindowEvent};
++        if !horizon_client::level_loading::kirana_mode() || self.screen != super::Screen::Playing || !self.kirana_hud.map.big {
++            return false;
++        }
++        match event {
++            WindowEvent::MouseInput { state, button, .. } => {
++                if *button == MouseButton::Left {
++                    self.kirana_hud.map.dragging = *state == ElementState::Pressed;
++                }
++                true
++            }
++            _ => false,
++        }
++    }
++    /// Dragging the big map: the pointer moved from `previous` (GUI pixels).
++    pub(in crate::game) fn kirana_map_drag(&mut self, previous: (f32, f32)) {
++        if !self.kirana_hud.map.dragging || !self.kirana_hud.map.big {
++            return;
++        }
++        let Some((_, size, view)) = self.minimap_shown() else { return };
++        let k = horizon_client::minimap::SIZE as f32 / size.max(1.0);
++        let (wx, wz) = view.drag_world((self.cursor.0 - previous.0) * k, (self.cursor.1 - previous.1) * k);
++        let pan = &mut self.kirana_hud.map.pan;
++        pan[0] = (pan[0] - wx).clamp(-30000.0, 30000.0);
++        pan[1] = (pan[1] - wz).clamp(-30000.0, 30000.0);
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index eb87ac8..ef5c4da 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -583,6 +583,7 @@ impl Game<'_> {
+         }
+         let top = self.kompas_top();
+         let heading = (self.yaw + 180.0).rem_euclid(360.0);
++        let (day_time, rain, thunder) = (self.world.day_time, self.world.weather.raining, self.world.weather.thundering);
+         let accent = 0xe8708f;
+         let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
+         let ga = super::kirana_hud::glass_alpha();
+@@ -629,6 +630,32 @@ impl Game<'_> {
+         }
+         // the mark the heading is read at, and the heading itself
+         ui.rounded(x + w / 2.0 - 1.0, y + h - 7.0, 2.0, 5.0, 1.0, col(accent, 0.95));
++        // the day on the left, the time of day and the weather on the right
++        let tod = day_time.rem_euclid(24000);
++        let phase = match tod {
++            23000.. | 0..5000 => "Pagi",
++            5000..9000 => "Siang",
++            9000..12500 => "Sore",
++            _ => "Malam",
++        };
++        let sky = if thunder { "badai" } else if rain { "hujan" } else { "cerah" };
++        let day = format!("Hari {}", day_time.div_euclid(24000) + 1);
++        let right = format!("{phase} · {sky}");
++        let ch = 22.0f32;
++        let cy = y + (h - ch) / 2.0;
++        for (left, text, dot) in [(true, day, None), (false, right, Some(if thunder { 0xf2c46d } else if rain { 0x7fb2e5 } else { 0x9cc59a }))] {
++            let size = 10.5;
++            let tw = ui.measure(Face::Medium, size, &text);
++            let dw = if dot.is_some() { 12.0 } else { 0.0 };
++            let cw = tw + dw + 24.0;
++            let cx = if left { x - GAP - cw } else { x + w + GAP };
++            ui.rounded(cx, cy, cw, ch, ch / 2.0, col(INK, 0.62 * ga));
++            ui.border(cx, cy, cw, ch, ch / 2.0, col(0xffffff, 0.11));
++            if let Some(d) = dot {
++                ui.rounded(cx + 12.0, cy + ch / 2.0 - 2.5, 5.0, 5.0, 2.5, col(d, 1.0));
++            }
++            ui.text(Face::Medium, size, cx + 12.0 + dw, cy + (ch - size * 1.45) / 2.0, col(CREAM, 0.85), &text);
++        }
+         ui.finish();
+     }
+ 
+-- 
+2.56.1
+

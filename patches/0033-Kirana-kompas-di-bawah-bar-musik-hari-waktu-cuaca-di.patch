@@ -1,0 +1,197 @@
+From d32e556eb5180760419cedf3a889d47324df212b Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:26:04 +0700
+Subject: [PATCH 2/2] Kirana: kompas di bawah bar musik (hari, waktu & cuaca di
+ sampingnya, lirik di bawahnya), editor HUD pilih banyak dan ubah ukuran dari
+ sudut, widget FPS/ping/CPS/kombo/server/koordinat PvP dihapus
+
+---
+ crates/horizon-client/src/game.rs             |  3 +++
+ .../horizon-client/src/game/entities/pvp.rs   |  2 +-
+ .../src/game/interface/kirana_hud.rs          | 25 +++++++++++++++++--
+ .../src/game/interface/kirana_music.rs        | 19 ++++++--------
+ .../src/game/interface/kirana_settings.rs     |  8 +-----
+ 5 files changed, 36 insertions(+), 21 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index fbd200d..0b7c89c 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -5644,6 +5644,9 @@ impl Game<'_> {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+                 self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
+             }
++            if matches!(self.screen, Screen::Playing | Screen::Chat) {
++                self.draw_kirana_karakter(batch);
++            }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
+index 272dc9b..e34e75c 100644
+--- a/crates/horizon-client/src/game/entities/pvp.rs
++++ b/crates/horizon-client/src/game/entities/pvp.rs
+@@ -657,7 +657,7 @@ impl Game<'_> {
+         // The editor shows a widget with nothing to show yet by its name.
+         let editing = self.hud_editing();
+         for (id, on, corner, lines, size) in widgets {
+-            if !on || (horizon_client::level_loading::kirana_mode() && !editing && matches!(id, W::Coords | W::Fps | W::Ping | W::Cps)) {
++            if !on || (horizon_client::level_loading::kirana_mode() && matches!(id, W::Coords | W::Fps | W::Ping | W::Cps | W::Combo | W::Server)) {
+                 continue;
+             }
+             let stand_in;
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index f4e13fa..4c59098 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -42,6 +42,9 @@ pub(super) const LIRIK: &str = "kirana:lirik";
+ pub(super) const KOMPAS: &str = "kirana:kompas";
+ pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
++/// The player's model at the far left, bottom (`draw_kirana_karakter`), in GUI pixels.
++const KARAKTER_W: f32 = 46.0;
++const KARAKTER_H: f32 = 92.0;
+ 
+ /// Where a layer stands in when it has nothing to show (the editor's frame): vanilla's place
+ /// and a typical size, `[x, y, w, h]` in GUI pixels.
+@@ -66,7 +69,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         LIRIK => {
+             let r = super::kirana_music::default_rect((w, h));
+             let k = r[2] / 300.0;
+-            [r[0], r[1] + 54.0 * k, r[2], 30.0 * k]
++            [r[0], r[1] + 92.0 * k, r[2], 30.0 * k]
+         }
+         JAM => {
+             let r = super::kirana_music::default_rect((w, h));
+@@ -81,7 +84,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         KOMPAS => {
+             let r = super::kirana_music::default_rect((w, h));
+             let k = r[2] / 300.0;
+-            [r[0] - 90.0 * k, r[1] + 54.0 * k + 38.0 * k, r[2] + 180.0 * k, 30.0 * k]
++            [r[0] - 90.0 * k, r[1] + 54.0 * k, r[2] + 180.0 * k, 30.0 * k]
+         }
+         SISTEM => [6.0, 6.0, 150.0, 64.0],
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+@@ -506,6 +509,24 @@ impl Game<'_> {
+         ui.finish();
+     }
+ 
++    /// The player's own model standing at the far left, at the bottom of the screen (the same
++    /// preview the inventory draws). `kirana.txt` `karakter:false` turns it off. While it is on,
++    /// vanilla's chat steps right to clear it, unless the player placed the chat somewhere.
++    pub(super) fn draw_kirana_karakter(&mut self, batch: &mut HudBatch) {
++        let on = horizon_client::level_loading::kirana_mode() && feature_on("karakter");
++        let nudge = if on { KARAKTER_W + 6.0 } else { 0.0 };
++        if self.kirana_hud.get("minecraft:chat") == Place::default() {
++            self.kirana_hud.set_offset("minecraft:chat", [nudge, 0.0]);
++        }
++        if !on {
++            return;
++        }
++        let (gw, gh) = (batch.width, batch.height);
++        let (x0, y1) = (4.0, gh - 4.0);
++        let _ = gw;
++        self.draw_player_preview(batch, x0, y1 - KARAKTER_H, x0 + KARAKTER_W, y1, KARAKTER_H * 0.44, 0.0625);
++    }
++
+     /// M opens / closes the big map, − and = zoom it (the small one too): Kirana's minimap.
+     pub(super) fn kirana_map_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
+         use winit::keyboard::KeyCode;
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index ef5c4da..0862b74 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -26,6 +26,8 @@ const CHIP_H: f32 = 30.0;
+ const CLOCK_W: f32 = 64.0;
+ const STAT_W: f32 = 124.0;
+ const GAP: f32 = 8.0;
++/// The compass between the bar and the lyric.
++const KOMPAS_H: f32 = 30.0;
+ const CARD_W: f32 = 380.0;
+ const CARD_H: f32 = 214.0;
+ const CARD_H_STAT: f32 = 270.0;
+@@ -538,7 +540,7 @@ fn line_progress(lines: &[(f64, String)], i: usize, now: f64) -> f32 {
+ /// The widget's place before the player moves it: top middle, in GUI px (the editor's frame).
+ pub(super) fn default_rect((w, h): (f32, f32)) -> [f32; 4] {
+     let k = (w / 1040.0).max(0.25).min(h / 700.0 * 1.0 + 1.0);
+-    let (bw, bh) = (PILL_W * k, (PILL_H + GAP + LYR1) * k);
++    let (bw, bh) = (PILL_W * k, (PILL_H + GAP + KOMPAS_H + GAP + LYR1) * k);
+     [((w - bw) / 2.0).round(), 20.0 * k, bw, bh]
+ }
+ 
+@@ -557,20 +559,15 @@ impl Game<'_> {
+         self.kirana_layer(STAT, batch, |g, b| g.draw_kirana_music(b, Part::Stat));
+     }
+ 
+-    /// Where the compass starts (dp): right under the music row, so under the lyric when one
+-    /// shows and straight under the bar when the lyrics are off (or nothing plays), and up at
+-    /// the top when the music is off. Follows the card as it opens.
++    /// Where the compass starts (dp): right under the music bar (the lyric sits under the
++    /// compass), at the top when the music is off. Follows the card as it opens.
+     fn kompas_top(&self) -> f32 {
+         let m = &self.kirana_music;
+         let editing = self.hud_editing();
+         let mut y = 18.0;
+         if m.on || editing {
+-            let lyric = m.lyrics && (editing || m.song().and_then(|s| s.lyrics).is_some_and(|l| !l.is_empty()));
+             let card = if m.tab == 1 { CARD_H_STAT } else { CARD_H } - PILL_H;
+             y += PILL_H + card * m.open_value() + GAP;
+-            if lyric {
+-                y += (if m.lines == 3 { LYR3 } else { LYR1 }) + GAP;
+-            }
+         }
+         y
+     }
+@@ -587,7 +584,7 @@ impl Game<'_> {
+         let accent = 0xe8708f;
+         let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
+         let ga = super::kirana_hud::glass_alpha();
+-        let (w, h) = (PILL_W, 30.0f32);
++        let (w, h) = (PILL_W, KOMPAS_H);
+         let (x, y) = (((ui.w - w) / 2.0).round(), top);
+         ui.rounded(x, y, w, h, h / 2.0, col(INK, 0.74 * ga));
+         ui.rounded(x, y, w, h / 2.0, h / 2.0, col(0xffffff, 0.04));
+@@ -933,13 +930,13 @@ impl Game<'_> {
+                 // the lyric under the bar when it is one with it
+                 if !matches!(part, Part::Both) {
+                 } else if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
+-                    let ly = py + ch + GAP;
++                    let ly = py + ch + GAP + KOMPAS_H + GAP;
+                     lyric_card(&mut ui, &mut self.kirana_music.line, &lines, now, cx, ly, cw, three, accent, ga);
+                 }
+             }
+             Part::Lyric => {
+                 if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
+-                    let ly = py + PILL_H + GAP;
++                    let ly = py + PILL_H + GAP + KOMPAS_H + GAP;
+                     lyric_card(&mut ui, &mut self.kirana_music.line, &lines, now, px, ly, PILL_W, three, accent, ga);
+                 }
+             }
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index ac519d7..b66b527 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -361,19 +361,13 @@ const HUD_ROWS: &[Row] = &[
+     Row { section: None, key: "hud:minecraft:crosshair", label: "Crosshair", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+     Row { section: None, key: "hud:minecraft:tab_list", label: "Daftar pemain", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+     Row { section: None, key: "hud:kirana:musik", label: "Musik & lirik", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    pvp_toggle!(Some("WIDGET TAMBAHAN"), "hud_fps", "FPS", "frame per detik"),
+-    pvp_toggle!(None, "hud_coords", "Koordinat", "posisi & arah hadap"),
+-    pvp_toggle!(None, "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
+-    pvp_toggle!(None, "hud_cps", "Klik per detik", ""),
++    pvp_toggle!(Some("WIDGET TAMBAHAN"), "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
+     pvp_toggle!(None, "hud_clock", "Jam", "waktu di komputer"),
+-    pvp_toggle!(None, "hud_ping", "Ping", "di server"),
+     pvp_toggle!(None, "hud_armour", "Armor", "zirah & ketahanannya"),
+     pvp_toggle!(None, "hud_effects", "Efek aktif", "dengan sisa waktunya"),
+     pvp_toggle!(None, "hud_held", "Jumlah barang dipegang", ""),
+     pvp_toggle!(None, "hud_speed", "Kecepatan", "blok per detik"),
+     pvp_toggle!(None, "hud_reach", "Jangkauan pukulan", ""),
+-    pvp_toggle!(None, "hud_combo", "Kombo", ""),
+-    pvp_toggle!(None, "hud_server", "Alamat server", ""),
+     pvp_toggle!(Some("GAYA WIDGET"), "hud_background", "Kotak di belakang widget", ""),
+     pvp_toggle!(None, "hud_shadow", "Bayangan teks", ""),
+ ];
+-- 
+2.56.1
+
