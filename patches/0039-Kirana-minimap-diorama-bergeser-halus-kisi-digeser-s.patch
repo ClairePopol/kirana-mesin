@@ -1,0 +1,88 @@
+From a68fc5b789509b32428b723312e34e7f7a7885f7 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:44:09 +0700
+Subject: [PATCH] Kirana: minimap diorama bergeser halus (kisi digeser sebesar
+ pecahan posisi pemain, disusun ulang tiap 40 ms dan tiap seperlima sel)
+
+---
+ crates/horizon-client-render/src/minimap.rs      | 16 ++++++++++++----
+ .../src/game/interface/kirana_settings.rs        | 11 ++++++++++-
+ 2 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 83dbacd..bceada3 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -249,9 +249,9 @@ pub struct View {
+ impl View {
+     /// Whether the image for `self` would look different from `other`'s.
+     fn differs(&self, other: &View) -> bool {
+-        // the diorama is redrawn when the view has moved a cell or two (the small map two), the flat map
++        // the diorama is redrawn when the view has moved a fifth of a cell (the image slides by the part of a block), the flat map
+         // when it has moved a quarter pixel
+-        let step = if self.diorama { diorama_scale(self.blocks_per_pixel.max(0.1)).0 as f32 * if self.round { 2.0 } else { 1.0 } } else { self.blocks_per_pixel / 4.0 };
++        let step = if self.diorama { diorama_scale(self.blocks_per_pixel.max(0.1)).0 as f32 * 0.2 } else { self.blocks_per_pixel / 4.0 };
+         let moved = ((self.x - other.x).abs().max((self.z - other.z).abs()) as f32) >= step;
+         let turned = self.rotate && (self.yaw - other.yaw).abs() >= 0.5;
+         moved
+@@ -654,7 +654,7 @@ const DIORAMA_BACK: [u8; 4] = [16, 14, 24, 215];
+ /// The diorama is redrawn at most this often: it is the heaviest image to compose (the big map when it is
+ /// dragged, the small one always on the screen).
+ const DIORAMA_EVERY: Duration = Duration::from_millis(70);
+-const DIORAMA_EVERY_SMALL: Duration = Duration::from_millis(150);
++const DIORAMA_EVERY_SMALL: Duration = Duration::from_millis(40);
+ 
+ /// `rgba` with its colour times `f`.
+ fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
+@@ -802,7 +802,15 @@ impl Minimap {
+         for px in self.image.chunks_exact_mut(4) {
+             px.copy_from_slice(&DIORAMA_BACK);
+         }
+-        let project = |a: f32, b: f32, h: f32| (half + (a - b) * s, half - (a + b) * s * 0.5 - (h - f32::from(ground)) * hs);
++        // the cell at the centre is the block the view stands over, whose middle is up to half a block from the
++        // view itself: the whole grid is drawn that far over, so the map slides with the player instead of
++        // jumping a block at a time
++        let (w0x, w0z) = (view.x.floor() + 0.5 - view.x, view.z.floor() + 0.5 - view.z);
++        let (a0, b0) = (((w0x * r[0] + w0z * r[1]) / f64::from(cell)) as f32, ((w0x * f[0] + w0z * f[1]) / f64::from(cell)) as f32);
++        let project = |a: f32, b: f32, h: f32| {
++            let (a, b) = (a + a0, b + b0);
++            (half + (a - b) * s, half - (a + b) * s * 0.5 - (h - f32::from(ground)) * hs)
++        };
+         let height_of = |a: i32, b: i32| if a.abs() > n || b.abs() > n { None } else { grid[at(a, b)].map(|c| c.h) };
+         for sum in (-2 * n..=2 * n).rev() {
+             for a in (sum - n).max(-n)..=(sum + n).min(n) {
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index b66b527..7963cf2 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -167,10 +167,18 @@ const ROWS: &[Row] = &[
+         section: Some("PERFORMA"),
+         key: "maxFps",
+         label: "Batas FPS",
+-        hint: "140 = mulus, hemat ±60% daya GPU",
++        hint: "140 = mulus, hemat ±60% daya GPU; 260 = tanpa batas",
+         default: "260",
+         control: Control::Int { min: 10, max: 260, step: 10, show: |n| if n >= 260 { "tanpa batas".into() } else { format!("{n} FPS") } },
+     },
++    Row {
++        section: None,
++        key: "kirana:fpsauto",
++        label: "Saat Batas FPS = tanpa batas",
++        hint: "ikut refresh layar hemat GPU, panas turun; sungguh tanpa batas = GPU penuh",
++        default: "true",
++        control: Control::Choice(&[("true", "Ikut refresh layar"), ("false", "Tanpa batas sungguhan")]),
++    },
+     Row { section: None, key: "enableVsync", label: "VSync", hint: "anti gambar sobek, FPS terkunci", default: "false", control: Control::Toggle },
+     Row { section: None, key: "inactivityFpsLimit", label: "Hemat saat tidak aktif", hint: "AFK = 30 FPS setelah 1 menit diam", default: "afk", control: Control::Choice(&[("minimized", "Saat diminimalkan"), ("afk", "Saat AFK")]) },
+     Row {
+@@ -490,6 +498,7 @@ const ESSENTIAL: &[&str] = &[
+     "fov",
+     "guiScale",
+     "maxFps",
++    "kirana:fpsauto",
+     "enableVsync",
+ ];
+ 
+-- 
+2.56.1
+
