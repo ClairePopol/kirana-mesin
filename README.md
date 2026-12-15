@@ -7,7 +7,7 @@ atas commit upstream `239cc6ff` (2026-12-15, lihat `BASE`), di bawah lisensi yan
 `LICENSE`). Launcher Kirana sendiri adalah program lain dan bukan bagian dari repo ini.
 
 This is the source of Kirana's changes to its game engine, a modified build of Horizon
-(LGPL-3.0-or-later): the patches in `patches/` apply on top of upstream commit `e42f66f`.
+(LGPL-3.0-or-later): the patches in `patches/` apply on top of upstream commit `239cc6ff` (see `BASE`).
 
 ## Build
 
