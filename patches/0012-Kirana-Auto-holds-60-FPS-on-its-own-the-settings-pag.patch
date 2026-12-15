@@ -1,7 +1,7 @@
-From d2eac1d761ebfee2205457392a2bc5d303592a80 Mon Sep 17 00:00:00 2001
+From 152ffd11a6089071685299daf7f0a2bfd44bcc22 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 17:38:06 +0700
-Subject: [PATCH 12/14] Kirana: Auto holds 60 FPS on its own; the settings page
+Subject: [PATCH 12/44] Kirana: Auto holds 60 FPS on its own; the settings page
  has a simple view (the settings most players change) and every setting one
  click away (kirana.txt settingsAll), shared with the launcher
 
@@ -11,12 +11,12 @@ Subject: [PATCH 12/14] Kirana: Auto holds 60 FPS on its own; the settings page
  2 files changed, 61 insertions(+), 15 deletions(-)
 
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 02f97f3..d30cbfa 100644
+index 2b669a40..9428d181 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -11355,10 +11355,11 @@ impl Game<'_> {
+@@ -11161,10 +11161,11 @@ impl Game<'_> {
                                      r,
-                                     (ms(cpu), ms(elapsed)),
+                                     (ms(cpu), ms(presented)),
                                  );
 -                                // Kirana: Auto far detail judges the frame's work, not its waits.
 +                                // Kirana: Auto far detail judges the frame's work, not its waits, and
@@ -27,9 +27,9 @@ index 02f97f3..d30cbfa 100644
 +                                    lod.kirana_auto_observe(work, 60);
                                  }
                              }
-                             self.frame_stats.record_cpu(ms(cpu));
+                             // The frame's CPU, phase and block-entity series align with its
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index 904f328..a6008f0 100644
+index 904f3283..a6008f0d 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -82,15 +82,7 @@ const ON_OFF_AUTO: &[(&str, &str)] = &[("auto", "Auto"), ("true", "Nyala"), ("fa

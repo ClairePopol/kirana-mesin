@@ -1,8 +1,8 @@
-From 1ce86adf8a715d6ee7b4e4a5ebe1407b3b80b05e Mon Sep 17 00:00:00 2001
+From e3d4d7fe995e4713ef0ac952c4416ea7f943a5df Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 18:06:14 +0700
-Subject: [PATCH] Kirana: minimap mode Diorama (daratan sebagai maket bersudut,
- N berganti dengan peta datar)
+Subject: [PATCH 29/44] Kirana: minimap mode Diorama (daratan sebagai maket
+ bersudut, N berganti dengan peta datar)
 
 ---
  crates/horizon-client-render/src/minimap.rs   | 246 +++++++++++++++++-
@@ -11,7 +11,7 @@ Subject: [PATCH] Kirana: minimap mode Diorama (daratan sebagai maket bersudut,
  3 files changed, 248 insertions(+), 13 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index b76b11e..ff4b18a 100644
+index 597b37a2..16872f30 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -15,7 +15,9 @@ use crate::{
@@ -233,7 +233,7 @@ index b76b11e..ff4b18a 100644
  /// Chunk offsets at Chebyshev distance `ring`.
  fn ring_offsets(ring: i32) -> impl Iterator<Item = (i32, i32)> {
      (-ring..=ring).flat_map(move |dz| {
-@@ -644,27 +812,28 @@ mod tests {
+@@ -646,27 +814,28 @@ mod tests {
              rotate: false,
              blocks_per_pixel: 1.0,
              round: false,
@@ -266,7 +266,7 @@ index b76b11e..ff4b18a 100644
          // A small move recomposes only once it is visible.
          view.x += 0.1;
          assert!(!map.compose(view));
-@@ -683,3 +852,68 @@ mod tests {
+@@ -685,3 +854,68 @@ mod tests {
          assert_eq!(seen.len(), 49);
      }
  }
@@ -336,10 +336,10 @@ index b76b11e..ff4b18a 100644
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 8f7b25d..1b9cc39 100644
+index f773af34..42c99b46 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -127,6 +127,7 @@ impl Game<'_> {
+@@ -125,6 +125,7 @@ impl Game<'_> {
              rotate: m.rotate,
              blocks_per_pixel: m.blocks_per_pixel,
              round: m.round,
@@ -347,7 +347,7 @@ index 8f7b25d..1b9cc39 100644
          };
          Some((m.corner, m.size, view))
      }
-@@ -175,7 +176,7 @@ impl Game<'_> {
+@@ -173,7 +174,7 @@ impl Game<'_> {
              Layer::Surface
          };
          // The chunks the image can reach (its corners when it turns).
@@ -356,7 +356,7 @@ index 8f7b25d..1b9cc39 100644
          let radius = ((reach / 16.0).ceil() as i32 + 1).min(self.settings.render_distance.max(2));
          self.extras.minimap.update(
              &self.world,
-@@ -260,11 +261,8 @@ impl Game<'_> {
+@@ -258,11 +259,8 @@ impl Game<'_> {
              && !self.extras.minimap.image.is_empty()
              && let Some(image) = atlas.sprites.get(MINIMAP_SPRITE).copied()
          {
@@ -371,7 +371,7 @@ index 8f7b25d..1b9cc39 100644
                  corner: map_corner,
                  size: map_size,
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 180b20d..f27beec 100644
+index 180b20d9..f27beecb 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -103,10 +103,12 @@ pub(super) fn set_glass_alpha(v: f32) {

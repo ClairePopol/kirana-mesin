@@ -1,24 +1,24 @@
-From 117792c2c275f6df627006857367d103fe049b1b Mon Sep 17 00:00:00 2001
+From 56c173f8c28bd85fa01c7acb93ade8ec3a7bcf94 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 10:37:29 +0700
-Subject: [PATCH 05/14] Kirana: no title menu (closes to the launcher instead),
+Subject: [PATCH 05/44] Kirana: no title menu (closes to the launcher instead),
  Kirana loading screen for every loading view, Kirana menu look (palette +
  Plus Jakarta Sans/JetBrains Mono, OFL) and Kirana-styled vanilla widgets
 
 ---
- .../src/level_loading.rs                      | 145 +++++++++++++++++-
- crates/horizon-client-render/src/ui.rs        |  79 ++++++++++
+ .../src/level_loading.rs                      | 155 +++++++++++++++++-
+ crates/horizon-client-render/src/ui.rs        |  79 +++++++++
  .../src/game/runtime/loading_screen.rs        |   4 +
  .../src/game/runtime/window_handler.rs        |   4 +
- crates/horizon-client/src/title.rs            |  18 +++
+ crates/horizon-client/src/title.rs            |  18 ++
  crates/horizon-client/src/title/draw.rs       |   8 +
  .../fonts/JetBrainsMono-Medium.ttf            | Bin 0 -> 173444 bytes
  .../horizon-game/fonts/OFL-JetBrainsMono.txt  |  93 +++++++++++
  .../fonts/OFL-PlusJakartaSans.txt             |  93 +++++++++++
  .../fonts/PlusJakartaSans-Bold.ttf            | Bin 0 -> 96500 bytes
  .../fonts/PlusJakartaSans-Regular.ttf         | Bin 0 -> 96572 bytes
- crates/horizon-game/src/look.rs               |  61 ++++++++
- 12 files changed, 501 insertions(+), 4 deletions(-)
+ crates/horizon-game/src/look.rs               |  63 +++++++
+ 12 files changed, 508 insertions(+), 9 deletions(-)
  create mode 100644 crates/horizon-game/fonts/JetBrainsMono-Medium.ttf
  create mode 100644 crates/horizon-game/fonts/OFL-JetBrainsMono.txt
  create mode 100644 crates/horizon-game/fonts/OFL-PlusJakartaSans.txt
@@ -26,7 +26,7 @@ Subject: [PATCH 05/14] Kirana: no title menu (closes to the launcher instead),
  create mode 100644 crates/horizon-game/fonts/PlusJakartaSans-Regular.ttf
 
 diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
-index 0ad9318..9c72b85 100644
+index cae9b946..0f33da95 100644
 --- a/crates/horizon-client-render/src/level_loading.rs
 +++ b/crates/horizon-client-render/src/level_loading.rs
 @@ -405,6 +405,10 @@ pub fn draw(
@@ -60,26 +60,36 @@ index 0ad9318..9c72b85 100644
      let (x_center, y_center) = ((batch.width as i32) / 2, (batch.height as i32) / 2);
      let text_top = y_center - 50;
      let text = Text::literal(line);
-@@ -744,10 +754,14 @@ pub fn draw_connecting(
+@@ -744,15 +754,19 @@ pub fn draw_connecting(
      cancel: bool,
  ) {
      let (w, h) = (batch.width, batch.height);
 -    crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
--    let tw = atlas.font.width_text(status);
--    let (x, y) = (((w - tw) / 2.0).trunc(), (h / 2.0).trunc() - 50.0);
--    batch.text_styled(atlas, status, x, y, u32::MAX, true);
+-    centered_line(
+-        batch,
+-        atlas,
+-        status,
+-        (w as i32) / 2,
+-        (h as i32) / 2 - 50,
+-        u32::MAX,
+-    );
 +    if kirana_mode() {
 +        draw_kirana(batch, atlas, &status.plain(), None);
 +    } else {
 +        crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
-+        let tw = atlas.font.width_text(status);
-+        let (x, y) = (((w - tw) / 2.0).trunc(), (h / 2.0).trunc() - 50.0);
-+        batch.text_styled(atlas, status, x, y, u32::MAX, true);
++        centered_line(
++            batch,
++            atlas,
++            status,
++            (w as i32) / 2,
++            (h as i32) / 2 - 50,
++            u32::MAX,
++        );
 +    }
      if cancel {
          let (x, y) = connect_cancel(w, h);
          let hover = crate::ui::hovered(cursor, x, y, 200.0, 20.0);
-@@ -1088,3 +1102,126 @@ mod tracker_tests {
+@@ -1113,3 +1127,126 @@ mod tracker_tests {
          assert_eq!(reason_for_respawn(true, nether, overworld), Reason::Other);
      }
  }
@@ -207,7 +217,7 @@ index 0ad9318..9c72b85 100644
 +    batch.text_styled(atlas, &text, ((w - tw) / 2.0).round(), y + 7.0, kc(CREAM, 0x99), false);
 +}
 diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
-index 575cdb6..c000215 100644
+index 8c114765..d29f84f7 100644
 --- a/crates/horizon-client-render/src/ui.rs
 +++ b/crates/horizon-client-render/src/ui.rs
 @@ -220,6 +220,9 @@ pub fn nine_slice(
@@ -230,8 +240,8 @@ index 575cdb6..c000215 100644
      if let Some(r) = atlas.sprites.get(sprite) {
          match crate::hud::sprite_modifiers::draws(atlas, sprite, *r, [x, y, w, h], color) {
              Some(draws) => {
-@@ -3161,3 +3167,76 @@ mod tests {
-         assert!(corners.contains(&([80.0, 40.0], [2.5, 1.25])));
+@@ -3699,3 +3705,76 @@ mod tests {
+         );
      }
  }
 +
@@ -308,10 +318,10 @@ index 575cdb6..c000215 100644
 +    true
 +}
 diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
-index 980b5b9..3d136bb 100644
+index 23491cb9..e7f6b3a0 100644
 --- a/crates/horizon-client/src/game/runtime/loading_screen.rs
 +++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
-@@ -257,6 +257,10 @@ impl Loading {
+@@ -271,6 +271,10 @@ impl Loading {
          self.ui_at = Some(Instant::now());
      }
      pub(super) fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -323,10 +333,10 @@ index 980b5b9..3d136bb 100644
          // one that ended loading.
          if self.error.is_some() {
 diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
-index 3c70ca2..89a2bb5 100644
+index dd4fd3ed..fced1811 100644
 --- a/crates/horizon-client/src/game/runtime/window_handler.rs
 +++ b/crates/horizon-client/src/game/runtime/window_handler.rs
-@@ -734,6 +734,10 @@ impl ApplicationHandler for Game<'_> {
+@@ -762,6 +762,10 @@ impl ApplicationHandler for Game<'_> {
          }
      }
      fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -338,10 +348,10 @@ index 3c70ca2..89a2bb5 100644
      }
      /// The application is ending. On macOS, Quit (Cmd+Q) ends it through
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index e2f91b8..beb17ad 100644
+index 0dbda031..a567de4f 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
-@@ -879,11 +879,26 @@ pub fn apply_fetched_account_properties() {
+@@ -955,11 +955,26 @@ pub fn apply_fetched_account_properties() {
      crate::social::set_chat_friends_only(status.properties.chat_friends_only);
  }
  
@@ -368,7 +378,7 @@ index e2f91b8..beb17ad 100644
          if matches!(mode, Mode::Main) {
              self.request_folder = None;
          }
-@@ -2506,6 +2521,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2844,6 +2859,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
      /// The action and whether to play `AbstractWidget.playButtonClickSound`.
      /// Navigation buttons can return `Action::None` while still sounding.
      pub fn click(&mut self, x: f32, y: f32, size: (f32, f32)) -> (Action, bool) {
@@ -379,7 +389,7 @@ index e2f91b8..beb17ad 100644
          // The game rules take the press in `press_rules`, which has the atlas.
          if self.rules.get_mut().is_some()
 diff --git a/crates/horizon-client/src/title/draw.rs b/crates/horizon-client/src/title/draw.rs
-index f884c85..7066107 100644
+index 542979f6..2efb4456 100644
 --- a/crates/horizon-client/src/title/draw.rs
 +++ b/crates/horizon-client/src/title/draw.rs
 @@ -124,6 +124,14 @@ impl Title {
@@ -2341,7 +2351,7 @@ HcmV?d00001
 
 diff --git a/crates/horizon-game/fonts/OFL-JetBrainsMono.txt b/crates/horizon-game/fonts/OFL-JetBrainsMono.txt
 new file mode 100644
-index 0000000..5ceee00
+index 00000000..5ceee002
 --- /dev/null
 +++ b/crates/horizon-game/fonts/OFL-JetBrainsMono.txt
 @@ -0,0 +1,93 @@
@@ -2440,7 +2450,7 @@ index 0000000..5ceee00
 +OTHER DEALINGS IN THE FONT SOFTWARE.
 diff --git a/crates/horizon-game/fonts/OFL-PlusJakartaSans.txt b/crates/horizon-game/fonts/OFL-PlusJakartaSans.txt
 new file mode 100644
-index 0000000..ea69b0c
+index 00000000..ea69b0ca
 --- /dev/null
 +++ b/crates/horizon-game/fonts/OFL-PlusJakartaSans.txt
 @@ -0,0 +1,93 @@
@@ -4657,7 +4667,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/crates/horizon-game/src/look.rs b/crates/horizon-game/src/look.rs
-index 13e578f..700a450 100644
+index d8c3509f..ee533076 100644
 --- a/crates/horizon-game/src/look.rs
 +++ b/crates/horizon-game/src/look.rs
 @@ -16,6 +16,9 @@ pub(crate) fn give_menus() {
@@ -4670,8 +4680,8 @@ index 13e578f..700a450 100644
      let (blocks, dark) = (theme::BLOCKS_DARK, theme::DARK);
      horizon_client::menu_style::install(MenuStyle {
          settings: SettingsColours {
-@@ -64,3 +67,61 @@ pub(crate) fn give_menus() {
-         surfaces: Surfaces::Flat,
+@@ -68,3 +71,63 @@ pub(crate) fn give_menus() {
+         },
      });
  }
 +
@@ -4692,6 +4702,8 @@ index 13e578f..700a450 100644
 +    static BOLD: &[u8] = include_bytes!("../fonts/PlusJakartaSans-Bold.ttf");
 +    static MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono-Medium.ttf");
 +    horizon_client::menu_style::install(MenuStyle {
++        // the design system's ease-out for selection and tab movement, as Horizon's look
++        motion: horizon_client::menu_style::NEUTRAL.motion,
 +        settings: SettingsColours {
 +            page: INK,
 +            ink: CREAM,

@@ -1,0 +1,541 @@
+From 383d4c5c3eabb88f065f49b97a789467fd67a48e Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:00:29 +0700
+Subject: [PATCH 42/44] Kirana: asisten di dalam game (chat diawali ! atau
+ tahan V untuk bicara, jawaban di chat dan dibacakan Piper, alat cari chest
+ dan kontrol musik)
+
+---
+ crates/horizon-client/src/game.rs             |   2 +
+ .../horizon-client/src/game/interface/chat.rs |   7 +
+ .../src/game/interface/kirana_assistant.rs    | 427 ++++++++++++++++++
+ .../src/game/interface/kirana_chests.rs       |   2 +
+ .../src/game/interface/kirana_music.rs        |  27 ++
+ 5 files changed, 465 insertions(+)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_assistant.rs
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index c85e3693..06274082 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1078,6 +1078,7 @@ struct Game<'a> {
+     /// Kirana's HUD layout (`kirana_hud`) and music widget (`kirana_music`).
+     kirana_hud: kirana_hud::KiranaHud,
+     kirana_chests: kirana_chests::Chests,
++    kirana_assistant: kirana_assistant::Assistant,
+     kirana_music: kirana_music::KiranaMusic,
+     /// Kirana's friends drawer (`kirana_teman`).
+     kirana_teman: kirana_teman::KiranaTeman,
+@@ -11483,6 +11484,7 @@ impl<'a> Game<'a> {
+             kirana_hub: Default::default(),
+             kirana_hud: Default::default(),
+             kirana_chests: Default::default(),
++            kirana_assistant: Default::default(),
+             kirana_music: Default::default(),
+             kirana_teman: Default::default(),
+             lod_source_attempted: false,
+diff --git a/crates/horizon-client/src/game/interface/chat.rs b/crates/horizon-client/src/game/interface/chat.rs
+index 6f3d973c..66e64619 100644
+--- a/crates/horizon-client/src/game/interface/chat.rs
++++ b/crates/horizon-client/src/game/interface/chat.rs
+@@ -1479,6 +1479,13 @@ impl Game<'_> {
+             return;
+         }
+         self.ui.chat.add_recent(&message);
++        // Kirana: a line that starts with ! is a question for the assistant, not chat
++        if horizon_client::level_loading::kirana_mode()
++            && let Some(question) = message.strip_prefix('!')
++        {
++            self.assistant_ask(question);
++            return;
++        }
+         if let Some(args) =
+             horizon_profiler_args(&message, self.remote.as_ref().map(|r| &r.chat_tree))
+         {
+diff --git a/crates/horizon-client/src/game/interface/kirana_assistant.rs b/crates/horizon-client/src/game/interface/kirana_assistant.rs
+new file mode 100644
+index 00000000..4137dfcb
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_assistant.rs
+@@ -0,0 +1,427 @@
++//! Kirana's assistant. A chat line that starts with `!` is not sent to the world: it goes, with a
++//! short account of the game (where the player stands, the time, what they carry), to the assistant on
++//! Kirana's server, and the answer comes back as chat lines. It may also ask the game to do something
++//! (find a chest, control the music), which this runs. Needs the launcher's login
++//! (`~/.config/kirana/sosial.json`); for now the server answers admin accounts only.
++use super::Game;
++use horizon_client::text::Text;
++use serde_json::{Value, json};
++use std::io::{Read, Write};
++use std::process::{Child, Command, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, mpsc};
++use std::time::{Duration, Instant};
++
++const SERVER: &str = "https://kirana-sosial.ajahclaire.workers.dev/v1/asisten";
++const KEEP_TURNS: usize = 6;
++
++struct Reply {
++    /// What was heard, for a spoken question.
++    heard: Option<String>,
++    text: String,
++    actions: Vec<(String, Value)>,
++    used: Option<(i64, i64)>,
++}
++
++#[derive(Default)]
++pub(super) struct Assistant {
++    pending: Option<(String, mpsc::Receiver<Result<Reply, String>>)>,
++    /// The microphone while the key is held: the recorder, and the sound it has made so far.
++    recording: Option<(Child, Arc<Mutex<Vec<u8>>>, Instant)>,
++    /// The answer is being spoken.
++    speaking: Arc<AtomicBool>,
++    /// The question was spoken: the answer is spoken back.
++    voice_turn: bool,
++    /// The assistant's voice is not installed (said once).
++    told_no_voice: bool,
++    /// The last questions and answers, so a follow-up ("and the other one?") makes sense.
++    history: Vec<(String, String)>,
++}
++
++fn token() -> Option<String> {
++    let home = std::env::var_os("HOME")?;
++    let text = std::fs::read_to_string(std::path::Path::new(&home).join(".config/kirana/sosial.json")).ok()?;
++    serde_json::from_str::<Value>(&text).ok()?.get("token")?.as_str().map(str::to_owned)
++}
++
++fn ask_server(token: String, body: Value) -> Result<Reply, String> {
++    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(40)).build();
++    let response = agent
++        .post(SERVER)
++        .set("Authorization", &format!("Bearer {token}"))
++        .set("User-Agent", "kirana-game/1")
++        .set("Content-Type", "application/json")
++        .send_string(&body.to_string())
++        .map_err(|e| match e {
++            ureq::Error::Status(403, _) => "asisten belum dibuka untuk akunmu".to_owned(),
++            ureq::Error::Status(401, _) => "login Kirana habis, masuk lagi di launcher".to_owned(),
++            ureq::Error::Status(429, _) => "jatah pertanyaan hari ini habis".to_owned(),
++            ureq::Error::Status(code, r) => {
++                let said = r.into_string().unwrap_or_default();
++                let why = serde_json::from_str::<Value>(&said).ok().and_then(|v| v.get("error")?.as_str().map(str::to_owned)).unwrap_or_default();
++                format!("server menjawab {code} {why}")
++            }
++            ureq::Error::Transport(t) => format!("server tidak terjangkau ({t})"),
++        })?;
++    let v: Value = serde_json::from_str(&response.into_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
++    Ok(Reply {
++        heard: v.get("transkrip").and_then(Value::as_str).map(str::to_owned),
++        text: v.get("jawaban").and_then(Value::as_str).unwrap_or_default().trim().to_owned(),
++        actions: v
++            .get("aksi")
++            .and_then(Value::as_array)
++            .map(|a| a.iter().filter_map(|x| Some((x.get("nama")?.as_str()?.to_owned(), x.get("args").cloned().unwrap_or(Value::Null)))).collect())
++            .unwrap_or_default(),
++        used: v.get("terpakai").and_then(Value::as_i64).zip(v.get("batas").and_then(Value::as_i64)),
++    })
++}
++
++
++/// The key held to talk.
++const TALK_KEY: winit::keyboard::KeyCode = winit::keyboard::KeyCode::KeyV;
++/// The sound recorded is cut at this many seconds (the server takes about 45).
++const TALK_MAX_SECS: usize = 30;
++const RATE: usize = 16_000;
++
++fn base64(bytes: &[u8]) -> String {
++    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
++    for c in bytes.chunks(3) {
++        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
++        out.push(T[(n >> 18) as usize & 63] as char);
++        out.push(T[(n >> 12) as usize & 63] as char);
++        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
++        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
++    }
++    out
++}
++
++/// 16-bit mono PCM as a WAV file.
++fn wav(pcm: &[u8]) -> Vec<u8> {
++    let mut w = Vec::with_capacity(44 + pcm.len());
++    w.extend_from_slice(b"RIFF");
++    w.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
++    w.extend_from_slice(b"WAVEfmt ");
++    w.extend_from_slice(&16u32.to_le_bytes());
++    w.extend_from_slice(&1u16.to_le_bytes());
++    w.extend_from_slice(&1u16.to_le_bytes());
++    w.extend_from_slice(&(RATE as u32).to_le_bytes());
++    w.extend_from_slice(&((RATE * 2) as u32).to_le_bytes());
++    w.extend_from_slice(&2u16.to_le_bytes());
++    w.extend_from_slice(&16u16.to_le_bytes());
++    w.extend_from_slice(b"data");
++    w.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
++    w.extend_from_slice(pcm);
++    w
++}
++
++/// Starts the microphone (PipeWire/PulseAudio's `parecord`, else ALSA's `arecord`): raw 16 kHz mono.
++fn start_recorder() -> Option<(Child, Arc<Mutex<Vec<u8>>>)> {
++    let attempts: [(&str, &[&str]); 2] = [
++        ("parecord", &["--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50"]),
++        ("arecord", &["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]),
++    ];
++    // a test can play a recording in the microphone's place: `KIRANA_REKAM_UJI=<raw 16 kHz mono s16le file>`
++    if let Some(file) = std::env::var_os("KIRANA_REKAM_UJI") {
++        let Ok(mut child) = Command::new("cat").arg(file).stdout(Stdio::piped()).spawn() else { return None };
++        let mut out = child.stdout.take()?;
++        let data = Arc::new(Mutex::new(Vec::new()));
++        let sink = data.clone();
++        std::thread::spawn(move || {
++            let mut all = Vec::new();
++            let _ = out.read_to_end(&mut all);
++            if let Ok(mut d) = sink.lock() {
++                *d = all;
++            }
++        });
++        return Some((child, data));
++    }
++    for (program, args) in attempts {
++        let Ok(mut child) = Command::new(program).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn() else { continue };
++        let Some(mut out) = child.stdout.take() else { continue };
++        let data = Arc::new(Mutex::new(Vec::new()));
++        let sink = data.clone();
++        std::thread::spawn(move || {
++            let mut buf = [0u8; 8192];
++            while let Ok(n) = out.read(&mut buf) {
++                if n == 0 {
++                    break;
++                }
++                let Ok(mut d) = sink.lock() else { break };
++                if d.len() < TALK_MAX_SECS * RATE * 2 {
++                    d.extend_from_slice(&buf[..n]);
++                }
++            }
++        });
++        return Some((child, data));
++    }
++    None
++}
++
++fn voice_dir() -> Option<std::path::PathBuf> {
++    let d = std::path::Path::new(&std::env::var_os("HOME")?).join(".local/share/kirana/voice");
++    (d.join("id.onnx").exists() && d.join("venv/bin/python").exists()).then_some(d)
++}
++
++/// Says `text` aloud (Piper's Indonesian voice, then the sound server's player), off the game's thread.
++fn speak(text: String, flag: Arc<AtomicBool>) {
++    let Some(dir) = voice_dir() else { return };
++    flag.store(true, Ordering::Relaxed);
++    std::thread::spawn(move || {
++        let file = std::env::temp_dir().join(format!("kirana-suara-{}.wav", std::process::id()));
++        let made = Command::new(dir.join("venv/bin/python"))
++            .args(["-m", "piper", "-m"])
++            .arg(dir.join("id.onnx"))
++            .arg("-f")
++            .arg(&file)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .spawn()
++            .ok()
++            .and_then(|mut c| {
++                c.stdin.take()?.write_all(text.as_bytes()).ok()?;
++                c.wait().ok()
++            })
++            .is_some_and(|s| s.success());
++        if made {
++            for player in [("paplay", vec![]), ("aplay", vec!["-q"])] {
++                let ok = Command::new(player.0).args(&player.1).arg(&file).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
++                if ok {
++                    break;
++                }
++            }
++        }
++        let _ = std::fs::remove_file(&file);
++        flag.store(false, Ordering::Relaxed);
++    });
++}
++
++/// What is read out of an answer: no colour codes, and the numbers' times sign as "kali".
++fn speakable(text: &str) -> String {
++    text.replace('×', " kali ").replace("§d", "").replace("§r", "").replace(['*', '#', '`'], "")
++}
++
++impl Game<'_> {
++    fn assistant_say(&mut self, text: &str) {
++        for line in text.lines().filter(|l| !l.trim().is_empty()) {
++            self.system_message(Text::literal(format!("§d[Asisten]§r {line}")));
++        }
++    }
++
++    /// What the assistant is told about the game: plain lines.
++    fn assistant_state(&self) -> String {
++        let Some(p) = self.player.as_ref() else { return String::new() };
++        let pos = [p.position.x, p.position.y, p.position.z];
++        let facing = match horizon_client::pvp_hud::facing(self.yaw) {
++            "south" => "selatan",
++            "west" => "barat",
++            "north" => "utara",
++            _ => "timur",
++        };
++        let biome_id = self.biome_at(pos).trim_start_matches("minecraft:").to_owned();
++        let biome = horizon_client::lang::get_or(&format!("biome.minecraft.{biome_id}"), &biome_id.replace('_', " "));
++        let tod = self.world.day_time.rem_euclid(24000);
++        let phase = match tod {
++            23000.. | 0..5000 => "pagi",
++            5000..9000 => "siang",
++            9000..12500 => "sore",
++            _ => "malam",
++        };
++        let weather = if self.world.weather.thundering {
++            "badai petir"
++        } else if self.world.weather.raining {
++            "hujan"
++        } else {
++            "cerah"
++        };
++        let mut items: Vec<(String, u32)> = Vec::new();
++        for slot in 0..self.inventory.len() {
++            if let Some(s) = self.stack_in(slot) {
++                let name = horizon_client::lang::get_or(&format!("item.minecraft.{}", s.item.trim_start_matches("minecraft:")), &s.item);
++                match items.iter_mut().find(|(n, _)| *n == name) {
++                    Some((_, c)) => *c += s.count,
++                    None => items.push((name, s.count)),
++                }
++            }
++        }
++        let carried: Vec<String> = items.iter().take(40).map(|(n, c)| format!("{c} {n}")).collect();
++        let held = self.main_hand_key().map_or("kosong".to_owned(), |s| horizon_client::lang::get_or(&format!("item.minecraft.{}", s.item.trim_start_matches("minecraft:")), &s.item));
++        format!(
++            "Posisi: {} {} {}\nDimensi: {:?}\nBiome: {biome}\nMenghadap: {facing}\nWaktu game: {phase} (hari {})\nCuaca: {weather}\nNyawa: {:.0}/20, lapar {}/20\nTangan: {held}\nInventori: {}",
++            pos[0].floor() as i32,
++            pos[1].floor() as i32,
++            pos[2].floor() as i32,
++            self.dim,
++            self.world.day_time.div_euclid(24000) + 1,
++            p.health.health(),
++            p.health.food.food,
++            if carried.is_empty() { "kosong".to_owned() } else { carried.join(", ") },
++        )
++    }
++
++    /// A chat line starting with `!`: asks the assistant (the answer arrives a moment later).
++    pub(super) fn assistant_ask(&mut self, question: &str) {
++        self.assistant_send(question, None);
++    }
++
++    /// Sends a question, typed or (as WAV bytes) spoken.
++    fn assistant_send(&mut self, question: &str, audio: Option<Vec<u8>>) {
++        let question = question.trim();
++        if question.is_empty() && audio.is_none() {
++            self.assistant_say("Tulis pertanyaannya setelah tanda seru, mis. \"!besi di chest mana?\"");
++            return;
++        }
++        if self.kirana_assistant.pending.is_some() {
++            self.assistant_say("Tunggu dulu, pertanyaan tadi masih dijawab.");
++            return;
++        }
++        let Some(token) = token() else {
++            self.assistant_say("Belum masuk ke akun Kirana. Masuk dulu di launcher.");
++            return;
++        };
++        let voice = audio.is_some();
++        let mut body = json!({
++            "pesan": question,
++            "keadaan": self.assistant_state(),
++            "riwayat": self.kirana_assistant.history.iter().map(|(q, a)| json!({"q": q, "a": a})).collect::<Vec<_>>(),
++        });
++        if let Some(wav) = audio {
++            body["suara"] = Value::String(base64(&wav));
++        }
++        let (tx, rx) = mpsc::channel();
++        std::thread::spawn(move || {
++            let _ = tx.send(ask_server(token, body));
++        });
++        self.kirana_assistant.pending = Some((question.to_owned(), rx));
++        self.kirana_assistant.voice_turn = voice;
++        if !voice {
++            self.assistant_say("Sebentar, aku pikirkan…");
++        }
++    }
++
++
++    /// The talk key: held, the microphone records; let go, what was said goes to the assistant.
++    fn assistant_talk_key(&mut self) {
++        let down = horizon_client::level_loading::kirana_mode()
++            && self.screen == super::Screen::Playing
++            && self.captured
++            && self.physical_keys.contains(&TALK_KEY)
++            && !self.modifiers.control_key()
++            && !self.modifiers.alt_key();
++        let busy = self.kirana_assistant.pending.is_some() || self.kirana_assistant.speaking.load(Ordering::Relaxed);
++        if down && self.kirana_assistant.recording.is_none() && !busy {
++            match start_recorder() {
++                Some((child, data)) => self.kirana_assistant.recording = Some((child, data, Instant::now())),
++                None => self.assistant_say("Mikrofon tidak bisa dibuka (perlu parecord atau arecord)."),
++            }
++        } else if !down && let Some((mut child, data, since)) = self.kirana_assistant.recording.take() {
++            let _ = child.kill();
++            let _ = child.wait();
++            let pcm = data.lock().map(|d| d.clone()).unwrap_or_default();
++            // under a third of a second is a tap, not a question
++            if since.elapsed() < Duration::from_millis(350) || pcm.len() < RATE * 2 / 3 {
++                return;
++            }
++            self.assistant_send("", Some(wav(&pcm)));
++        }
++    }
++
++    /// While listening, thinking or speaking: a small pill saying so.
++    pub(super) fn draw_assistant_status(&mut self, batch: &mut horizon_client::hud::HudBatch) {
++        use crate::ui_theme::{Face, Ui};
++        let a = &self.kirana_assistant;
++        let text = if let Some((_, data, since)) = &a.recording {
++            let secs = since.elapsed().as_secs_f32();
++            let level = data.lock().map(|d| {
++                let tail = &d[d.len().saturating_sub(3200)..];
++                tail.chunks_exact(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])).unsigned_abs()).max().unwrap_or(0)
++            });
++            let bars = (level.unwrap_or(0) as f32 / 12000.0).min(1.0);
++            format!("● Mendengarkan {}  ({secs:.0} dtk, lepas V untuk kirim)", "▮".repeat((bars * 6.0).round() as usize + 1))
++        } else if a.pending.is_some() && a.voice_turn {
++            "Berpikir…".to_owned()
++        } else if a.speaking.load(Ordering::Relaxed) {
++            "Asisten berbicara…".to_owned()
++        } else {
++            return;
++        };
++        let (gw, gh, k) = (batch.width, batch.height, batch.scale);
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let d = k / ui.density;
++        let c = |rgb: u32, al: f32| horizon_client::menu_style::hud_colour(rgb, (al.clamp(0.0, 1.0) * 255.0) as u8);
++        let tw = ui.measure(Face::SemiBold, 13.0, &text);
++        let (w, h) = (tw + 36.0, 30.0);
++        let (x, y) = (gw * d / 2.0 - w / 2.0, gh * d * 0.70);
++        ui.rounded(x - 2.0, y - 2.0, w + 4.0, h + 4.0, h / 2.0 + 2.0, c(0xe8708f, 0.25));
++        ui.rounded(x, y, w, h, h / 2.0, c(0x16131c, 0.9));
++        ui.border(x, y, w, h, h / 2.0, c(0xe8708f, 0.9));
++        ui.text(Face::SemiBold, 13.0, x + 18.0, y + (h - 13.0 * 1.45) / 2.0, c(0xf4ece1, 1.0), &text);
++        ui.finish();
++    }
++
++    /// Every frame: whether the answer has come, and what to do with it.
++    pub(super) fn assistant_poll(&mut self) {
++        self.assistant_talk_key();
++        let Some((question, rx)) = self.kirana_assistant.pending.as_ref() else { return };
++        let result = match rx.try_recv() {
++            Ok(r) => r,
++            Err(mpsc::TryRecvError::Empty) => return,
++            Err(mpsc::TryRecvError::Disconnected) => Err("jawaban terputus".to_owned()),
++        };
++        let question = question.clone();
++        self.kirana_assistant.pending = None;
++        let reply = match result {
++            Ok(r) => r,
++            Err(e) => {
++                self.assistant_say(&format!("Maaf, gagal: {e}"));
++                return;
++            }
++        };
++        let question = match &reply.heard {
++            Some(heard) if !heard.is_empty() => {
++                self.system_message(Text::literal(format!("§7Kamu:§r {heard}")));
++                heard.clone()
++            }
++            _ => question,
++        };
++        let mut said = reply.text.clone();
++        for (name, args) in &reply.actions {
++            let text = match name.as_str() {
++                "cari_chest" => {
++                    let what = args.get("barang").and_then(Value::as_str).unwrap_or_default().to_owned();
++                    self.kirana_chest_mark(&what)
++                }
++                "musik" => self.kirana_music_action(args.get("aksi").and_then(Value::as_str).unwrap_or_default()),
++                "putar_lagu" => "Memutar lagu tertentu belum bisa. Aku hanya bisa jeda, lanjut, berikutnya dan sebelumnya.".to_owned(),
++                _ => continue,
++            };
++            if !said.is_empty() {
++                said.push('\n');
++            }
++            said.push_str(&text);
++        }
++        if said.is_empty() {
++            said = "(tidak ada jawaban)".to_owned();
++        }
++        self.assistant_say(&said);
++        if self.kirana_assistant.voice_turn {
++            if voice_dir().is_some() {
++                speak(speakable(&said), self.kirana_assistant.speaking.clone());
++            } else if !self.kirana_assistant.told_no_voice {
++                self.kirana_assistant.told_no_voice = true;
++                self.assistant_say("Suara asisten belum terpasang di komputer ini (Piper), jadi jawabannya hanya teks.");
++            }
++        }
++        let h = &mut self.kirana_assistant.history;
++        h.push((question, said));
++        if h.len() > KEEP_TURNS {
++            h.remove(0);
++        }
++        if let Some((used, limit)) = reply.used {
++            if limit - used <= 20 {
++                self.assistant_say(&format!("Sisa jatah hari ini: {}.", limit - used));
++            }
++        }
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_chests.rs b/crates/horizon-client/src/game/interface/kirana_chests.rs
+index 838fdc26..22da4e44 100644
+--- a/crates/horizon-client/src/game/interface/kirana_chests.rs
++++ b/crates/horizon-client/src/game/interface/kirana_chests.rs
+@@ -190,6 +190,8 @@ impl Game<'_> {
+     /// at the screen's edge, pointing the way, when the chest is off screen or behind.
+     pub(super) fn draw_kirana_chest_marks(&mut self, batch: &mut HudBatch) {
+         self.kirana_chest_commit();
++        self.assistant_poll();
++        self.draw_assistant_status(batch);
+         if self.kirana_chests.marks.is_empty() || !horizon_client::level_loading::kirana_mode() {
+             return;
+         }
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index bef0bfe8..90a1a872 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -595,6 +595,33 @@ impl Game<'_> {
+         self.kirana_layer(STAT, batch, |g, b| g.draw_kirana_music(b, Part::Stat));
+     }
+ 
++    /// "jeda", "lanjut", "berikutnya" or "sebelumnya", asked by the assistant: what was done, as a sentence.
++    pub(super) fn kirana_music_action(&mut self, action: &str) -> String {
++        self.kirana_music.read_settings();
++        if !self.kirana_music.on {
++            return "Bar musik sedang mati (nyalakan di Pengaturan, HUD & musik).".to_owned();
++        }
++        self.kirana_music.start();
++        let Some(song) = self.kirana_music.song() else {
++            return "Tidak ada lagu yang sedang diputar di komputermu.".to_owned();
++        };
++        match action {
++            "jeda" if song.playing => self.kirana_music.send(Control::PlayPause),
++            "jeda" => return "Musiknya memang sedang dijeda.".to_owned(),
++            "lanjut" if !song.playing => self.kirana_music.send(Control::PlayPause),
++            "lanjut" => return "Musiknya sedang main.".to_owned(),
++            "berikutnya" => self.kirana_music.send(Control::Next),
++            "sebelumnya" => self.kirana_music.send(Control::Previous),
++            _ => return "Perintah musik itu belum kukenal.".to_owned(),
++        }
++        match action {
++            "jeda" => "Musik dijeda.".to_owned(),
++            "lanjut" => "Musik dilanjutkan.".to_owned(),
++            "berikutnya" => "Lagu berikutnya.".to_owned(),
++            _ => "Lagu sebelumnya.".to_owned(),
++        }
++    }
++
+     /// Where the compass starts (dp): right under the music bar (the lyric sits under the
+     /// compass), at the top when the music is off. Follows the card as it opens.
+     fn kompas_top(&self) -> f32 {
+-- 
+2.56.1
+

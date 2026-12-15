@@ -1,7 +1,7 @@
-From 8d20883f85372438a52f8becd794b3efe44ea304 Mon Sep 17 00:00:00 2001
+From b995db9cf6db7427304d3e46b94d7f6ff8bfd26b Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 12:44:09 +0700
-Subject: [PATCH 23/23] Kirana: menu jeda ala Minecraft (tombol glass), musik
+Subject: [PATCH 23/44] Kirana: menu jeda ala Minecraft (tombol glass), musik
  tidak tembus layar menu, tombol ukuran editor HUD tidak hilang
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 23/23] Kirana: menu jeda ala Minecraft (tombol glass), musik
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index ad9c078..e639482 100644
+index ad9c0789..e6394828 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -1,4 +1,4 @@

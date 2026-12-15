@@ -1,7 +1,7 @@
-From afc087dcb1033ff1225935b848ef2d0cfce9e213 Mon Sep 17 00:00:00 2001
+From 2aec88fbbdf5f8144dbaaaca4346ebe830ea1831 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 09:32:13 +0700
-Subject: [PATCH 04/14] Kirana: faster shader pack starts - index
+Subject: [PATCH 04/44] Kirana: faster shader pack starts - index
  block.properties rules by name (mc_Entity table no longer scans every rule
  per state) and remember a classic pack's material-map demand per fingerprint
  so a start loads resources and the pack once
@@ -12,10 +12,10 @@ Subject: [PATCH 04/14] Kirana: faster shader pack starts - index
  2 files changed, 64 insertions(+), 4 deletions(-)
 
 diff --git a/crates/horizon-client/src/game/interface/shader_packs.rs b/crates/horizon-client/src/game/interface/shader_packs.rs
-index a842b5d..419a2d3 100644
+index d4b8ca71..5c2cb7a2 100644
 --- a/crates/horizon-client/src/game/interface/shader_packs.rs
 +++ b/crates/horizon-client/src/game/interface/shader_packs.rs
-@@ -202,6 +202,49 @@ pub(super) fn active_pack<'a>(picked: &'a str, mods: &ModList) -> &'a str {
+@@ -204,6 +204,49 @@ pub(super) fn active_pack<'a>(picked: &'a str, mods: &ModList) -> &'a str {
  }
  
  /// Whether the selected pack can read resource-pack material maps.
@@ -65,7 +65,7 @@ index a842b5d..419a2d3 100644
  pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings) -> bool {
      let dev = std::env::var("HORIZON_SHADER_PACK").ok();
      let picked = active_pack(
-@@ -233,7 +276,7 @@ fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_dem
+@@ -235,7 +278,7 @@ fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_dem
          horizon_shader_api::Pack::read_manifest(path)
              .is_ok_and(|m| super::native_shaders::needs_material_maps(&m))
      } else {
@@ -74,7 +74,7 @@ index a842b5d..419a2d3 100644
      }
  }
  
-@@ -737,6 +780,10 @@ impl Game<'_> {
+@@ -828,6 +871,10 @@ impl Game<'_> {
          {
              let material_maps = renderer.shader_pack_material_maps();
              if material_maps != horizon_client::sprites::labpbr_maps() {
@@ -86,10 +86,10 @@ index a842b5d..419a2d3 100644
                  // Mark this dimension without a pack until the rebuilt renderer has its
                  // maps, rather than drawing a material shader with temporary stand-ins.
 diff --git a/crates/horizon-shaders/src/block_ids.rs b/crates/horizon-shaders/src/block_ids.rs
-index 2f7546f..6714d6f 100644
+index d7d49865..0da367e5 100644
 --- a/crates/horizon-shaders/src/block_ids.rs
 +++ b/crates/horizon-shaders/src/block_ids.rs
-@@ -26,6 +26,10 @@ pub struct BlockIds {
+@@ -27,6 +27,10 @@ pub struct BlockIds {
      pub notes: Vec<String>,
      /// `id` takes the first matching rule in the file (`first_match`).
      first_match: bool,
@@ -100,7 +100,7 @@ index 2f7546f..6714d6f 100644
  }
  
  impl BlockIds {
-@@ -88,7 +92,15 @@ impl BlockIds {
+@@ -81,7 +85,15 @@ impl BlockIds {
                  }
              }
          }
@@ -117,7 +117,7 @@ index 2f7546f..6714d6f 100644
      }
  
      /// Resolve `%tag` declarations against a world's current block tags. Re-resolving
-@@ -109,7 +121,7 @@ impl BlockIds {
+@@ -102,7 +114,7 @@ impl BlockIds {
          // In the file's order, a tag's members where it stands: `id` ranks them after the
          // individual assignments all the same (`first_match` doesn't).
          out.rules.sort_by_key(|r| r.order);
@@ -126,7 +126,7 @@ index 2f7546f..6714d6f 100644
      }
  
      /// The same where the first entry that matches wins, filters or not, a tag's members where
-@@ -130,7 +142,8 @@ impl BlockIds {
+@@ -123,7 +135,8 @@ impl BlockIds {
      /// assignments take priority over tag assignments, regardless of filter count. Under
      /// `first_match`, the first matching rule in the file.
      pub fn id<'a>(&self, name: &str, properties: impl Fn(&str) -> Option<&'a str>) -> Option<i32> {

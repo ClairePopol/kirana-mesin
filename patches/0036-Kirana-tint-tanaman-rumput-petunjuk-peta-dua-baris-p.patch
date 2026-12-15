@@ -1,7 +1,7 @@
-From b29df289e22538996a98436875c6b58460feebea Mon Sep 17 00:00:00 2001
+From acbf3e69c19d1dd78c42dca8fd31d98fcb1ef449 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 22:24:58 +0700
-Subject: [PATCH 2/3] Kirana: tint tanaman rumput, petunjuk peta dua baris,
+Subject: [PATCH 36/44] Kirana: tint tanaman rumput, petunjuk peta dua baris,
  pencatat waktu peta (KIRANA_MAP_TIMING), pendaftaran blok hanya saat tile
  berubah
 
@@ -14,7 +14,7 @@ Subject: [PATCH 2/3] Kirana: tint tanaman rumput, petunjuk peta dua baris,
  5 files changed, 59 insertions(+), 15 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index ac556d9..05ff700 100644
+index 8902f5b0..8fe2d6aa 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -454,20 +454,22 @@ impl Minimap {
@@ -50,7 +50,7 @@ index ac556d9..05ff700 100644
                  scanned += 1;
                  if started.elapsed() >= budget {
 diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
-index 27f5e3a..0e20c27 100644
+index 27f5e3ad..0e20c275 100644
 --- a/crates/horizon-client/src/extras_hud.rs
 +++ b/crates/horizon-client/src/extras_hud.rs
 @@ -45,10 +45,12 @@ pub fn draw_minimap(
@@ -71,10 +71,10 @@ index 27f5e3a..0e20c27 100644
      } else {
          corners.place(corner, size, size)
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 1b845db..6e53a09 100644
+index fcfac078..0d61afed 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -181,6 +181,7 @@ impl Game<'_> {
+@@ -179,6 +179,7 @@ impl Game<'_> {
          // The chunks the image can reach (its corners when it turns).
          let reach = view.reach();
          let radius = ((reach / 16.0).ceil() as i32 + 1).min(self.settings.render_distance.max(2));
@@ -82,7 +82,7 @@ index 1b845db..6e53a09 100644
          self.extras.minimap.update(
              &self.world,
              self.res.facts(),
-@@ -200,7 +201,11 @@ impl Game<'_> {
+@@ -198,7 +199,11 @@ impl Game<'_> {
              let looks = self.minimap_looks(&wanted);
              self.extras.minimap.set_textures(looks);
          }
@@ -95,7 +95,7 @@ index 1b845db..6e53a09 100644
              return;
          }
          let Some(rect) = self.gui.atlas.sprites.get(MINIMAP_SPRITE).copied() else {
-@@ -311,3 +316,26 @@ impl Game<'_> {
+@@ -309,3 +314,26 @@ impl Game<'_> {
          if harmful { 50.0 } else { 25.0 }
      }
  }
@@ -123,7 +123,7 @@ index 1b845db..6e53a09 100644
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 4c59098..b207468 100644
+index 4c590987..b207468d 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -524,7 +524,12 @@ impl Game<'_> {
@@ -140,10 +140,10 @@ index 4c59098..b207468 100644
  
      /// M opens / closes the big map, − and = zoom it (the small one too): Kirana's minimap.
 diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-index e4e159d..9586902 100644
+index 10a5b0e8..05233167 100644
 --- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
 +++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-@@ -219,7 +219,14 @@ impl Game<'_> {
+@@ -220,7 +220,14 @@ impl Game<'_> {
              .zip(picks)
              .filter_map(|((state, pos), pick)| {
                  let (top, side) = pick?;

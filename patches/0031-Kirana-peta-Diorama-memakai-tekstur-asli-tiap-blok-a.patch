@@ -1,8 +1,8 @@
-From c81af14043e338dce441563f2c179c215a7aebf8 Mon Sep 17 00:00:00 2001
+From 9fbec5860e7ae002f5b84279458881476e70c629 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 20:00:15 +0700
-Subject: [PATCH] Kirana: peta Diorama memakai tekstur asli tiap blok (atas dan
- samping, 8x8, tint biome, ikut resource pack)
+Subject: [PATCH 31/44] Kirana: peta Diorama memakai tekstur asli tiap blok
+ (atas dan samping, 8x8, tint biome, ikut resource pack)
 
 ---
  crates/horizon-client-render/src/minimap.rs   | 127 ++++++++++++++++--
@@ -11,7 +11,7 @@ Subject: [PATCH] Kirana: peta Diorama memakai tekstur asli tiap blok (atas dan
  3 files changed, 218 insertions(+), 9 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index eeed5e8..a189d0a 100644
+index fe21dcb9..bb6aa5eb 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -94,6 +94,8 @@ struct Tile {
@@ -246,7 +246,7 @@ index eeed5e8..a189d0a 100644
              }
          }
          // the rim: round for the small map, a square frame for the big one
-@@ -892,7 +1001,7 @@ mod diorama_tests {
+@@ -894,7 +1003,7 @@ mod diorama_tests {
          let mut m = Minimap::default();
          for cz in -2..=2 {
              for cx in -2..=2 {
@@ -256,19 +256,19 @@ index eeed5e8..a189d0a 100644
                      for x in 0..16 {
                          let (wx, wz) = (cx * 16 + x, cz * 16 + z);
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 1b9cc39..c28bfec 100644
+index 42c99b46..decc8808 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -29,6 +29,8 @@ pub(super) struct ExtrasState {
+@@ -28,6 +28,8 @@ pub(super) struct ExtrasState {
      minimap: Minimap,
      /// The dimension the minimap's tiles belong to.
      minimap_dim: Option<Dim>,
 +    /// The resources generation the minimap's block looks were made for.
 +    minimap_generation: Option<u64>,
-     /// Auto-reconnect's attempts at the current server.
-     reconnect: Tracker,
      /// Captured before pre listeners; shared by the draw and post listeners.
-@@ -186,6 +188,17 @@ impl Game<'_> {
+     pub(super) frame_partial_ticks: Option<(f32, f32)>,
+ }
+@@ -184,6 +186,17 @@ impl Game<'_> {
              layer,
              MINIMAP_BUDGET,
          );
@@ -287,10 +287,10 @@ index 1b9cc39..c28bfec 100644
              return;
          }
 diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-index 84363b5..6969ab3 100644
+index 7fe15329..e4591154 100644
 --- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
 +++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-@@ -139,6 +139,93 @@ impl Game<'_> {
+@@ -140,6 +140,93 @@ impl Game<'_> {
              mob.cape.as_deref(),
          )
      }

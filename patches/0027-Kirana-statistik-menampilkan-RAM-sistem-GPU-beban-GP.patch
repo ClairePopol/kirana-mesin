@@ -1,8 +1,8 @@
-From 2342fbd5fcff4fe91460f7d2bcad2bfddd5720db Mon Sep 17 00:00:00 2001
+From 255483abe2c0dc0c34de8a2440bcb6fd2caa66d5 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 14:56:58 +0700
-Subject: [PATCH] Kirana: statistik menampilkan RAM sistem, GPU, beban GPU dan
- VRAM
+Subject: [PATCH 27/44] Kirana: statistik menampilkan RAM sistem, GPU, beban
+ GPU dan VRAM
 
 ---
  .../src/game/interface/kirana_hud.rs          | 61 +++++++++++++++++++
@@ -10,7 +10,7 @@ Subject: [PATCH] Kirana: statistik menampilkan RAM sistem, GPU, beban GPU dan
  2 files changed, 88 insertions(+), 9 deletions(-)
 
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 8e936d7..f65bcae 100644
+index 8e936d72..f65bcae8 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -110,6 +110,54 @@ impl Default for MapState {
@@ -96,7 +96,7 @@ index 8e936d7..f65bcae 100644
          sys.ping = ping;
          sys.packs = packs;
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index cf2db19..24a863c 100644
+index cf2db19b..24a863ce 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -28,6 +28,7 @@ const STAT_W: f32 = 124.0;

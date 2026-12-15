@@ -1,0 +1,242 @@
+From 5c0756ceb366ed9aa95b8663a2871a2cc8b9de90 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:41:01 +0700
+Subject: [PATCH 44/44] Kirana: siap Windows (nvidia-smi tanpa jendela konsol,
+ CPU/RAM panel sistem lewat horizon-system, RAM sistem untuk Windows, GPU
+ diskrit dari launcher, musik MPRIS hanya Linux) dan ringkasan performa sesi
+ (KIRANA_PERFORMA, tiap 30 detik)
+
+---
+ .../src/game/interface/kirana_hud.rs          | 99 +++++++++++++++----
+ .../src/game/interface/kirana_music.rs        |  4 +
+ .../src/game/interface/kirana_settings.rs     |  9 +-
+ crates/horizon-threads/src/process_memory.rs  | 22 +++++
+ 4 files changed, 113 insertions(+), 21 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 1ee54836..170464df 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -154,7 +154,8 @@ pub(super) struct Gpu {
+ /// Every two seconds: the card's name, load and video memory, from nvidia-smi, else AMD's sysfs
+ /// files, else lspci for the name alone (an iGPU shares the system's memory).
+ fn gpu_watch(out: std::sync::Arc<std::sync::Mutex<Gpu>>) {
+-    let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
++    // no console window on Windows (nvidia-smi is a console program there too)
++    let run = |cmd: &str, args: &[&str]| horizon_system::command_output(cmd, args);
+     loop {
+         let mut g = Gpu::default();
+         if let Some(t) = run("nvidia-smi", &["--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"]) {
+@@ -163,7 +164,7 @@ fn gpu_watch(out: std::sync::Arc<std::sync::Mutex<Gpu>>) {
+                 g = Gpu { name: f[0].to_owned(), used: f[1].parse().unwrap_or(0), total: f[2].parse().unwrap_or(0), util: f[3].parse().ok() };
+             }
+         }
+-        if g.name.is_empty() {
++        if g.name.is_empty() && cfg!(target_os = "linux") {
+             // AMD: the driver's own files
+             for card in std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten() {
+                 let dev = card.path().join("device");
+@@ -204,6 +205,11 @@ pub(super) struct SysCache {
+     pub(super) hist: Vec<u32>,
+     pub(super) cpu_name: String,
+     cpu_prev: (u64, u64),
++    /// This game's CPU time at the last reading (where the machine's isn't read).
++    cpu_time: Option<(std::time::Instant, f64)>,
++    /// The session's frame rate, one reading a second while playing (for the performance report).
++    session: Vec<u32>,
++    session_written: Option<std::time::Instant>,
+     /// The whole system's memory in use and total, GB.
+     pub(super) sys_ram: (f64, f64),
+     pub(super) gpu: std::sync::Arc<std::sync::Mutex<Gpu>>,
+@@ -319,6 +325,53 @@ impl KiranaHud {
+ 
+ impl Game<'_> {
+     /// Reads the system once a second: speed, the computer, what the game runs.
++    /// The session's performance summary, for the launcher to send when the player agreed
++    /// (`KIRANA_PERFORMA` names the file): every 30 s, so a crash still leaves one.
++    fn kirana_session_report(&mut self) {
++        let Some(path) = std::env::var_os("KIRANA_PERFORMA") else { return };
++        let sys = &mut self.kirana_hud.sys;
++        if sys.session.len() < 10 || sys.session_written.is_some_and(|t| t.elapsed().as_secs() < 30) {
++            return;
++        }
++        sys.session_written = Some(std::time::Instant::now());
++        let mut sorted = sys.session.clone();
++        sorted.sort_unstable();
++        let avg = sorted.iter().map(|&f| f64::from(f)).sum::<f64>() / sorted.len() as f64;
++        let low5 = sorted[sorted.len() / 20];
++        let gpu = sys.gpu.lock().map(|g| g.clone()).unwrap_or_default();
++        let (renderer, backend, kind) = self.renderer.as_ref().map_or((String::new(), String::new(), ""), |r| {
++            let kind = match r.info.device_type {
++                wgpu::DeviceType::IntegratedGpu => "terintegrasi",
++                wgpu::DeviceType::DiscreteGpu => "diskrit",
++                _ => "lain",
++            };
++            (r.info.name.clone(), format!("{:?}", r.info.backend), kind)
++        });
++        let report = serde_json::json!({
++            "detik": sys.session.len(),
++            "fps_rata": (avg * 10.0).round() / 10.0,
++            "fps_5persen": low5,
++            "fps_tertinggi": sorted.last().copied().unwrap_or(0),
++            "gpu": if gpu.name.is_empty() { renderer } else { gpu.name.clone() },
++            "gpu_jenis": kind,
++            "backend": backend,
++            "vram_mb": gpu.total,
++            "cpu": sys.cpu_name,
++            "inti": std::thread::available_parallelism().map_or(0, |n| n.get()),
++            "ram_gb": (sys.sys_ram.1 * 10.0).round() / 10.0,
++            "ram_game_gb": (sys.ram * 100.0).round() / 100.0,
++            "render_distance": self.settings.render_distance,
++            "lod": self.settings.horizon.lod_distance,
++            "shader": !self.settings.horizon.shader_pack.is_empty(),
++            "resource_pack": sys.packs,
++            "mod": sys.mods,
++        });
++        let tmp = std::path::PathBuf::from(&path).with_extension("tmp");
++        if std::fs::write(&tmp, report.to_string()).is_ok() {
++            let _ = std::fs::rename(&tmp, &path);
++        }
++    }
++
+     pub(super) fn kirana_sys_refresh(&mut self) {
+         if self.kirana_hud.sys.at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
+             return;
+@@ -342,24 +395,31 @@ impl Game<'_> {
+             sys.tps = 20.0;
+         }
+         if sys.cpu_name.is_empty() {
+-            let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").map(|v| v.trim_start_matches([' ', '\t', ':']).to_owned()))).unwrap_or_else(|| "prosesor".into());
++            let name = horizon_system::cpu().unwrap_or_else(|| "prosesor".into());
+             let name = name.split('@').next().unwrap_or(&name).replace("(R)", "").replace("(TM)", "").replace(" CPU", "").replace("  ", " ");
+             sys.cpu_name = name.trim().to_owned();
+         }
+-        // CPU use over the last second, from /proc/stat
+-        let (total, idle) = std::fs::read_to_string("/proc/stat")
+-            .ok()
+-            .and_then(|t| t.lines().next().map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()))
+-            .map(|v| (v.iter().sum::<u64>(), v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0)))
+-            .unwrap_or((0, 0));
+-        let (dt, di) = (total.saturating_sub(sys.cpu_prev.0), idle.saturating_sub(sys.cpu_prev.1));
+-        sys.cpu_prev = (total, idle);
+-        sys.cpu = if dt > 0 { 100 - (100 * di / dt).min(100) } else { 0 };
+-        sys.ram = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("VmRSS:").and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))).map_or(0.0, |kb| kb / 1048576.0);
+-        let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+-        let kb = |key: &str| mem.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).unwrap_or(0.0);
+-        let total = kb("MemTotal:") / 1048576.0;
+-        sys.sys_ram = (total - kb("MemAvailable:") / 1048576.0, total);
++        // CPU use over the last second: the whole machine's from /proc/stat on Linux, elsewhere
++        // this game's CPU time over all its cores
++        if cfg!(target_os = "linux") {
++            let (total, idle) = std::fs::read_to_string("/proc/stat")
++                .ok()
++                .and_then(|t| t.lines().next().map(|l| l.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).collect::<Vec<_>>()))
++                .map(|v| (v.iter().sum::<u64>(), v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0)))
++                .unwrap_or((0, 0));
++            let (dt, di) = (total.saturating_sub(sys.cpu_prev.0), idle.saturating_sub(sys.cpu_prev.1));
++            sys.cpu_prev = (total, idle);
++            sys.cpu = if dt > 0 { 100 - (100 * di / dt).min(100) } else { 0 };
++        } else if let Some(secs) = horizon_system::cpu_seconds(std::process::id()) {
++            let now = std::time::Instant::now();
++            if let Some((at, before)) = sys.cpu_time {
++                let wall = now.duration_since(at).as_secs_f64() * std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
++                sys.cpu = if wall > 0.0 { ((secs - before) / wall * 100.0).clamp(0.0, 100.0) as u64 } else { 0 };
++            }
++            sys.cpu_time = Some((now, secs));
++        }
++        sys.ram = horizon_threads::process_memory::resident_bytes().map_or(0.0, |b| b as f64 / 1_073_741_824.0);
++        sys.sys_ram = horizon_threads::process_memory::system_ram().map_or((0.0, 0.0), |(used, total)| (used as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0));
+         if !sys.gpu_started {
+             sys.gpu_started = true;
+             let out = sys.gpu.clone();
+@@ -371,10 +431,15 @@ impl Game<'_> {
+         sys.shader = shader;
+         sys.mods = mods;
+         sys.hist.push(fps);
++        // the session's report: kept in memory, written every 30 s where the launcher asked for it
++        if sys.session.len() < 6 * 3600 {
++            sys.session.push(fps);
++        }
+         if sys.hist.len() > 40 {
+             sys.hist.remove(0);
+         }
+         sys.at = Some(std::time::Instant::now());
++        self.kirana_session_report();
+     }
+ 
+     /// The top left panel: a glass card with a pulsing dot, the FPS large over its history, CPU
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 90a1a872..802f4751 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -239,6 +239,10 @@ impl KiranaMusic {
+ // ---------------------------------------------------------------- the player, over D-Bus
+ 
+ fn busctl(args: &[&str]) -> Option<String> {
++    // MPRIS lives on Linux's session bus; other systems have no player to follow here
++    if !cfg!(target_os = "linux") {
++        return None;
++    }
+     let out = std::process::Command::new("busctl").arg("--user").args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+ }
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index 7963cf24..901bcdf9 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -520,6 +520,10 @@ fn visible_rows(rows: &'static [Row], all: bool) -> Vec<(usize, &'static Row, Op
+ 
+ /// Whether this computer has a graphics card of its own (the launcher's `has_discrete_gpu`).
+ fn discrete_gpu() -> bool {
++    // outside Linux the launcher asks the graphics drivers and says it in KIRANA_GPU_DISKRIT
++    if !cfg!(target_os = "linux") {
++        return std::env::var("KIRANA_GPU_DISKRIT").map_or(true, |v| v != "0");
++    }
+     let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return true };
+     let mut seen = false;
+     for card in cards.flatten() {
+@@ -543,10 +547,7 @@ fn discrete_gpu() -> bool {
+ /// The Auto profile's start (the launcher's `engine::auto_base`).
+ fn auto_base() -> (i64, i64, &'static str, i64, i64) {
+     let (mut rd, lod, far, split, mut sim) = if discrete_gpu() { (16, 4096, "full", 2, 12) } else { (8, 2048, "reduced", 1, 8) };
+-    let ram_gib = std::fs::read_to_string("/proc/meminfo")
+-        .ok()
+-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemTotal:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()))
+-        .map(|kib| kib / (1024.0 * 1024.0));
++    let ram_gib = horizon_system::ram_bytes().map(|b| b as f64 / 1_073_741_824.0);
+     if ram_gib.is_some_and(|g| g < 8.5) {
+         rd = rd.min(10);
+         sim = sim.min(8);
+diff --git a/crates/horizon-threads/src/process_memory.rs b/crates/horizon-threads/src/process_memory.rs
+index 9ee227a6..e30955f9 100644
+--- a/crates/horizon-threads/src/process_memory.rs
++++ b/crates/horizon-threads/src/process_memory.rs
+@@ -133,3 +133,25 @@ mod tests {
+         );
+     }
+ }
++
++/// The machine's RAM in use (by everything) and its total, in bytes.
++pub fn system_ram() -> Option<(u64, u64)> {
++    #[cfg(windows)]
++    {
++        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++        // SAFETY: all-zero is a valid value of this plain C struct, its length is set as the call
++        // requires, and the call only writes into it.
++        unsafe {
++            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
++            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
++            (GlobalMemoryStatusEx(&mut status) != 0).then(|| (status.ullTotalPhys.saturating_sub(status.ullAvailPhys), status.ullTotalPhys))
++        }
++    }
++    #[cfg(not(windows))]
++    {
++        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
++        let kib = |key: &str| -> Option<u64> { text.lines().find_map(|l| l.strip_prefix(key))?.trim().trim_end_matches("kB").trim().parse().ok() };
++        let (total, available) = (kib("MemTotal:")? * 1024, kib("MemAvailable:")? * 1024);
++        Some((total.saturating_sub(available), total))
++    }
++}
+-- 
+2.56.1
+

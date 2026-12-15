@@ -1,25 +1,26 @@
-From 5bab390596bdde81e5ea935703e1676a864d8dd8 Mon Sep 17 00:00:00 2001
+From 95d784a271a80f7b78d14b0fe9c93528c92fa43e Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 01:48:13 +0700
-Subject: [PATCH 39/40] Kirana: memori chest (isi chest yang pernah dibuka) dan
+Subject: [PATCH 39/44] Kirana: memori chest (isi chest yang pernah dibuka) dan
  tanda di atas chest yang berisi barang yang dicari (tombol J sementara)
 
 ---
- crates/horizon-client/src/game.rs             |  11 +
+ crates/horizon-client/src/game.rs             |   9 +
+ .../horizon-client/src/game/interface/hud.rs  |   6 +
  .../src/game/interface/inventory_slots.rs     |   2 +
  .../src/game/interface/kirana_chests.rs       | 247 ++++++
  .../src/game/interface/kirana_music.rs        |  92 ++-
  .../src/game/interface/kirana_teman.rs        | 744 ++++++++++++++++++
  .../horizon-client/src/game/world/storage.rs  |   1 +
- 6 files changed, 1093 insertions(+), 4 deletions(-)
+ 7 files changed, 1097 insertions(+), 4 deletions(-)
  create mode 100644 crates/horizon-client/src/game/interface/kirana_chests.rs
  create mode 100644 crates/horizon-client/src/game/interface/kirana_teman.rs
 
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 0b7c89c..f65e709 100644
+index 2938209a..3801df9b 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -1040,7 +1040,10 @@ struct Game<'a> {
+@@ -1077,7 +1077,10 @@ struct Game<'a> {
      kirana_hub: kirana_hub::KiranaHub,
      /// Kirana's HUD layout (`kirana_hud`) and music widget (`kirana_music`).
      kirana_hud: kirana_hud::KiranaHud,
@@ -30,17 +31,7 @@ index 0b7c89c..f65e709 100644
      lod_source_attempted: bool,
      /// Whether the next far terrain created should arm its world-entry
      /// first-load hold (`Lod::arm_first_load`).
-@@ -5649,7 +5652,9 @@ impl Game<'_> {
-             }
-             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
-                 self.draw_kirana_music_layers(batch);
-+                self.draw_kirana_teman(batch);
-                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
-+                self.draw_kirana_chest_marks(batch);
-             }
-             if subtitles != Subtitles::Hidden {
-                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
-@@ -10188,6 +10193,10 @@ impl Game<'_> {
+@@ -9938,6 +9941,10 @@ impl Game<'_> {
              }
              return;
          }
@@ -51,7 +42,7 @@ index 0b7c89c..f65e709 100644
          let mut typed: Option<String> = None;
          if let WindowEvent::KeyboardInput {
              event: key_event, ..
-@@ -11706,7 +11715,9 @@ impl<'a> Game<'a> {
+@@ -11474,7 +11481,9 @@ impl<'a> Game<'a> {
              kirana_pause: Default::default(),
              kirana_hub: Default::default(),
              kirana_hud: Default::default(),
@@ -61,11 +52,33 @@ index 0b7c89c..f65e709 100644
              lod_source_attempted: false,
              lod_first_load: false,
              far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 5277775a..01e6d921 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -518,7 +518,9 @@ impl Game<'_> {
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
++                self.draw_kirana_teman(batch);
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
++                self.draw_kirana_chest_marks(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+@@ -660,3 +662,7 @@ impl Game<'_> {
+         }
+     }
+ }
++        // Kirana: the friends drawer takes the keys, clicks and wheel while it is open
++        if self.kirana_teman_event(&event) {
++            return;
++        }
 diff --git a/crates/horizon-client/src/game/interface/inventory_slots.rs b/crates/horizon-client/src/game/interface/inventory_slots.rs
-index 30e1c6e..7280a27 100644
+index d0343ca1..7d7ca352 100644
 --- a/crates/horizon-client/src/game/interface/inventory_slots.rs
 +++ b/crates/horizon-client/src/game/interface/inventory_slots.rs
-@@ -455,6 +455,8 @@ impl Game<'_> {
+@@ -462,6 +462,8 @@ impl Game<'_> {
                  }
              };
              let grey = rgba(64, 64, 64, 255);
@@ -76,7 +89,7 @@ index 30e1c6e..7280a27 100644
                  .and_then(|k| self.world.block_entities.get(&k))
 diff --git a/crates/horizon-client/src/game/interface/kirana_chests.rs b/crates/horizon-client/src/game/interface/kirana_chests.rs
 new file mode 100644
-index 0000000..f59307f
+index 00000000..f59307f7
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_chests.rs
 @@ -0,0 +1,247 @@
@@ -328,7 +341,7 @@ index 0000000..f59307f
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 0862b74..bef0bfe 100644
+index 0862b74e..bef0bfe8 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -29,7 +29,7 @@ const GAP: f32 = 8.0;
@@ -558,7 +571,7 @@ index 0862b74..bef0bfe 100644
      }
 diff --git a/crates/horizon-client/src/game/interface/kirana_teman.rs b/crates/horizon-client/src/game/interface/kirana_teman.rs
 new file mode 100644
-index 0000000..99018a7
+index 00000000..99018a7c
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_teman.rs
 @@ -0,0 +1,744 @@
@@ -1307,10 +1320,10 @@ index 0000000..99018a7
 +    button(ui, t, [x + w - 62.0, y + h - in_h + 2.0, 62.0, in_h - 8.0], "Kirim", Act::Send, true);
 +}
 diff --git a/crates/horizon-client/src/game/world/storage.rs b/crates/horizon-client/src/game/world/storage.rs
-index a894a28..b0d7d1e 100644
+index 9be7cf24..5eb88059 100644
 --- a/crates/horizon-client/src/game/world/storage.rs
 +++ b/crates/horizon-client/src/game/world/storage.rs
-@@ -541,6 +541,7 @@ impl Game<'_> {
+@@ -531,6 +531,7 @@ impl Game<'_> {
          ox: f32,
          oy: f32,
      ) {

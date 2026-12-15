@@ -1,35 +1,21 @@
-From c4beda3a2357848bd4df206198f8fcdac120a355 Mon Sep 17 00:00:00 2001
+From e460ede43c2df3327e9d4383bb18ef3d1b0087a6 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 11:36:52 +0700
-Subject: [PATCH 19/21] Kirana: garis info XYZ/arah/biome, minimap bawaan (M
+Subject: [PATCH 19/44] Kirana: garis info XYZ/arah/biome, minimap bawaan (M
  besar/kecil, - = zoom)
 
 ---
- crates/horizon-client/src/game.rs             |  3 +
  .../src/game/interface/extras.rs              | 16 ++++-
+ .../horizon-client/src/game/interface/hud.rs  |  3 +
  .../src/game/interface/kirana_hud.rs          | 71 ++++++++++++++++++-
  .../src/game/interface/play_keys.rs           |  3 +
  4 files changed, 91 insertions(+), 2 deletions(-)
 
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 59c8c56..0abd978 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -5640,6 +5640,9 @@ impl Game<'_> {
-                 g.draw_scoreboard(batch);
-             });
-             // Kirana's music bar and lyric, a layer the player places like the others
-+            if self.screen == Screen::Playing {
-+                self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
-+            }
-             if self.screen != Screen::Paused {
-                 self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
-             }
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 6b836fe..d965cad 100644
+index bcad2c02..094b064f 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -132,7 +132,21 @@ impl Game<'_> {
+@@ -130,7 +130,21 @@ impl Game<'_> {
      }
      /// The minimap shown: a native mod's (`native_minimap`).
      fn minimap_wanted(&self) -> Option<mod_api::Minimap> {
@@ -52,8 +38,22 @@ index 6b836fe..d965cad 100644
      }
      /// Refresh the minimap's tiles within the frame budget, recompose its
      /// image when the view or a tile changed, and queue the upload.
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index b60137ca..e1402929 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -509,6 +509,9 @@ impl Game<'_> {
+                 g.draw_scoreboard(batch);
+             });
+             // Kirana's music bar and lyric, a layer the player places like the others
++            if self.screen == Screen::Playing {
++                self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
++            }
+             if self.screen != Screen::Paused {
+                 self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
+             }
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index bf99b5b..90b43ec 100644
+index bf99b5b3..90b43ec3 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
@@ -170,7 +170,7 @@ index bf99b5b..90b43ec 100644
      /// in place of vanilla's sprites. `origin` is the vanilla bar's top left (GUI pixels).
      pub(in crate::game) fn kirana_hotbar_glass(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, [ox, oy]: [f32; 2], selected: i32, offhand: Option<[f32; 2]>) {
 diff --git a/crates/horizon-client/src/game/interface/play_keys.rs b/crates/horizon-client/src/game/interface/play_keys.rs
-index 82acd1a..d15ec9b 100644
+index cd8bfea3..060a0d24 100644
 --- a/crates/horizon-client/src/game/interface/play_keys.rs
 +++ b/crates/horizon-client/src/game/interface/play_keys.rs
 @@ -38,6 +38,9 @@ impl Game<'_> {

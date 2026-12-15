@@ -1,29 +1,17 @@
-From 3d5cb7a3874f4b45e6d5611a9ae27881a9a05e3f Mon Sep 17 00:00:00 2001
+From 289c174617c276201c3682c4efb30378d94d81d0 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 12:52:48 +0700
-Subject: [PATCH] Kirana: panel sistem kiri atas (FPS, TPS, ping, CPU, RAM,
- prosesor, pack/shader/mod), waktu & cuaca dalam game di bawah minimap
+Subject: [PATCH 24/44] Kirana: panel sistem kiri atas (FPS, TPS, ping, CPU,
+ RAM, prosesor, pack/shader/mod), waktu & cuaca dalam game di bawah minimap
 
 ---
- crates/horizon-client/src/game.rs             |  1 +
  .../horizon-client/src/game/entities/pvp.rs   | 22 ++++-
+ .../horizon-client/src/game/interface/hud.rs  |  1 +
  .../src/game/interface/kirana_hud.rs          | 90 ++++++++++++++++++-
  3 files changed, 110 insertions(+), 3 deletions(-)
 
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 9a2a0af..4ffa0ac 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -5642,6 +5642,7 @@ impl Game<'_> {
-             // Kirana's music bar and lyric, a layer the player places like the others
-             if self.screen == Screen::Playing {
-                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
-+                self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
-             }
-             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
-                 self.draw_kirana_music_layers(batch);
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index 1f7202e..115e586 100644
+index f74831e8..7af26d65 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
 @@ -523,10 +523,28 @@ impl Game<'_> {
@@ -65,8 +53,20 @@ index 1f7202e..115e586 100644
                  continue;
              }
              let stand_in;
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index b3139a2f..7f9bd8ae 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -511,6 +511,7 @@ impl Game<'_> {
+             // Kirana's music bar and lyric, a layer the player places like the others
+             if self.screen == Screen::Playing {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
++                self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index e639482..9852fd4 100644
+index e6394828..9852fd43 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;

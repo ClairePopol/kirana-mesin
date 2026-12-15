@@ -1,20 +1,20 @@
-From 892385892cebd37bf0782af0486ce038de3e5b2e Mon Sep 17 00:00:00 2001
+From d62a53826c5c6c75704676b3d19533d3ac80273f Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 12:41:36 +0700
-Subject: [PATCH 22/23] Kirana: menu jeda ala Minecraft (tombol glass), musik
+Subject: [PATCH 22/44] Kirana: menu jeda ala Minecraft (tombol glass), musik
  tidak tembus layar menu, tombol ukuran editor HUD tidak hilang
 
 ---
- crates/horizon-client/src/game.rs                      |  2 +-
+ crates/horizon-client/src/game/interface/hud.rs        |  2 +-
  crates/horizon-client/src/game/interface/hud_editor.rs | 10 ++++++++--
  crates/horizon-client/src/game/interface/screens.rs    | 10 +++-------
  3 files changed, 12 insertions(+), 10 deletions(-)
 
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 9ff7712..9a2a0af 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -5643,7 +5643,7 @@ impl Game<'_> {
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 870b2a9a..b3139a2f 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -512,7 +512,7 @@ impl Game<'_> {
              if self.screen == Screen::Playing {
                  self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
              }
@@ -24,7 +24,7 @@ index 9ff7712..9a2a0af 100644
              }
              if subtitles != Subtitles::Hidden {
 diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
-index a9f8b04..7785d2c 100644
+index a9f8b041..7785d2ca 100644
 --- a/crates/horizon-client/src/game/interface/hud_editor.rs
 +++ b/crates/horizon-client/src/game/interface/hud_editor.rs
 @@ -39,6 +39,8 @@ pub(super) struct HudEditor {
@@ -59,7 +59,7 @@ index a9f8b04..7785d2c 100644
              ui.border(px, py, pw, ph, ph / 2.0, c(0xffffff, 0.2));
              let label = format!("{scale}%");
 diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
-index 6660529..5991f59 100644
+index 6660529c..5991f598 100644
 --- a/crates/horizon-client/src/game/interface/screens.rs
 +++ b/crates/horizon-client/src/game/interface/screens.rs
 @@ -426,10 +426,9 @@ impl Game<'_> {

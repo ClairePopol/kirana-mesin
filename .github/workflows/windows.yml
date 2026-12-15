@@ -1,0 +1,126 @@
+# Kirana's game engine for Windows x64: Horizon at the commit in BASE, Kirana's patches applied,
+# built the way Horizon builds its own Windows release (pinned toolchain, static C runtime, DXC
+# beside the game), then packed as the zip Kirana's launcher installs (mesin-windows-<versi>.zip)
+# with its manifest. The platform-independent parts (Java exporters, the wasm standard library)
+# come from the Linux package of the same version on Kirana's server.
+name: mesin windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      versi:
+        description: "Versi paket mesin (mis. 0.15.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      # the C runtime linked in, so the game runs without the Visual C++ redistributable
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Line endings as they are (git am needs the patches byte for byte)
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Horizon at BASE with Kirana's patches
+        run: |
+          set -euo pipefail
+          base=$(tr -d '[:space:]' < BASE)
+          git init -q horizon
+          cd horizon
+          git remote add origin https://github.com/horizon-rust/horizon.git
+          git fetch -q --depth 1 origin "$base"
+          git checkout -q FETCH_HEAD
+          git -c user.name=kirana -c user.email=kirana@users.noreply.github.com am -q ../patches/*.patch
+          git log --oneline -1
+
+      - id: rust
+        run: echo "version=$(tr -d '[:space:]' < horizon/tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horizon
+
+      - name: Build the game and the preparer
+        working-directory: horizon
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p horizon-game --no-default-features --features audio,controllers
+          cargo build --release --locked -p horizon-prepare
+
+      - name: Every program starts
+        working-directory: horizon
+        run: |
+          set -euo pipefail
+          ./target/release/horizon-client.exe --help | grep -q -- '--resources'
+          ./target/release/horizon-prepare.exe --launch-api | grep -q '"java_major"'
+
+      - name: Only system libraries (no "DLL not found" on players' machines)
+        working-directory: horizon
+        run: |
+          set -euo pipefail
+          for f in horizon-client horizon-prepare; do python tools/check_imports.py "target/release/$f.exe"; done
+
+      - name: The Linux package of this version (Java exporters, wasm standard library)
+        run: |
+          set -euo pipefail
+          host=https://kirana-sosial.ajahclaire.workers.dev
+          curl -fsSL "$host/v1/mesin?os=linux" -o linux.json
+          name=$(python -c "import json;print(json.load(open('linux.json'))['berkas'])")
+          want=$(python -c "import json;print(json.load(open('linux.json'))['versi'])")
+          [ "$want" = "${{ inputs.versi }}" ] || { echo "::error::the Linux package on the server is $want, not ${{ inputs.versi }}"; exit 1; }
+          curl -fsSL "$host/v1/mesin/berkas/$name" -o linux.zip
+          python - <<'PY'
+          import hashlib, json
+          m = json.load(open("linux.json"))
+          assert hashlib.sha256(open("linux.zip", "rb").read()).hexdigest() == m["sha256"], "linux.zip hash"
+          PY
+          mkdir linux && cd linux && 7z x -y ../linux.zip > /dev/null
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          d=paket
+          mkdir -p "$d/mods/horizon"
+          cp horizon/target/release/horizon-client.exe "$d/kirana-mesin.exe"
+          cp horizon/target/release/horizon-prepare.exe "$d/kirana-prepare.exe"
+          cp horizon/research-lock.json horizon/LICENSE "$d/"
+          cp -r horizon/LICENSES "$d/"
+          cp -r horizon/mods/horizon/src "$d/mods/horizon/"
+          cp -r linux/exporters "$d/"
+          cp linux/kirana-wasm-std.wasm "$d/"
+          # Microsoft's DXC, pinned and checksummed (DirectX 12 on integrated GPUs), with its licence
+          (cd horizon && python tools/ci/fetch_dxc.py "../$d")
+          ls -la "$d"
+          zip="mesin-windows-${{ inputs.versi }}.zip"
+          (cd "$d" && 7z a -tzip "../$zip" . > /dev/null)
+          python - "$zip" "${{ inputs.versi }}" <<'PY'
+          import hashlib, json, os, sys
+          zip, versi = sys.argv[1], sys.argv[2]
+          data = open(zip, "rb").read()
+          json.dump({"versi": versi, "berkas": zip, "sha256": hashlib.sha256(data).hexdigest(), "ukuran": len(data), "minecraft": "26.3", "os": "windows"},
+                    open("manifest-windows.json", "w"), indent=1)
+          print(zip, len(data))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesin-windows-${{ inputs.versi }}
+          path: |
+            mesin-windows-${{ inputs.versi }}.zip
+            manifest-windows.json
+          retention-days: 30

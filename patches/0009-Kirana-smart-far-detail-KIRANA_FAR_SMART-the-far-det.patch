@@ -1,7 +1,7 @@
-From 81bb4b9c3097d71bd4d2eee80d1b6f8807d352cd Mon Sep 17 00:00:00 2001
+From 3db43814097e6c41262f5a44a85faa89eed63616 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 14:27:34 +0700
-Subject: [PATCH 09/14] Kirana: smart far detail (KIRANA_FAR_SMART): the
+Subject: [PATCH 09/44] Kirana: smart far detail (KIRANA_FAR_SMART): the
  far-detail factor follows the camera's height, factor 1 below y 96 up to the
  full factor at y 176 (measured with Bliss from the ground: 90 FPS against 63
  with Ultra everywhere)
@@ -11,7 +11,7 @@ Subject: [PATCH 09/14] Kirana: smart far detail (KIRANA_FAR_SMART): the
  1 file changed, 115 insertions(+), 22 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
-index 78a16ea..99b1974 100644
+index e0f37f1c..d7621ec6 100644
 --- a/crates/horizon-client-render/src/lod.rs
 +++ b/crates/horizon-client-render/src/lod.rs
 @@ -272,6 +272,45 @@ pub fn kirana_far_split() -> i64 {
@@ -60,7 +60,7 @@ index 78a16ea..99b1974 100644
  /// The coarsest tile level: `Plan` roots cover at most `MAX_CHUNKS` chunks
  /// around (a level-22 tile is 67 million blocks wide: the whole world).
  pub(crate) const MAX_LEVEL: u8 = 22;
-@@ -2146,6 +2185,8 @@ struct PlanVisit<'a> {
+@@ -2305,6 +2344,8 @@ struct PlanVisit<'a> {
      range: i32,
      previous: &'a Plan,
      reduced: bool,
@@ -69,7 +69,7 @@ index 78a16ea..99b1974 100644
      nodes: FxHashSet<TileKey>,
      split: FxHashSet<TileKey>,
  }
-@@ -2156,6 +2197,7 @@ impl Plan {
+@@ -2315,6 +2356,7 @@ impl Plan {
      }
      /// `reduced`: Reduced far detail (`graphics::FarDetail`), each level from
      /// half the distance.
@@ -77,7 +77,7 @@ index 78a16ea..99b1974 100644
      fn with_previous(
          camera: [i32; 2],
          detail: i32,
-@@ -2164,6 +2206,21 @@ impl Plan {
+@@ -2323,6 +2365,21 @@ impl Plan {
          elevation: i32,
          reduced: bool,
          aim: Option<ZoomAim>,
@@ -99,7 +99,7 @@ index 78a16ea..99b1974 100644
      ) -> Self {
          let range = distance.min(MAX_CHUNKS) as i32 * 16;
          let mut level = 0;
-@@ -2185,6 +2242,7 @@ impl Plan {
+@@ -2344,6 +2401,7 @@ impl Plan {
              range,
              previous,
              reduced,
@@ -107,7 +107,7 @@ index 78a16ea..99b1974 100644
              nodes: FxHashSet::default(),
              split: FxHashSet::default(),
          };
-@@ -2212,8 +2270,9 @@ impl Plan {
+@@ -2371,8 +2429,9 @@ impl Plan {
          // blocks. Reduced keeps them twice as large (a quarter of the cells).
          let held = state.previous.split.contains(&key);
          // Kirana: `KIRANA_FAR_SPLIT` (1, 2, 4…) splits tiles that many times farther, so cells
@@ -119,7 +119,7 @@ index 78a16ea..99b1974 100644
          // Beyond the old 1024-chunk limit the cells are as large as `reduced`'s:
          // the whole world is 22 levels, not all of them worth full cells.
          let world = key.distance(state.camera) >= WORLD_START;
-@@ -2225,15 +2284,14 @@ impl Plan {
+@@ -2384,15 +2443,14 @@ impl Plan {
              Some(aim) if aim.covers(key, state.camera) => i64::from(aim.boost),
              _ => 1,
          };
@@ -143,7 +143,7 @@ index 78a16ea..99b1974 100644
          // The 8 to 10 band above is wide already. The ring of full detail
          // around the camera and the world-wide threshold have none: a tile
          // split last plan stays split until it is 5% past them, or it
-@@ -2867,7 +2925,9 @@ pub struct Lod {
+@@ -3030,7 +3088,9 @@ pub struct Lod {
      context: Option<Arc<WorkerContext>>,
      /// A finished mesh job may have changed the selection of its ancestors.
      reselect: bool,
@@ -154,7 +154,7 @@ index 78a16ea..99b1974 100644
      plan: Plan,
      /// Reduced far detail (`set_reduced_detail`).
      reduced_detail: bool,
-@@ -3255,6 +3315,7 @@ impl Lod {
+@@ -3418,6 +3478,7 @@ impl Lod {
              context: lod_context,
              reselect: true,
              area: None,
@@ -162,7 +162,7 @@ index 78a16ea..99b1974 100644
              reduced_detail: false,
              plan: Plan::default(),
              pending: FxHashSet::default(),
-@@ -4246,6 +4307,10 @@ impl Lod {
+@@ -4409,6 +4470,10 @@ impl Lod {
          let elevation =
              (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
                  * 32;
@@ -173,7 +173,7 @@ index 78a16ea..99b1974 100644
          let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
          // Replan at chunk boundaries, not on every camera movement.
          // `ZoomAim` rounds its yaw, so a zoom held still keeps one area and the
-@@ -4257,11 +4322,12 @@ impl Lod {
+@@ -4420,11 +4485,12 @@ impl Lod {
              elevation,
              self.reduced_detail,
              aim,
@@ -187,7 +187,7 @@ index 78a16ea..99b1974 100644
              });
          } else if self.kept.due() {
              self.kept.trim();
-@@ -4294,8 +4360,9 @@ impl Lod {
+@@ -4457,8 +4523,9 @@ impl Lod {
          distance: u32,
          elevation: i32,
          aim: Option<ZoomAim>,
@@ -198,7 +198,7 @@ index 78a16ea..99b1974 100644
              camera,
              detail,
              distance,
-@@ -4303,6 +4370,7 @@ impl Lod {
+@@ -4466,6 +4533,7 @@ impl Lod {
              elevation,
              self.reduced_detail,
              aim,
@@ -206,7 +206,7 @@ index 78a16ea..99b1974 100644
          );
          // A tile that leaves the range before it was drawn stops being
          // unknown to its neighbours (`Snapshot::planned_leaf`): they remesh
-@@ -5274,6 +5342,31 @@ fn retiring_detail<'a>(
+@@ -5437,6 +5505,31 @@ fn retiring_detail<'a>(
  }
  #[cfg(test)]
  mod tests {
@@ -238,7 +238,7 @@ index 78a16ea..99b1974 100644
      /// A far column's surface comes from the finest tile sampled over it, its
      /// water and biome with it; where that tile's cell is empty or there is no
      /// finer tile, the coarser one answers, and nothing answers where no tile
-@@ -5693,7 +5786,7 @@ mod tests {
+@@ -5857,7 +5950,7 @@ mod tests {
              })))
          };
          // First visit: cover, leave, summarize, and retire cleanly.
@@ -247,7 +247,7 @@ index 78a16ea..99b1974 100644
          assert!(lod.plan.nodes.contains(&fine));
          lod.cover(Some([column].into_iter().collect()));
          lod.cover(Some(FxHashSet::default()));
-@@ -5707,11 +5800,11 @@ mod tests {
+@@ -5871,11 +5964,11 @@ mod tests {
  
          // Replan far away and back: the fine tile and its detail mask are
          // discarded while `saved` keeps the summary.
@@ -261,7 +261,7 @@ index 78a16ea..99b1974 100644
          assert!(lod.plan.nodes.contains(&fine));
  
          // Second visit: entering coverage creates an empty stand-in without a
-@@ -6409,19 +6502,19 @@ mod tests {
+@@ -6952,19 +7045,19 @@ mod tests {
              water: None,
              biome: 0,
          }))));
@@ -284,7 +284,7 @@ index 78a16ea..99b1974 100644
          // Those at the seam with the near chunks are sampled fresh instead.
          let (wanted, seam): (Vec<_>, Vec<_>) = left
              .iter()
-@@ -7065,7 +7158,7 @@ mod tests {
+@@ -7616,7 +7709,7 @@ mod tests {
          // Exercise the actual worker/update seam: a parent stays displayed
          // until all four child meshes have arrived, possibly over several updates.
          let camera = [-256.0, 100.0, -256.0];
@@ -293,7 +293,7 @@ index 78a16ea..99b1974 100644
          lod.plan.roots = vec![key];
          Arc::make_mut(&mut lod.plan.nodes).insert(key);
          // As a replan does (`update` only selects after a change).
-@@ -7447,7 +7540,7 @@ mod tests {
+@@ -7998,7 +8091,7 @@ mod tests {
          lod.finish_sample(a, vec![Column::default(); CELLS * CELLS]);
          lod.dirty.clear();
          // A range of one chunk around (-10, 0) keeps `a` and drops `b`.

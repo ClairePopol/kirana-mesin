@@ -1,0 +1,245 @@
+From 52fe72daa55c9cd25f4454eeebd255efe0116d47 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:36:59 +0700
+Subject: [PATCH 43/44] Kirana: berkas pemain memakai nama Kirana (kirana-mods,
+ kirana-mods.txt, kirana-extras.txt, kirana-graphics.txt, .kirana-cache,
+ kirana-wasm-std.wasm); modpack Horizon tetap terbaca
+
+---
+ crates/horizon-client-render/src/extras.rs    |  2 +-
+ crates/horizon-client-render/src/graphics.rs  |  2 +-
+ crates/horizon-client/src/game.rs             |  4 +--
+ .../horizon-client/src/game/interface/hud.rs  |  4 ---
+ .../src/game/modding/mods/mod.rs              |  2 +-
+ crates/horizon-core/src/no_ai.rs              |  2 +-
+ crates/horizon-cosmetics/src/prefs.rs         |  2 +-
+ crates/horizon-discord/src/lib.rs             |  2 +-
+ crates/horizon-mod-package/src/mod_list.rs    |  4 +--
+ crates/horizon-mod-package/src/modpack.rs     | 25 ++++++++++++++++---
+ crates/horizon-mod-wasm/src/lib.rs            |  2 +-
+ crates/horizon-name-tag/src/lib.rs            |  2 +-
+ crates/horizon-pregen/src/lib.rs              |  2 +-
+ 13 files changed, 35 insertions(+), 20 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/extras.rs b/crates/horizon-client-render/src/extras.rs
+index cebf7fd2..dd896764 100644
+--- a/crates/horizon-client-render/src/extras.rs
++++ b/crates/horizon-client-render/src/extras.rs
+@@ -6,7 +6,7 @@
+ use horizon_optifine::better_grass::Mode as BetterGrassMode;
+ use std::{collections::VecDeque, fs, path::Path};
+ 
+-pub const FILE: &str = "horizon-extras.txt";
++pub const FILE: &str = "kirana-extras.txt";
+ /// The name the options screen uses while the sort key waits for a key.
+ pub const SORT_KEY: &str = "horizon.sort";
+ /// The 3D skin layers line, here and in the `options.txt` that held it first.
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index 78d345a0..109c37fe 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -4,7 +4,7 @@
+ //! player makes here depart from it.
+ use std::{fs, path::Path};
+ 
+-pub const FILE: &str = "horizon-graphics.txt";
++pub const FILE: &str = "kirana-graphics.txt";
+ /// Written beside it before a window's HDR output is switched on, naming the graphics driver it
+ /// starts on ([`hdr_marker_text`]), and removed once the first HDR frame is presented. Found at
+ /// the next start, it means HDR output took the game down there: HDR output is held back on
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 06274082..ab260c1d 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -12345,7 +12345,7 @@ pub(crate) fn run_with(
+     // Only the caches: before the start's own marks in options.txt, so the player's first
+     // launch still is one.
+     if options.prepare_caches {
+-        let cache_dir = std::env::current_dir()?.join(".horizon-cache");
++        let cache_dir = std::env::current_dir()?.join(".kirana-cache");
+         horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+         Behaviours::set_cache_dir(cache_dir);
+         let settings = Settings::load(&Game::options_path());
+@@ -12385,7 +12385,7 @@ pub(crate) fn run_with(
+     activity::client_started(&options);
+     // Snapshots of derived tables live in the game folder, never beside the
+     // shared resources.
+-    let cache_dir = std::env::current_dir()?.join(".horizon-cache");
++    let cache_dir = std::env::current_dir()?.join(".kirana-cache");
+     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
+     horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
+     Behaviours::set_cache_dir(cache_dir);
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 01e6d921..2947e0ff 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -662,7 +662,3 @@ impl Game<'_> {
+         }
+     }
+ }
+-        // Kirana: the friends drawer takes the keys, clicks and wheel while it is open
+-        if self.kirana_teman_event(&event) {
+-            return;
+-        }
+diff --git a/crates/horizon-client/src/game/modding/mods/mod.rs b/crates/horizon-client/src/game/modding/mods/mod.rs
+index cfb78fc9..bdeaf0aa 100644
+--- a/crates/horizon-client/src/game/modding/mods/mod.rs
++++ b/crates/horizon-client/src/game/modding/mods/mod.rs
+@@ -1023,7 +1023,7 @@ pub(super) fn content_overlay(
+         &overrides,
+     )
+     .map_err(|error| error.to_string())?;
+-    let cache = here.join(".horizon-cache");
++    let cache = here.join(".kirana-cache");
+     // Content admission and the live code-dispatch boundary jointly determine
+     // what loaded. Namespaces and raw startup metadata cannot answer this.
+     let inventory = sources.enabled_inventory(|id| mods.iter().any(|loaded| loaded.id == id));
+diff --git a/crates/horizon-core/src/no_ai.rs b/crates/horizon-core/src/no_ai.rs
+index 7d8232da..1716d0ee 100644
+--- a/crates/horizon-core/src/no_ai.rs
++++ b/crates/horizon-core/src/no_ai.rs
+@@ -8,7 +8,7 @@
+ use std::{fs, io, path::Path};
+ 
+ /// The game's extras file, beside `options.txt`.
+-pub const FILE: &str = "horizon-extras.txt";
++pub const FILE: &str = "kirana-extras.txt";
+ /// The key No AI is kept under there.
+ pub const KEY: &str = "noAi";
+ /// The one line every AI surface answers with while No AI is on.
+diff --git a/crates/horizon-cosmetics/src/prefs.rs b/crates/horizon-cosmetics/src/prefs.rs
+index 6d829647..c724643d 100644
+--- a/crates/horizon-cosmetics/src/prefs.rs
++++ b/crates/horizon-cosmetics/src/prefs.rs
+@@ -13,7 +13,7 @@
+ use std::{fs, io, path::Path};
+ 
+ /// The game's extras file.
+-pub const FILE: &str = "horizon-extras.txt";
++pub const FILE: &str = "kirana-extras.txt";
+ /// Other players' cosmetics: `shown`, `name_tags` or `hidden` (`true` and `false` from before);
+ /// no line, not chosen yet (`effective`).
+ pub const OTHERS: &str = "cosmeticsOthers";
+diff --git a/crates/horizon-discord/src/lib.rs b/crates/horizon-discord/src/lib.rs
+index 2a7d563e..b8fab9b0 100644
+--- a/crates/horizon-discord/src/lib.rs
++++ b/crates/horizon-discord/src/lib.rs
+@@ -126,7 +126,7 @@ pub struct Setting;
+ 
+ impl Store for Setting {
+     fn file(&self) -> &'static str {
+-        "horizon-extras.txt"
++        "kirana-extras.txt"
+     }
+     fn owns(&self, key: &str) -> bool {
+         key == KEY
+diff --git a/crates/horizon-mod-package/src/mod_list.rs b/crates/horizon-mod-package/src/mod_list.rs
+index b9b9705b..d5a1de10 100644
+--- a/crates/horizon-mod-package/src/mod_list.rs
++++ b/crates/horizon-mod-package/src/mod_list.rs
+@@ -9,11 +9,11 @@ use std::{
+     path::Path,
+ };
+ 
+-pub const FILE: &str = "horizon-mods.txt";
++pub const FILE: &str = "kirana-mods.txt";
+ /// The `horizon-mods.txt` key of [`ModList::wasm_memory_cap_mib`].
+ const WASM_MEMORY_CAP: &str = "wasm.memory_cap_mib";
+ /// The folder holding `.hmod` files, beside `options.txt`.
+-pub const DIR: &str = "horizon-mods";
++pub const DIR: &str = "kirana-mods";
+ /// Where the launcher installs native mods (`<id>.hmod`), beside [`DIR`]. They run only in a
+ /// game the launcher built with them.
+ pub const NATIVE_DIR: &str = "horizon-native-mods";
+diff --git a/crates/horizon-mod-package/src/modpack.rs b/crates/horizon-mod-package/src/modpack.rs
+index 6232d410..4acd92e4 100644
+--- a/crates/horizon-mod-package/src/modpack.rs
++++ b/crates/horizon-mod-package/src/modpack.rs
+@@ -19,7 +19,26 @@ const OVERRIDES: &str = "overrides/";
+ const MAX_OVERRIDE: u64 = 64 << 20;
+ const MAX_OVERRIDES: u64 = 256 << 20;
+ /// The settings files an override may replace.
+-const SETTINGS: [&str; 3] = ["options.txt", "horizon-graphics.txt", "horizon-extras.txt"];
++const SETTINGS: [&str; 5] = [
++    "options.txt",
++    "horizon-graphics.txt",
++    "horizon-extras.txt",
++    "kirana-graphics.txt",
++    "kirana-extras.txt",
++];
++
++/// Kirana keeps Horizon's settings and mod files under its own names: an override written for
++/// Horizon lands where Kirana reads it.
++fn local_name(name: &str) -> String {
++    match name {
++        "horizon-graphics.txt" => "kirana-graphics.txt".to_owned(),
++        "horizon-extras.txt" => "kirana-extras.txt".to_owned(),
++        _ => match name.strip_prefix("horizon-mods/") {
++            Some(rest) => format!("{}/{rest}", crate::mod_list::DIR),
++            None => name.to_owned(),
++        },
++    }
++}
+ 
+ #[derive(Clone, Debug, Deserialize, PartialEq)]
+ #[serde(deny_unknown_fields)]
+@@ -215,7 +234,7 @@ impl Modpack {
+         let mut entry = zip
+             .by_name(&format!("{OVERRIDES}{name}"))
+             .map_err(|e| format!("{name}: {e}"))?;
+-        let target = home.join(name);
++        let target = home.join(local_name(name));
+         if let Some(dir) = target.parent() {
+             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+         }
+@@ -266,7 +285,7 @@ fn check_override(path: &str, manifest: &Manifest) -> Result<(), String> {
+     let ok = match parts.as_slice() {
+         [file] => SETTINGS.contains(file),
+         ["resourcepacks", name] => plain(name) && name.ends_with(".zip"),
+-        ["horizon-mods", dir, id, rest @ ..] => {
++        [top, dir, id, rest @ ..] if *top == "horizon-mods" || *top == crate::mod_list::DIR => {
+             *dir == STORAGE_DIR
+                 && manifest.mods.iter().any(|m| m.id == *id)
+                 && !rest.is_empty()
+diff --git a/crates/horizon-mod-wasm/src/lib.rs b/crates/horizon-mod-wasm/src/lib.rs
+index c5c294f6..1e8af616 100644
+--- a/crates/horizon-mod-wasm/src/lib.rs
++++ b/crates/horizon-mod-wasm/src/lib.rs
+@@ -582,7 +582,7 @@ pub fn load_installed(
+         Ok(_) => {
+             let std = std::env::current_exe()
+                 .ok()
+-                .and_then(|exe| std::fs::read(exe.with_file_name("horizon-wasm-std.wasm")).ok());
++                .and_then(|exe| std::fs::read(exe.with_file_name("kirana-wasm-std.wasm")).or_else(|_| std::fs::read(exe.with_file_name("horizon-wasm-std.wasm"))).ok());
+             load_available_std(
+                 std.as_deref(),
+                 packages,
+diff --git a/crates/horizon-name-tag/src/lib.rs b/crates/horizon-name-tag/src/lib.rs
+index acfce127..7c79e25f 100644
+--- a/crates/horizon-name-tag/src/lib.rs
++++ b/crates/horizon-name-tag/src/lib.rs
+@@ -58,7 +58,7 @@ pub struct Setting;
+ 
+ impl Store for Setting {
+     fn file(&self) -> &'static str {
+-        "horizon-extras.txt"
++        "kirana-extras.txt"
+     }
+     fn owns(&self, key: &str) -> bool {
+         key == KEY
+diff --git a/crates/horizon-pregen/src/lib.rs b/crates/horizon-pregen/src/lib.rs
+index 4c761c03..ec51100d 100644
+--- a/crates/horizon-pregen/src/lib.rs
++++ b/crates/horizon-pregen/src/lib.rs
+@@ -58,7 +58,7 @@ pub struct Setting;
+ 
+ impl Store for Setting {
+     fn file(&self) -> &'static str {
+-        "horizon-extras.txt"
++        "kirana-extras.txt"
+     }
+     fn owns(&self, key: &str) -> bool {
+         key == KEY
+-- 
+2.56.1
+

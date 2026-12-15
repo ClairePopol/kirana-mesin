@@ -1,7 +1,7 @@
-From d281bc718990b31f8340fa809a6c221d281506a7 Mon Sep 17 00:00:00 2001
+From 5ded2add698fe5cf255edafce20fc59cde6d0d38 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 16:55:13 +0700
-Subject: [PATCH 11/14] Kirana: its own video settings page in the game (the
+Subject: [PATCH 11/44] Kirana: its own video settings page in the game (the
  launcher's rows, labels and controls, drawn with the design system's fonts
  and rounded panels) in place of the Video Settings page; far-detail factor,
  smart far detail and Auto switch while playing
@@ -16,7 +16,7 @@ Subject: [PATCH 11/14] Kirana: its own video settings page in the game (the
  create mode 100644 crates/horizon-client/src/game/interface/kirana_settings.rs
 
 diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
-index b0d66b4..a18a360 100644
+index 031a7b8e..e63cac5c 100644
 --- a/crates/horizon-client-render/src/lod.rs
 +++ b/crates/horizon-client-render/src/lod.rs
 @@ -266,10 +266,21 @@ impl ZoomAim {
@@ -86,7 +86,7 @@ index b0d66b4..a18a360 100644
  }
  /// Auto's lowest step: cells half again as wide as factor 1's (the plan of Reduced far detail),
  /// reached by replanning only: nothing sampled is thrown away.
-@@ -4403,6 +4434,10 @@ impl Lod {
+@@ -4566,6 +4597,10 @@ impl Lod {
          let elevation =
              (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
                  * 32;
@@ -98,10 +98,10 @@ index b0d66b4..a18a360 100644
          let (mut split_sixths, smart_step) =
              kirana_split_sixths(camera[1], self.smart_step, kirana_far_split(), kirana_far_smart());
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 71b8c3a..02f97f3 100644
+index 8abf6f2f..2b669a40 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -1033,6 +1033,8 @@ struct Game<'a> {
+@@ -1070,6 +1070,8 @@ struct Game<'a> {
      world_biomes_base: Option<Arc<Biomes>>,
      streaming: Streaming,
      lod: Option<horizon_client::lod::Lod>,
@@ -110,7 +110,7 @@ index 71b8c3a..02f97f3 100644
      lod_source_attempted: bool,
      /// Whether the next far terrain created should arm its world-entry
      /// first-load hold (`Lod::arm_first_load`).
-@@ -11660,6 +11662,7 @@ impl<'a> Game<'a> {
+@@ -11448,6 +11450,7 @@ impl<'a> Game<'a> {
              world,
              streaming,
              lod: None,
@@ -120,7 +120,7 @@ index 71b8c3a..02f97f3 100644
              far_beacons: HashMap::new(),
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
 new file mode 100644
-index 0000000..904f328
+index 00000000..904f3283
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -0,0 +1,718 @@
@@ -843,10 +843,10 @@ index 0000000..904f328
 +    video.hits.push((hit, Hit::Slider(row, [tx, tw])));
 +}
 diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
-index 92ce244..ef1252b 100644
+index 326ed3c4..47007b32 100644
 --- a/crates/horizon-client/src/game/interface/options.rs
 +++ b/crates/horizon-client/src/game/interface/options.rs
-@@ -222,6 +222,10 @@ impl Game<'_> {
+@@ -305,6 +305,10 @@ impl Game<'_> {
      }
      pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
          self.watch_pack_folder();
@@ -857,7 +857,7 @@ index 92ce244..ef1252b 100644
          let tuning =
              (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
                  .then(|| super::graphics_tuning::view(&self.settings))
-@@ -314,6 +318,9 @@ impl Game<'_> {
+@@ -397,6 +401,9 @@ impl Game<'_> {
          }
      }
      pub(super) fn options_mouse(&mut self, pressed: bool, right: bool) -> Result<()> {
@@ -867,7 +867,7 @@ index 92ce244..ef1252b 100644
          if !pressed {
              if right {
                  return Ok(());
-@@ -345,6 +352,9 @@ impl Game<'_> {
+@@ -428,6 +435,9 @@ impl Game<'_> {
          self.handle_option_events(events)
      }
      pub(super) fn options_drag(&mut self) -> Result<()> {
@@ -877,7 +877,7 @@ index 92ce244..ef1252b 100644
          let size = self.gui_size();
          let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
              [r.config.width as i32, r.config.height as i32]
-@@ -364,6 +374,12 @@ impl Game<'_> {
+@@ -447,6 +457,12 @@ impl Game<'_> {
          self.handle_option_events(events)
      }
      pub(super) fn options_key(&mut self, key: KeyCode, text: Option<&str>) -> Result<()> {
@@ -890,7 +890,7 @@ index 92ce244..ef1252b 100644
          let size = self.gui_size();
          let shift = self.has_shift_down();
          let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-@@ -387,6 +403,10 @@ impl Game<'_> {
+@@ -470,6 +486,10 @@ impl Game<'_> {
              .shortcut(&self.gui.atlas, shortcut, &mut self.clipboard)
      }
      pub(super) fn options_scroll(&mut self, amount: f32) -> Result<()> {
@@ -902,7 +902,7 @@ index 92ce244..ef1252b 100644
              let size = self.gui_size();
              self.ui
 diff --git a/crates/horizon-client/src/ui_theme.rs b/crates/horizon-client/src/ui_theme.rs
-index b0cabdf..1aba417 100644
+index b0cabdff..1aba4174 100644
 --- a/crates/horizon-client/src/ui_theme.rs
 +++ b/crates/horizon-client/src/ui_theme.rs
 @@ -111,7 +111,7 @@ pub(crate) fn radius_plate() -> f32 {

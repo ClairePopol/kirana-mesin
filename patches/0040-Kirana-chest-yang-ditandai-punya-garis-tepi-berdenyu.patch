@@ -1,7 +1,7 @@
-From 2de3f117e002b6e0c313f95e67433e1e6f5f5d93 Mon Sep 17 00:00:00 2001
+From 21def076c1b8d69be63a9fbff608215719c5491b Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 12:13:11 +0700
-Subject: [PATCH 40/40] Kirana: chest yang ditandai punya garis tepi berdenyut
+Subject: [PATCH 40/44] Kirana: chest yang ditandai punya garis tepi berdenyut
  (tertutup blok) dan cahaya lembut; pesan pencarian menyebut semua chest dan
  totalnya
 
@@ -12,10 +12,10 @@ Subject: [PATCH 40/40] Kirana: chest yang ditandai punya garis tepi berdenyut
  3 files changed, 50 insertions(+), 4 deletions(-)
 
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index f65e709..7a8d5c2 100644
+index 3801df9b..c85e3693 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -9180,6 +9180,7 @@ impl Game<'_> {
+@@ -8880,6 +8880,7 @@ impl Game<'_> {
          let mut lines = self.fishing_line(alpha, size);
          let mut g = self.debug_gizmos(alpha as f32, camera.to_array());
          self.studio_camera_path(&mut g);
@@ -24,7 +24,7 @@ index f65e709..7a8d5c2 100644
          let on_top = g.on_top;
          pr.lap("pr_debug");
 diff --git a/crates/horizon-client/src/game/interface/dynamic_lights.rs b/crates/horizon-client/src/game/interface/dynamic_lights.rs
-index 09d9b39..9c6457f 100644
+index 09d9b39f..9c6457f9 100644
 --- a/crates/horizon-client/src/game/interface/dynamic_lights.rs
 +++ b/crates/horizon-client/src/game/interface/dynamic_lights.rs
 @@ -107,14 +107,16 @@ impl Game<'_> {
@@ -47,7 +47,7 @@ index 09d9b39..9c6457f 100644
              &mut out,
          );
 diff --git a/crates/horizon-client/src/game/interface/kirana_chests.rs b/crates/horizon-client/src/game/interface/kirana_chests.rs
-index f59307f..838fdc2 100644
+index f59307f7..838fdc26 100644
 --- a/crates/horizon-client/src/game/interface/kirana_chests.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_chests.rs
 @@ -172,8 +172,14 @@ impl Game<'_> {

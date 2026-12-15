@@ -1,7 +1,7 @@
-From 10a9cb3bf62011c421b8dfc20cec1914f798d31a Mon Sep 17 00:00:00 2001
+From edea390afc4e8f438b58725473fed0ee42d635bd Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 03:13:20 +0700
-Subject: [PATCH 02/14] Kirana: leaving a world or server closes the game and
+Subject: [PATCH 02/44] Kirana: leaving a world or server closes the game and
  returns to the launcher (KIRANA_LAUNCHER)
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 02/14] Kirana: leaving a world or server closes the game and
  2 files changed, 23 insertions(+)
 
 diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
-index 8c12b2f..521b38f 100644
+index 8c12b2f5..521b38f2 100644
 --- a/crates/horizon-client/src/game/interface/screens.rs
 +++ b/crates/horizon-client/src/game/interface/screens.rs
 @@ -203,6 +203,11 @@ fn pause_buttons(
@@ -40,11 +40,11 @@ index 8c12b2f..521b38f 100644
              };
              let agent_id = match key {
 diff --git a/crates/horizon-client/src/game/world/world_session.rs b/crates/horizon-client/src/game/world/world_session.rs
-index 89e49b2..a8c7373 100644
+index fec33725..93e5d7ba 100644
 --- a/crates/horizon-client/src/game/world/world_session.rs
 +++ b/crates/horizon-client/src/game/world/world_session.rs
-@@ -292,6 +292,11 @@ impl Game<'_> {
-         self.spectated_effect_active = false;
+@@ -319,6 +319,11 @@ impl Game<'_> {
+         self.spectated_camera_last.set(None);
          // Mod screens' living scenes go with the world their entities were copied from.
          self.live_scenes.get_mut().clear();
 +        // Kirana starts the game straight into one world or server and has no title screen of its
@@ -55,7 +55,7 @@ index 89e49b2..a8c7373 100644
          if self.external_server() {
              return self.leave_server(None);
          }
-@@ -299,6 +304,12 @@ impl Game<'_> {
+@@ -326,6 +331,12 @@ impl Game<'_> {
      }
  }
  

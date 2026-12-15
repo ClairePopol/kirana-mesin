@@ -1,7 +1,7 @@
-From 964b7cc73c47475523b34afa3241f6d3b88275fe Mon Sep 17 00:00:00 2001
+From f815bf5d520c066abc9b492444e2afde3f7e555b Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 11:46:19 +0700
-Subject: [PATCH 20/21] Kirana: transparansi HUD bisa diatur, minimap besar di
+Subject: [PATCH 20/44] Kirana: transparansi HUD bisa diatur, minimap besar di
  tengah
 
 ---
@@ -14,7 +14,7 @@ Subject: [PATCH 20/21] Kirana: transparansi HUD bisa diatur, minimap besar di
  6 files changed, 46 insertions(+), 7 deletions(-)
 
 diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
-index ce94cf0..c764c28 100644
+index ce94cf0f..c764c28b 100644
 --- a/crates/horizon-client/src/extras_hud.rs
 +++ b/crates/horizon-client/src/extras_hud.rs
 @@ -20,6 +20,8 @@ pub struct MinimapLook {
@@ -45,10 +45,10 @@ index ce94cf0..c764c28 100644
      let (cx, cy) = (x + size / 2.0, y + size / 2.0);
      if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index d965cad..8f7b25d 100644
+index 094b064f..f773af34 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -142,7 +142,7 @@ impl Game<'_> {
+@@ -140,7 +140,7 @@ impl Game<'_> {
          let m = &self.kirana_hud.map;
          Some(mod_api::Minimap {
              corner: if m.big { Corner::TopLeft } else { self.settings.extras.minimap_corner },
@@ -57,7 +57,7 @@ index d965cad..8f7b25d 100644
              blocks_per_pixel: m.zoom * if m.big { 1.0 } else { 1.0 },
              rotate: self.settings.extras.minimap_rotate,
              round: !m.big,
-@@ -271,6 +271,7 @@ impl Game<'_> {
+@@ -269,6 +269,7 @@ impl Game<'_> {
                  image,
                  arrow,
                  north,
@@ -66,7 +66,7 @@ index d965cad..8f7b25d 100644
              extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
          }
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 90b43ec..a648aff 100644
+index 90b43ec3..a648aff1 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -58,6 +58,23 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
@@ -124,7 +124,7 @@ index 90b43ec..a648aff 100644
          let r = (h / 2.0).min(12.0);
          ui.rounded(x, y, w, h, r, c(0x16131c, 0.78 * a));
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 4d304a8..8c6be4a 100644
+index 4d304a81..8c6be4af 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -410,7 +410,7 @@ impl Game<'_> {
@@ -146,7 +146,7 @@ index 4d304a8..8c6be4a 100644
              ui.border(x, ly, BAR_W, lh, 22.0, col(0xffffff, 0.13));
              ui.rounded(x + 22.0, ly + 1.0, BAR_W - 44.0, 1.0, 0.0, col(0xffffff, 0.24));
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index 7bed0d0..0bd5b62 100644
+index 7bed0d0a..0bd5b62f 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -331,6 +331,7 @@ macro_rules! pvp_toggle {
@@ -168,10 +168,10 @@ index 7bed0d0..0bd5b62 100644
                  "farSplit" => horizon_client::lod::kirana_set_far_split(value.parse().unwrap_or(1)),
                  "farSmart" => horizon_client::lod::kirana_set_far_smart(value != "false"),
 diff --git a/crates/horizon-client/src/game/interface/play_input.rs b/crates/horizon-client/src/game/interface/play_input.rs
-index 09d451d..f64bd0b 100644
+index 21a8782d..5fd70db2 100644
 --- a/crates/horizon-client/src/game/interface/play_input.rs
 +++ b/crates/horizon-client/src/game/interface/play_input.rs
-@@ -444,6 +444,12 @@ impl Game<'_> {
+@@ -455,6 +455,12 @@ impl Game<'_> {
          if self.replay.playing() {
              return;
          }

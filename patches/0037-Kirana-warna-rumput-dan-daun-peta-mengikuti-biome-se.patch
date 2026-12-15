@@ -1,7 +1,7 @@
-From a4ec0e298f5bb4a8cf49c26901186d57ce731807 Mon Sep 17 00:00:00 2001
+From d0c5bac00d595c84ac8f2947543340d86da5f621 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 22:49:49 +0700
-Subject: [PATCH 3/3] Kirana: warna rumput dan daun peta mengikuti biome
+Subject: [PATCH 37/44] Kirana: warna rumput dan daun peta mengikuti biome
  setempat (tint per 4x4 blok), petunjuk peta tidak terpotong
 
 ---
@@ -12,7 +12,7 @@ Subject: [PATCH 3/3] Kirana: warna rumput dan daun peta mengikuti biome
  4 files changed, 119 insertions(+), 22 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index 05ff700..c0b061f 100644
+index 8fe2d6aa..14c579e8 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -384,6 +384,10 @@ pub struct Minimap {
@@ -208,7 +208,7 @@ index 05ff700..c0b061f 100644
              }
          }
 diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
-index 0e20c27..1abc70b 100644
+index 0e20c275..1abc70b7 100644
 --- a/crates/horizon-client/src/extras_hud.rs
 +++ b/crates/horizon-client/src/extras_hud.rs
 @@ -43,7 +43,7 @@ pub fn draw_minimap(
@@ -221,10 +221,10 @@ index 0e20c27..1abc70b 100644
          for (k, hint) in ["Klik-tahan: geser   Roda mouse atau - / = : zoom   Home: pusatkan", "N: diorama / datar   M: tutup"].into_iter().enumerate() {
              let tw = HudBatch::text_width(atlas, hint);
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 6e53a09..67ee7b8 100644
+index 0d61afed..629f78dc 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -201,6 +201,11 @@ impl Game<'_> {
+@@ -199,6 +199,11 @@ impl Game<'_> {
              let looks = self.minimap_looks(&wanted);
              self.extras.minimap.set_textures(looks);
          }
@@ -237,10 +237,10 @@ index 6e53a09..67ee7b8 100644
          let compose_started = std::time::Instant::now();
          let composed = self.extras.minimap.compose(view);
 diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-index 9586902..9fb48cd 100644
+index 05233167..623ce3fc 100644
 --- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
 +++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-@@ -214,20 +214,61 @@ impl Game<'_> {
+@@ -215,20 +215,61 @@ impl Game<'_> {
              }
              Some(out)
          };

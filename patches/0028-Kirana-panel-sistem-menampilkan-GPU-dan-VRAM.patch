@@ -1,14 +1,14 @@
-From de6dd25150fb7d970e74bf26e8a8e276adcfc5d5 Mon Sep 17 00:00:00 2001
+From c9c28d8e4b8bcb6564bb58e642ccb99e76911d74 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 15:36:50 +0700
-Subject: [PATCH] Kirana: panel sistem menampilkan GPU dan VRAM
+Subject: [PATCH 28/44] Kirana: panel sistem menampilkan GPU dan VRAM
 
 ---
  .../src/game/interface/kirana_hud.rs          | 22 ++++++++++++++-----
  1 file changed, 16 insertions(+), 6 deletions(-)
 
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index f65bcae..180b20d 100644
+index f65bcae8..180b20d9 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -370,6 +370,7 @@ impl Game<'_> {

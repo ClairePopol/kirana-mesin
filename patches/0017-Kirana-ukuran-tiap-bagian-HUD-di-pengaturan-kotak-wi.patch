@@ -1,7 +1,7 @@
-From d3b8d87df6dc9dcce83651ebe1eb8efdca81e051 Mon Sep 17 00:00:00 2001
+From 7f757ba669115a372a27a5df599d7e72d17668a4 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 11:08:05 +0700
-Subject: [PATCH 17/21] Kirana: ukuran tiap bagian HUD di pengaturan, kotak
+Subject: [PATCH 17/44] Kirana: ukuran tiap bagian HUD di pengaturan, kotak
  widget & tombol menu vanilla bergaya liquid glass
 
 ---
@@ -12,10 +12,10 @@ Subject: [PATCH 17/21] Kirana: ukuran tiap bagian HUD di pengaturan, kotak
  4 files changed, 66 insertions(+), 5 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
-index c000215..4f874f5 100644
+index d29f84f7..2c09b8e4 100644
 --- a/crates/horizon-client-render/src/ui.rs
 +++ b/crates/horizon-client-render/src/ui.rs
-@@ -3182,7 +3182,12 @@ fn kirana_plate(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4],
+@@ -3720,7 +3720,12 @@ fn kirana_plate(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4],
      }
      batch.fill(atlas, x + 1.0, y, w - 2.0, h, kirana_rgb(border));
      batch.fill(atlas, x, y + 1.0, w, h - 2.0, kirana_rgb(border));
@@ -30,10 +30,10 @@ index c000215..4f874f5 100644
  
  /// Kirana's look for vanilla's widget sprites (buttons, sliders, text fields, check boxes, tabs,
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index 9764448..7fe6323 100644
+index fb8917c1..218e33cc 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
-@@ -795,8 +795,12 @@ impl Game<'_> {
+@@ -803,8 +803,12 @@ impl Game<'_> {
          let start = batch.vertices.len();
          let atlas = &self.gui.atlas;
          if let Some(background) = style.background {
@@ -49,7 +49,7 @@ index 9764448..7fe6323 100644
          let icons = pvp_hud::icon_column(lines);
          let mut top = y + pvp_hud::PAD;
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 3e938a7..8b7a478 100644
+index 3e938a78..8b7a478e 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -117,6 +117,11 @@ impl KiranaHud {
@@ -89,7 +89,7 @@ index 3e938a7..8b7a478 100644
      /// its box for the editor.
      pub(super) fn kirana_place_layer(&mut self, id: &str, batch: &mut HudBatch, start: usize) {
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index aac761e..3ab22ff 100644
+index aac761eb..3ab22ff2 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -248,6 +248,10 @@ const SOUND_ROWS: &[Row] = &[

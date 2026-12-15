@@ -1,32 +1,24 @@
-From 8f88c9c6aaaa3d69fd438efa415763da9bc74dab Mon Sep 17 00:00:00 2001
+From 8c70aab40bb998f04054f93495fb7426614ff934 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 12:16:50 +0700
-Subject: [PATCH 21/21] Kirana: lirik menyatu/terpisah, armor di samping
+Subject: [PATCH 21/44] Kirana: lirik menyatu/terpisah, armor di samping
  hotbar, Alt+Spasi membebaskan mouse
 
 ---
- crates/horizon-client/src/game.rs             |  4 +-
+ crates/horizon-client/src/game.rs             |  2 +-
  .../horizon-client/src/game/entities/pvp.rs   |  7 +++-
+ .../horizon-client/src/game/interface/hud.rs  |  2 +-
  .../src/game/interface/kirana_hud.rs          |  9 ++++-
  .../src/game/interface/kirana_music.rs        | 39 +++++++++++++++++--
  .../src/game/interface/kirana_pause.rs        |  2 +-
  .../src/game/interface/kirana_settings.rs     |  1 +
- 6 files changed, 54 insertions(+), 8 deletions(-)
+ 7 files changed, 54 insertions(+), 8 deletions(-)
 
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 0abd978..9ff7712 100644
+index 5032170e..523c6f34 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -5644,7 +5644,7 @@ impl Game<'_> {
-                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
-             }
-             if self.screen != Screen::Paused {
--                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
-+                self.draw_kirana_music_layers(batch);
-             }
-             if subtitles != Subtitles::Hidden {
-                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
-@@ -10762,7 +10762,7 @@ impl Game<'_> {
+@@ -10530,7 +10530,7 @@ impl Game<'_> {
                      // Kirana's music buttons answer while the mouse is free
                      if pressed
                          && button == MouseButton::Left
@@ -36,7 +28,7 @@ index 0abd978..9ff7712 100644
                      {
                          return Ok(());
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index 7fe6323..1f7202e 100644
+index 218e33cc..f74831e8 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
 @@ -654,7 +654,12 @@ impl Game<'_> {
@@ -53,8 +45,21 @@ index 7fe6323..1f7202e 100644
              if let Some(rect) = self.widget_rect(corners, place, corner, size, screen) {
                  self.paint_widget(batch, rect, lines, size, &style);
                  boxes.push((id, rect));
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index e1402929..870b2a9a 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -513,7 +513,7 @@ impl Game<'_> {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+             }
+             if self.screen != Screen::Paused {
+-                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
++                self.draw_kirana_music_layers(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index a648aff..ad9c078 100644
+index a648aff1..ad9c0789 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
@@ -89,7 +94,7 @@ index a648aff..ad9c078 100644
          _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
      }
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 8c6be4a..194c596 100644
+index 8c6be4af..194c5965 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -37,6 +37,14 @@ fn col(rgb: u32, alpha: f32) -> u32 {
@@ -195,7 +200,7 @@ index 8c6be4a..194c596 100644
              KeyCode::ArrowLeft => Control::Previous,
              KeyCode::ArrowDown => Control::PlayPause,
 diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
-index b1ed61f..fceb4ee 100644
+index b1ed61f0..fceb4ee4 100644
 --- a/crates/horizon-client/src/game/interface/kirana_pause.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
 @@ -186,7 +186,7 @@ impl Game<'_> {
@@ -208,7 +213,7 @@ index b1ed61f..fceb4ee 100644
  
      /// A click on Kirana's pause menu: the button under the pointer, as vanilla's would.
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index 0bd5b62..60cd607 100644
+index 0bd5b62f..60cd6071 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -335,6 +335,7 @@ const HUD_ROWS: &[Row] = &[

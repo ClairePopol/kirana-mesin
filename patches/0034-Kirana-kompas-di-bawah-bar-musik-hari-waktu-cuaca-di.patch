@@ -1,34 +1,20 @@
-From d32e556eb5180760419cedf3a889d47324df212b Mon Sep 17 00:00:00 2001
+From 82f744afff0ac503e2e9e34c223b28b545d23e9a Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:26:04 +0700
-Subject: [PATCH 34/34] Kirana: kompas di bawah bar musik (hari, waktu & cuaca
+Subject: [PATCH 34/44] Kirana: kompas di bawah bar musik (hari, waktu & cuaca
  di sampingnya, lirik di bawahnya), editor HUD pilih banyak dan ubah ukuran
  dari sudut, widget FPS/ping/CPS/kombo/server/koordinat PvP dihapus
 
 ---
- crates/horizon-client/src/game.rs             |  3 +++
  .../horizon-client/src/game/entities/pvp.rs   |  2 +-
+ .../horizon-client/src/game/interface/hud.rs  |  3 +++
  .../src/game/interface/kirana_hud.rs          | 25 +++++++++++++++++--
  .../src/game/interface/kirana_music.rs        | 19 ++++++--------
  .../src/game/interface/kirana_settings.rs     |  8 +-----
  5 files changed, 36 insertions(+), 21 deletions(-)
 
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index fbd200d..0b7c89c 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -5644,6 +5644,9 @@ impl Game<'_> {
-                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
-                 self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
-             }
-+            if matches!(self.screen, Screen::Playing | Screen::Chat) {
-+                self.draw_kirana_karakter(batch);
-+            }
-             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
-                 self.draw_kirana_music_layers(batch);
-                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index 272dc9b..e34e75c 100644
+index d3bcfca9..c51fac64 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
 @@ -657,7 +657,7 @@ impl Game<'_> {
@@ -40,8 +26,22 @@ index 272dc9b..e34e75c 100644
                  continue;
              }
              let stand_in;
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 60206815..5277775a 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -513,6 +513,9 @@ impl Game<'_> {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+                 self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
+             }
++            if matches!(self.screen, Screen::Playing | Screen::Chat) {
++                self.draw_kirana_karakter(batch);
++            }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index f4e13fa..4c59098 100644
+index f4e13fa9..4c590987 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -42,6 +42,9 @@ pub(super) const LIRIK: &str = "kirana:lirik";
@@ -98,7 +98,7 @@ index f4e13fa..4c59098 100644
      pub(super) fn kirana_map_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
          use winit::keyboard::KeyCode;
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index ef5c4da..0862b74 100644
+index ef5c4da0..0862b74e 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -26,6 +26,8 @@ const CHIP_H: f32 = 30.0;
@@ -168,7 +168,7 @@ index ef5c4da..0862b74 100644
                  }
              }
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index ac519d7..b66b527 100644
+index ac519d78..b66b5272 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -361,19 +361,13 @@ const HUD_ROWS: &[Row] = &[

@@ -1,7 +1,7 @@
-From 0df2bfa40c7907e9cce6af7971ebc3c8e934ba9e Mon Sep 17 00:00:00 2001
+From 26b209b1686aaaece3c7c36460ca268e46a9669c Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 21:06:33 +0700
-Subject: [PATCH 33/34] Kirana: peta besar bisa di-drag (kursor bebas, Home
+Subject: [PATCH 33/44] Kirana: peta besar bisa di-drag (kursor bebas, Home
  pusatkan), lantai di bawah kanopi/atap, panah pemain di posisi asli, saklar
  fitur bawaan (peta, diorama, panel sistem) dari kirana.txt
 
@@ -17,7 +17,7 @@ Subject: [PATCH 33/34] Kirana: peta besar bisa di-drag (kursor bebas, Home
  8 files changed, 358 insertions(+), 29 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index 8ec1266..daf512d 100644
+index 34958a1c..9f6ce0b8 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -285,6 +285,19 @@ impl View {
@@ -110,7 +110,7 @@ index 8ec1266..daf512d 100644
                  let top_b = if water { brightness(spot.color, spot.h, None, spot.depth, a + b) } else { 2 };
                  let top = [project(fa - 0.5, fb - 0.5, fh), project(fa + 0.5, fb - 0.5, fh), project(fa + 0.5, fb + 0.5, fh), project(fa - 0.5, fb + 0.5, fh)];
 diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
-index 4c2bf9a..27f5e3a 100644
+index 4c2bf9a3..27f5e3ad 100644
 --- a/crates/horizon-client/src/extras_hud.rs
 +++ b/crates/horizon-client/src/extras_hud.rs
 @@ -15,6 +15,8 @@ const BACKGROUND: u32 = 0x7800_0000;
@@ -154,10 +154,10 @@ index 4c2bf9a..27f5e3a 100644
          batch.quad(
              [p(-h, h), p(h, h), p(h, -h), p(-h, -h)],
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 58306db..fbd200d 100644
+index 523c6f34..2938209a 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -10326,6 +10326,10 @@ impl Game<'_> {
+@@ -10079,6 +10079,10 @@ impl Game<'_> {
                  return Ok(());
              }
              self.key_focus_mouse_press(&event);
@@ -168,7 +168,7 @@ index 58306db..fbd200d 100644
              match event {
                  WindowEvent::CloseRequested => {
                      if !self.settings.quit_shortcuts
-@@ -10398,6 +10402,7 @@ impl Game<'_> {
+@@ -10151,6 +10155,7 @@ impl Game<'_> {
                          let b = Self::gui_metrics(dim, self.settings.gui_scale_inputs());
                          let previous = self.cursor;
                          self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
@@ -177,7 +177,7 @@ index 58306db..fbd200d 100644
                          if !editor_active && self.studio_mouse_dragged(b.width) {
                              return Ok(());
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index ddc95bb..272dc9b 100644
+index 56733c59..d3bcfca9 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
 @@ -517,7 +517,7 @@ impl Game<'_> {
@@ -190,10 +190,10 @@ index ddc95bb..272dc9b 100644
              if now - state.clock_read >= 1.0 || state.clock.lines.is_empty() {
                  use chrono::Timelike;
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index c28bfec..1b845db 100644
+index decc8808..fcfac078 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -116,20 +116,21 @@ impl Game<'_> {
+@@ -114,20 +114,21 @@ impl Game<'_> {
      }
      /// The minimap a mod shows (`native_minimap`): its corner, its side
      /// in GUI pixels and its view of the player.
@@ -219,7 +219,7 @@ index c28bfec..1b845db 100644
          };
          Some((m.corner, m.size, view))
      }
-@@ -139,7 +140,7 @@ impl Game<'_> {
+@@ -137,7 +138,7 @@ impl Game<'_> {
              return Some(m);
          }
          // Kirana's own: on from the start, M opens it big, − and = zoom
@@ -228,7 +228,7 @@ index c28bfec..1b845db 100644
              return None;
          }
          let m = &self.kirana_hud.map;
-@@ -276,7 +277,14 @@ impl Game<'_> {
+@@ -274,7 +275,14 @@ impl Game<'_> {
          {
              let arrow = view.arrow(view.yaw);
              let north = view.shows_north().then(|| view.north());
@@ -244,7 +244,7 @@ index c28bfec..1b845db 100644
                  size: map_size,
                  image,
 diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
-index 7785d2c..f046f3e 100644
+index 7785d2ca..f046f3ee 100644
 --- a/crates/horizon-client/src/game/interface/hud_editor.rs
 +++ b/crates/horizon-client/src/game/interface/hud_editor.rs
 @@ -41,6 +41,31 @@ pub(super) struct HudEditor {
@@ -556,7 +556,7 @@ index 7785d2c..f046f3e 100644
      }
  }
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index b9c1a02..f4e13fa 100644
+index b9c1a026..f4e13fa9 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -81,7 +81,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
@@ -664,7 +664,7 @@ index b9c1a02..f4e13fa 100644
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index eb87ac8..ef5c4da 100644
+index eb87ac8f..ef5c4da0 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -583,6 +583,7 @@ impl Game<'_> {

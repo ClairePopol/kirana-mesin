@@ -1,7 +1,7 @@
-From 74e4015fd226a900569fe036a71c687b65a29b9f Mon Sep 17 00:00:00 2001
+From 42508c6cbf23a19637e7712e0b537a7cddd90a47 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 15:01:12 +0700
-Subject: [PATCH 10/14] Kirana: Auto far detail (KIRANA_FAR_AUTO): the far
+Subject: [PATCH 10/44] Kirana: Auto far detail (KIRANA_FAR_AUTO): the far
  terrain's detail follows the frame's work time toward targetFps, from half of
  factor 1 up to the full factor, on top of the smart far detail (measured with
  Bliss: target 144 took 75 to 93 FPS, target 30 climbed back to Ultra)
@@ -12,7 +12,7 @@ Subject: [PATCH 10/14] Kirana: Auto far detail (KIRANA_FAR_AUTO): the far
  2 files changed, 154 insertions(+), 1 deletion(-)
 
 diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
-index 99b1974..b0d66b4 100644
+index d7621ec6..031a7b8e 100644
 --- a/crates/horizon-client-render/src/lod.rs
 +++ b/crates/horizon-client-render/src/lod.rs
 @@ -311,6 +311,84 @@ fn kirana_split_sixths(y: f64, previous: Option<i32>, factor: i64, smart: bool)
@@ -100,7 +100,7 @@ index 99b1974..b0d66b4 100644
  /// The coarsest tile level: `Plan` roots cover at most `MAX_CHUNKS` chunks
  /// around (a level-22 tile is 67 million blocks wide: the whole world).
  pub(crate) const MAX_LEVEL: u8 = 22;
-@@ -2928,6 +3006,8 @@ pub struct Lod {
+@@ -3091,6 +3169,8 @@ pub struct Lod {
      area: Option<([i32; 2], i32, u32, i32, bool, Option<ZoomAim>, i64)>,
      /// Kirana: the smart far detail's current step (`kirana_split_sixths`).
      smart_step: Option<i32>,
@@ -109,7 +109,7 @@ index 99b1974..b0d66b4 100644
      plan: Plan,
      /// Reduced far detail (`set_reduced_detail`).
      reduced_detail: bool,
-@@ -3316,6 +3396,7 @@ impl Lod {
+@@ -3479,6 +3559,7 @@ impl Lod {
              reselect: true,
              area: None,
              smart_step: None,
@@ -117,7 +117,7 @@ index 99b1974..b0d66b4 100644
              reduced_detail: false,
              plan: Plan::default(),
              pending: FxHashSet::default(),
-@@ -4294,6 +4375,21 @@ impl Lod {
+@@ -4457,6 +4538,21 @@ impl Lod {
          self.detail_request_pending = true;
          self.shared.wake.notify_all();
      }
@@ -139,7 +139,7 @@ index 99b1974..b0d66b4 100644
      /// `aim` asks the tiles a zoomed view magnifies for finer detail
      /// ([`ZoomAim`]); `None` plans exactly as before.
      pub fn update(
-@@ -4308,9 +4404,12 @@ impl Lod {
+@@ -4471,9 +4567,12 @@ impl Lod {
              (((camera[1] - f64::from(MIN_Y + crate::chunk::HEIGHT)).clamp(0., 16384.)) as i32 / 32)
                  * 32;
          // Kirana: the far-detail factor for the camera's height (`kirana_split_sixths`).
@@ -153,7 +153,7 @@ index 99b1974..b0d66b4 100644
          let camera = [camera[0].floor() as i32, camera[2].floor() as i32];
          // Replan at chunk boundaries, not on every camera movement.
          // `ZoomAim` rounds its yaw, so a zoom held still keeps one area and the
-@@ -5367,6 +5466,55 @@ mod tests {
+@@ -5530,6 +5629,55 @@ mod tests {
          assert!(tiles(12) > tiles(6), "ultra plans no more tiles than factor 1");
      }
  
@@ -210,12 +210,12 @@ index 99b1974..b0d66b4 100644
      /// water and biome with it; where that tile's cell is empty or there is no
      /// finer tile, the coarser one answers, and nothing answers where no tile
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 44bd53e..71b8c3a 100644
+index 85ff6dc0..8abf6f2f 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -11353,6 +11353,11 @@ impl Game<'_> {
+@@ -11159,6 +11159,11 @@ impl Game<'_> {
                                      r,
-                                     (ms(cpu), ms(elapsed)),
+                                     (ms(cpu), ms(presented)),
                                  );
 +                                // Kirana: Auto far detail judges the frame's work, not its waits.
 +                                if settled && let Some(lod) = self.lod.as_mut() {
@@ -223,8 +223,8 @@ index 44bd53e..71b8c3a 100644
 +                                    lod.kirana_auto_observe(work, self.settings.horizon.target_fps);
 +                                }
                              }
-                             self.frame_stats.record_cpu(ms(cpu));
-                             let render = r.last_encode;
+                             // The frame's CPU, phase and block-entity series align with its
+                             // frame time below, so they are recorded with it — all skipped
 -- 
 2.56.1
 

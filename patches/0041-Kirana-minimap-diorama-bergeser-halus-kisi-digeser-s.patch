@@ -1,8 +1,9 @@
-From a68fc5b789509b32428b723312e34e7f7a7885f7 Mon Sep 17 00:00:00 2001
+From a6d7b610fd7dcc99e82c0ebdbfb0ae5fa5642da3 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 15:44:09 +0700
-Subject: [PATCH] Kirana: minimap diorama bergeser halus (kisi digeser sebesar
- pecahan posisi pemain, disusun ulang tiap 40 ms dan tiap seperlima sel)
+Subject: [PATCH 41/44] Kirana: minimap diorama bergeser halus (kisi digeser
+ sebesar pecahan posisi pemain, disusun ulang tiap 40 ms dan tiap seperlima
+ sel)
 
 ---
  crates/horizon-client-render/src/minimap.rs      | 16 ++++++++++++----
@@ -10,7 +11,7 @@ Subject: [PATCH] Kirana: minimap diorama bergeser halus (kisi digeser sebesar
  2 files changed, 22 insertions(+), 5 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index 83dbacd..bceada3 100644
+index 1661dc56..9d8508b1 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -249,9 +249,9 @@ pub struct View {
@@ -52,7 +53,7 @@ index 83dbacd..bceada3 100644
          for sum in (-2 * n..=2 * n).rev() {
              for a in (sum - n).max(-n)..=(sum + n).min(n) {
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index b66b527..7963cf2 100644
+index b66b5272..7963cf24 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -167,10 +167,18 @@ const ROWS: &[Row] = &[

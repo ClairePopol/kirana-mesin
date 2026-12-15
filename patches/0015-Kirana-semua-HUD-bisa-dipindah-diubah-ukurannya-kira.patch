@@ -1,13 +1,14 @@
-From 21cf65ada6cebb495b9f6ac073e961e388f550be Mon Sep 17 00:00:00 2001
+From d2c9442754ba0772f4cb817901b25c0952b5eb55 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 23:39:53 +0700
-Subject: [PATCH 15/16] Kirana: semua HUD bisa dipindah & diubah ukurannya
+Subject: [PATCH 15/44] Kirana: semua HUD bisa dipindah & diubah ukurannya
  (kirana-hud.txt, editor HUD), bar musik + lirik (MPRIS/LRCLIB), halaman HUD &
  musik
 
 ---
  crates/horizon-client-render/src/hud.rs       |  31 +
- crates/horizon-client/src/game.rs             |  18 +
+ crates/horizon-client/src/game.rs             |  13 +
+ .../horizon-client/src/game/interface/hud.rs  |   7 +-
  .../src/game/interface/hud_editor.rs          | 236 +++++--
  .../src/game/interface/kirana_hub.rs          |   4 +-
  .../src/game/interface/kirana_hud.rs          | 202 ++++++
@@ -16,15 +17,15 @@ Subject: [PATCH 15/16] Kirana: semua HUD bisa dipindah & diubah ukurannya
  .../src/game/interface/kirana_settings.rs     |  82 ++-
  .../src/game/interface/play_keys.rs           |   3 +
  .../src/game/native_hooks/shared.rs           |   2 +
- 10 files changed, 1135 insertions(+), 43 deletions(-)
+ 11 files changed, 1136 insertions(+), 44 deletions(-)
  create mode 100644 crates/horizon-client/src/game/interface/kirana_hud.rs
  create mode 100644 crates/horizon-client/src/game/interface/kirana_music.rs
 
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index fa38fe1..0083021 100644
+index d7e7e256..6d5384a2 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
-@@ -2754,6 +2754,37 @@ impl HudBatch {
+@@ -3002,6 +3002,37 @@ impl HudBatch {
      /// triangles) are clipped as polygons.
      /// Scale the vertices pushed since `start` about `(cx, cy)` (a GUI pose
      /// matrix of translate, scale, translate back).
@@ -63,10 +64,10 @@ index fa38fe1..0083021 100644
          for v in &mut self.vertices[start..] {
              v.pos[0] = cx + (v.pos[0] - cx) * sx;
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index e2deba2..53bb9be 100644
+index a64a891b..5032170e 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -1038,6 +1038,9 @@ struct Game<'a> {
+@@ -1075,6 +1075,9 @@ struct Game<'a> {
      /// Kirana's pause menu (`kirana_pause`) and options hub (`kirana_hub`).
      kirana_pause: kirana_pause::KiranaPause,
      kirana_hub: kirana_hub::KiranaHub,
@@ -76,26 +77,7 @@ index e2deba2..53bb9be 100644
      lod_source_attempted: bool,
      /// Whether the next far terrain created should arm its world-entry
      /// first-load hold (`Lod::arm_first_load`).
-@@ -5360,6 +5363,7 @@ impl Game<'_> {
-         );
-         // The mods' layers (`register_gui_layers`) draw among vanilla's while the HUD shows.
-         self.hud_layer_next = show_hud.then_some(0);
-+        self.kirana_hud.drawn.clear();
-         self.ui.room = self.hud_room(w, h, show_hud);
-         let mut guide_from = 0;
-         let mut draws = std::mem::take(&mut self.hud_draws);
-@@ -5628,6 +5632,10 @@ impl Game<'_> {
-             self.gui_layer("minecraft:scoreboard_sidebar", batch, |g, batch| {
-                 g.draw_scoreboard(batch);
-             });
-+            // Kirana's music bar and lyric, a layer the player places like the others
-+            if self.screen != Screen::Paused {
-+                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
-+            }
-             if subtitles != Subtitles::Hidden {
-                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
-                     g.draw_subtitles(batch);
-@@ -10741,6 +10749,14 @@ impl Game<'_> {
+@@ -10524,6 +10527,14 @@ impl Game<'_> {
                      {
                          return Ok(());
                      }
@@ -110,7 +92,7 @@ index e2deba2..53bb9be 100644
                      match self.screen {
                          Screen::Playing => {
                              if pressed && !self.captured {
-@@ -11669,6 +11685,8 @@ impl<'a> Game<'a> {
+@@ -11457,6 +11468,8 @@ impl<'a> Game<'a> {
              kirana_video: Default::default(),
              kirana_pause: Default::default(),
              kirana_hub: Default::default(),
@@ -119,8 +101,40 @@ index e2deba2..53bb9be 100644
              lod_source_attempted: false,
              lod_first_load: false,
              far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 097618b4..989f29f1 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -1,7 +1,7 @@
+ //! The HUD pass: `hud_into` over every screen, and `hud_layers_into`, the
+ //! world's HUD and the screen over it, laid out into one `HudBatch`.
+ use super::subtitles::{Subtitles, in_game_ui, subtitles};
+-use super::{Game, GuiMetrics, Screen};
++use super::{Game, GuiMetrics, Screen, kirana_hud};
+ use horizon_client::{
+     hud::{HudAtlas, HudBatch},
+     hud_layout, hud_overlays,
+@@ -232,6 +232,7 @@ impl Game<'_> {
+         );
+         // The mods' layers (`register_gui_layers`) draw among vanilla's while the HUD shows.
+         self.hud_layer_next = show_hud.then_some(0);
++        self.kirana_hud.drawn.clear();
+         self.ui.room = self.hud_room(w, h, show_hud);
+         let mut guide_from = 0;
+         let mut draws = std::mem::take(&mut self.hud_draws);
+@@ -500,6 +501,10 @@ impl Game<'_> {
+             self.gui_layer("minecraft:scoreboard_sidebar", batch, |g, batch| {
+                 g.draw_scoreboard(batch);
+             });
++            // Kirana's music bar and lyric, a layer the player places like the others
++            if self.screen != Screen::Paused {
++                self.kirana_layer(kirana_hud::MUSIC, batch, |g, batch| g.draw_kirana_music(batch));
++            }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+                     g.draw_subtitles(batch);
 diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
-index 458b28d..4295fb2 100644
+index 458b28d1..4295fb26 100644
 --- a/crates/horizon-client/src/game/interface/hud_editor.rs
 +++ b/crates/horizon-client/src/game/interface/hud_editor.rs
 @@ -3,23 +3,39 @@
@@ -472,7 +486,7 @@ index 458b28d..4295fb2 100644
  }
  
 diff --git a/crates/horizon-client/src/game/interface/kirana_hub.rs b/crates/horizon-client/src/game/interface/kirana_hub.rs
-index fc0f035..cc39388 100644
+index fc0f0352..cc393881 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hub.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hub.rs
 @@ -22,11 +22,12 @@ mod glyph {
@@ -499,7 +513,7 @@ index fc0f035..cc39388 100644
  ];
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
 new file mode 100644
-index 0000000..3e938a7
+index 00000000..3e938a78
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -0,0 +1,202 @@
@@ -707,7 +721,7 @@ index 0000000..3e938a7
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
 new file mode 100644
-index 0000000..dd3f6ab
+index 00000000..dd3f6ab2
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -0,0 +1,598 @@
@@ -1310,7 +1324,7 @@ index 0000000..dd3f6ab
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
-index dca9d70..b1ed61f 100644
+index dca9d708..b1ed61f0 100644
 --- a/crates/horizon-client/src/game/interface/kirana_pause.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
 @@ -185,6 +185,8 @@ impl Game<'_> {
@@ -1323,7 +1337,7 @@ index dca9d70..b1ed61f 100644
  
      /// A click on Kirana's pause menu: the button under the pointer, as vanilla's would.
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index 3df7e1d..a9af6f4 100644
+index 3df7e1dd..a9af6f44 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -41,6 +41,8 @@ enum Control {
@@ -1488,7 +1502,7 @@ index 3df7e1d..a9af6f4 100644
              let on = value == "true";
              let sw = [right - 40.0, mid - 11.0, 40.0, 22.0];
 diff --git a/crates/horizon-client/src/game/interface/play_keys.rs b/crates/horizon-client/src/game/interface/play_keys.rs
-index a7f1674..82acd1a 100644
+index 14689bfd..cd8bfea3 100644
 --- a/crates/horizon-client/src/game/interface/play_keys.rs
 +++ b/crates/horizon-client/src/game/interface/play_keys.rs
 @@ -35,6 +35,9 @@ impl Game<'_> {
@@ -1502,10 +1516,10 @@ index a7f1674..82acd1a 100644
              || horizon_client::keybinds::key_name(key)
                  .is_some_and(|name| self.hud_editor_key_press(name))
 diff --git a/crates/horizon-client/src/game/native_hooks/shared.rs b/crates/horizon-client/src/game/native_hooks/shared.rs
-index 427dfc6..d2ab4db 100644
+index 80eb035e..831d989b 100644
 --- a/crates/horizon-client/src/game/native_hooks/shared.rs
 +++ b/crates/horizon-client/src/game/native_hooks/shared.rs
-@@ -2312,6 +2312,8 @@ impl Game<'_> {
+@@ -2393,6 +2393,8 @@ impl Game<'_> {
          self.native_gui_layer_pre(layer, batch, &mut canceled);
          let start = batch.vertices.len();
          let drawn = (!canceled).then(|| draw(self, batch));

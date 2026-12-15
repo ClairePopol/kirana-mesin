@@ -1,8 +1,8 @@
-From 4f55370b1a101ad6403d16ca43422f6cdcc28861 Mon Sep 17 00:00:00 2001
+From fb54bdc9d18a3ea7708994864ac8049080156b70 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 14:43:48 +0700
-Subject: [PATCH] Kirana: lirik & chip musik minggir untuk kartu terbuka walau
- sudah dipindah di editor HUD
+Subject: [PATCH 26/44] Kirana: lirik & chip musik minggir untuk kartu terbuka
+ walau sudah dipindah di editor HUD
 
 ---
  .../src/game/interface/kirana_hud.rs              | 15 +++++++++++++--
@@ -10,7 +10,7 @@ Subject: [PATCH] Kirana: lirik & chip musik minggir untuk kartu terbuka walau
  2 files changed, 24 insertions(+), 5 deletions(-)
 
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 23122b9..8e936d7 100644
+index 23122b98..8e936d72 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -135,6 +135,9 @@ pub(super) struct SysCache {
@@ -50,7 +50,7 @@ index 23122b9..8e936d7 100644
          }
          let moved = [to[0], to[1], rect[2] * s, rect[3] * s];
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 0353382..cf2db19 100644
+index 03533826..cf2db19b 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -616,6 +616,14 @@ impl Game<'_> {

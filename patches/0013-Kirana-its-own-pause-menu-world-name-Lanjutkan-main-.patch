@@ -1,7 +1,7 @@
-From f78df4eaed7f26449d0388cafb3267a44f104647 Mon Sep 17 00:00:00 2001
+From f8432b0fa2870aff5267d77d2aca55af74a2ce39 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 19:39:55 +0700
-Subject: [PATCH 13/14] Kirana: its own pause menu (world name, Lanjutkan main,
+Subject: [PATCH 13/44] Kirana: its own pause menu (world name, Lanjutkan main,
  tiles with pixel icons), options hub (category tiles) and Music & Sound page,
  all on the design system's drawing; widgets registered for the control socket
  and narrator
@@ -18,10 +18,10 @@ Subject: [PATCH 13/14] Kirana: its own pause menu (world name, Lanjutkan main,
  create mode 100644 crates/horizon-client/src/game/interface/kirana_pause.rs
 
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index d30cbfa..e2deba2 100644
+index 9428d181..a64a891b 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
-@@ -1035,6 +1035,9 @@ struct Game<'a> {
+@@ -1072,6 +1072,9 @@ struct Game<'a> {
      lod: Option<horizon_client::lod::Lod>,
      /// Kirana's video settings page (`kirana_settings`).
      kirana_video: kirana_settings::KiranaVideo,
@@ -31,7 +31,7 @@ index d30cbfa..e2deba2 100644
      lod_source_attempted: bool,
      /// Whether the next far terrain created should arm its world-entry
      /// first-load hold (`Lod::arm_first_load`).
-@@ -11664,6 +11667,8 @@ impl<'a> Game<'a> {
+@@ -11452,6 +11455,8 @@ impl<'a> Game<'a> {
              streaming,
              lod: None,
              kirana_video: Default::default(),
@@ -42,7 +42,7 @@ index d30cbfa..e2deba2 100644
              far_beacons: HashMap::new(),
 diff --git a/crates/horizon-client/src/game/interface/kirana_hub.rs b/crates/horizon-client/src/game/interface/kirana_hub.rs
 new file mode 100644
-index 0000000..fc0f035
+index 00000000..fc0f0352
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_hub.rs
 @@ -0,0 +1,153 @@
@@ -201,7 +201,7 @@ index 0000000..fc0f035
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
 new file mode 100644
-index 0000000..dca9d70
+index 00000000..dca9d708
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
 @@ -0,0 +1,201 @@
@@ -407,7 +407,7 @@ index 0000000..dca9d70
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index a6008f0..6bb5fdf 100644
+index a6008f0d..6bb5fdfd 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -210,6 +210,50 @@ const ROWS: &[Row] = &[
@@ -586,10 +586,10 @@ index a6008f0..6bb5fdf 100644
              Control::Profile => {
                  if k == 99 {
 diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
-index ef1252b..e36baca 100644
+index 47007b32..9f400b37 100644
 --- a/crates/horizon-client/src/game/interface/options.rs
 +++ b/crates/horizon-client/src/game/interface/options.rs
-@@ -226,6 +226,9 @@ impl Game<'_> {
+@@ -309,6 +309,9 @@ impl Game<'_> {
          if self.kirana_video_shown() {
              return self.draw_kirana_video(batch);
          }
@@ -599,7 +599,7 @@ index ef1252b..e36baca 100644
          let tuning =
              (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
                  .then(|| super::graphics_tuning::view(&self.settings))
-@@ -321,6 +324,9 @@ impl Game<'_> {
+@@ -404,6 +407,9 @@ impl Game<'_> {
          if self.kirana_video_shown() {
              return self.kirana_video_mouse(pressed, right);
          }
@@ -609,7 +609,7 @@ index ef1252b..e36baca 100644
          if !pressed {
              if right {
                  return Ok(());
-@@ -355,6 +361,9 @@ impl Game<'_> {
+@@ -438,6 +444,9 @@ impl Game<'_> {
          if self.kirana_video_shown() {
              return self.kirana_video_drag();
          }
@@ -619,7 +619,7 @@ index ef1252b..e36baca 100644
          let size = self.gui_size();
          let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
              [r.config.width as i32, r.config.height as i32]
-@@ -380,6 +389,12 @@ impl Game<'_> {
+@@ -463,6 +472,12 @@ impl Game<'_> {
                  _ => Ok(()),
              };
          }
@@ -632,7 +632,7 @@ index ef1252b..e36baca 100644
          let size = self.gui_size();
          let shift = self.has_shift_down();
          let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
-@@ -407,6 +422,9 @@ impl Game<'_> {
+@@ -490,6 +505,9 @@ impl Game<'_> {
              self.kirana_video_scroll(amount);
              return Ok(());
          }
@@ -643,7 +643,7 @@ index ef1252b..e36baca 100644
              let size = self.gui_size();
              self.ui
 diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
-index 521b38f..6660529 100644
+index 521b38f2..6660529c 100644
 --- a/crates/horizon-client/src/game/interface/screens.rs
 +++ b/crates/horizon-client/src/game/interface/screens.rs
 @@ -347,7 +347,7 @@ impl Game<'_> {

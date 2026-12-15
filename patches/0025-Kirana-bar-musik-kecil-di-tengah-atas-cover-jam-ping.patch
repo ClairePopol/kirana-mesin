@@ -1,24 +1,37 @@
-From 4b45d86572d98a147458e45f94aca40af1a649c8 Mon Sep 17 00:00:00 2001
+From bf2d7373879f7d31015ceff3950173ffa0e0b4cb Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 13:31:15 +0700
-Subject: [PATCH] Kirana: bar musik kecil di tengah atas (cover, jam, ping &
- FPS, lirik kecil), kartu Music/Statistik saat diklik dengan seek, panel
- sistem beranimasi
+Subject: [PATCH 25/44] Kirana: bar musik kecil di tengah atas (cover, jam,
+ ping & FPS, lirik kecil), kartu Music/Statistik saat diklik dengan seek,
+ panel sistem beranimasi
 
 ---
+ Cargo.lock                                    |   1 +
  crates/horizon-client-render/src/hud.rs       |   3 +
  crates/horizon-client/Cargo.toml              |   1 +
  .../horizon-client/src/game/entities/pvp.rs   |   2 +-
  .../src/game/interface/kirana_hud.rs          | 219 ++++--
  .../src/game/interface/kirana_music.rs        | 673 +++++++++++++-----
  .../src/game/interface/kirana_settings.rs     |   2 +-
- 6 files changed, 665 insertions(+), 235 deletions(-)
+ 7 files changed, 666 insertions(+), 235 deletions(-)
 
+diff --git a/Cargo.lock b/Cargo.lock
+index 445eff92..70e06d85 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2499,6 +2499,7 @@ dependencies = [
+  "winit",
+  "winresource",
+  "zip",
++ "zune-jpeg",
+ ]
+ 
+ [[package]]
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index 0083021..ee23bfc 100644
+index 6d5384a2..b685d894 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
-@@ -166,6 +166,8 @@ pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
+@@ -227,6 +227,8 @@ pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
  }
  /// The atlas slot the minimap extra draws into.
  pub const MINIMAP_SPRITE: &str = "horizon/minimap";
@@ -27,7 +40,7 @@ index 0083021..ee23bfc 100644
  /// A mod's own image (`mod_image`), drawn with `native_sprite`; big
  /// enough for a world map's 1024 blocks at a block a pixel.
  pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
-@@ -1146,6 +1148,7 @@ impl HudAtlas {
+@@ -1328,6 +1330,7 @@ impl HudAtlas {
              crate::minimap::SIZE as u32,
              Vec::new(),
          ));
@@ -36,7 +49,7 @@ index 0083021..ee23bfc 100644
          // mod is loaded.
          if mod_image {
 diff --git a/crates/horizon-client/Cargo.toml b/crates/horizon-client/Cargo.toml
-index f9154c5..4361914 100644
+index cae81286..35560d92 100644
 --- a/crates/horizon-client/Cargo.toml
 +++ b/crates/horizon-client/Cargo.toml
 @@ -68,6 +68,7 @@ pollster = "0.4"
@@ -48,7 +61,7 @@ index f9154c5..4361914 100644
  # Server resource packs are checked and cached by their SHA-1, as vanilla does.
  sha1 = "0.10"
 diff --git a/crates/horizon-client/src/game/entities/pvp.rs b/crates/horizon-client/src/game/entities/pvp.rs
-index 115e586..ddc95bb 100644
+index 7af26d65..56733c59 100644
 --- a/crates/horizon-client/src/game/entities/pvp.rs
 +++ b/crates/horizon-client/src/game/entities/pvp.rs
 @@ -657,7 +657,7 @@ impl Game<'_> {
@@ -61,7 +74,7 @@ index 115e586..ddc95bb 100644
              }
              let stand_in;
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index 9852fd4..23122b9 100644
+index 9852fd43..23122b98 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
@@ -338,7 +351,7 @@ index 9852fd4..23122b9 100644
      }
  
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 194c596..0353382 100644
+index 194c5965..03533826 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -20,10 +20,16 @@ const INK: u32 = 0x16131c;
@@ -1197,7 +1210,7 @@ index 194c596..0353382 100644
  fn fit_text(ui: &Ui<'_>, face: Face, size: f32, text: &str, room: f32) -> String {
      if ui.measure(face, size, text) <= room {
 diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
-index 60cd607..ac519d7 100644
+index 60cd6071..ac519d78 100644
 --- a/crates/horizon-client/src/game/interface/kirana_settings.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
 @@ -336,7 +336,7 @@ const HUD_ROWS: &[Row] = &[

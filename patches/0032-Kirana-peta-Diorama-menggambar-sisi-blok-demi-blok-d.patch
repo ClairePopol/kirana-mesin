@@ -1,20 +1,20 @@
-From 361ccce7bf4cbe2407a89efb098926381d856c36 Mon Sep 17 00:00:00 2001
+From 35a6fd035e271e1b68a374000a1eed149137f083 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 20:37:55 +0700
-Subject: [PATCH 32/34] Kirana: peta Diorama menggambar sisi blok demi blok
+Subject: [PATCH 32/44] Kirana: peta Diorama menggambar sisi blok demi blok
  dari 24 blok teratas, tanaman jadi kubus kecil di atas tanah, tint tanaman
  diperbaiki
 
 ---
  crates/horizon-client-render/src/minimap.rs   | 185 +++++++++++++-----
- crates/horizon-client/src/game.rs             |   1 +
+ .../horizon-client/src/game/interface/hud.rs  |   1 +
  .../src/game/interface/kirana_hud.rs          |   9 +-
  .../src/game/interface/kirana_music.rs        |  75 +++++++
  .../src/game/modding/native_block_sprites.rs  |   5 +-
  5 files changed, 227 insertions(+), 48 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
-index a189d0a..8ec1266 100644
+index bb6aa5eb..34958a1c 100644
 --- a/crates/horizon-client-render/src/minimap.rs
 +++ b/crates/horizon-client-render/src/minimap.rs
 @@ -46,6 +46,12 @@ pub struct Palette {
@@ -280,7 +280,7 @@ index a189d0a..8ec1266 100644
                  }
              }
          }
-@@ -1001,7 +1094,7 @@ mod diorama_tests {
+@@ -1003,7 +1096,7 @@ mod diorama_tests {
          let mut m = Minimap::default();
          for cz in -2..=2 {
              for cx in -2..=2 {
@@ -289,11 +289,11 @@ index a189d0a..8ec1266 100644
                  for z in 0..16 {
                      for x in 0..16 {
                          let (wx, wz) = (cx * 16 + x, cz * 16 + z);
-diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index 4ffa0ac..58306db 100644
---- a/crates/horizon-client/src/game.rs
-+++ b/crates/horizon-client/src/game.rs
-@@ -5646,6 +5646,7 @@ impl Game<'_> {
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 7f9bd8ae..60206815 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -515,6 +515,7 @@ impl Game<'_> {
              }
              if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
                  self.draw_kirana_music_layers(batch);
@@ -302,7 +302,7 @@ index 4ffa0ac..58306db 100644
              if subtitles != Subtitles::Hidden {
                  self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
 diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
-index f27beec..b9c1a02 100644
+index f27beecb..b9c1a026 100644
 --- a/crates/horizon-client/src/game/interface/kirana_hud.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
 @@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
@@ -343,7 +343,7 @@ index f27beec..b9c1a02 100644
          INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
          _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
 diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
-index 24a863c..eb87ac8 100644
+index 24a863ce..eb87ac8f 100644
 --- a/crates/horizon-client/src/game/interface/kirana_music.rs
 +++ b/crates/horizon-client/src/game/interface/kirana_music.rs
 @@ -557,6 +557,81 @@ impl Game<'_> {
@@ -429,10 +429,10 @@ index 24a863c..eb87ac8 100644
          if !horizon_client::level_loading::kirana_mode() {
              return;
 diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-index 6969ab3..e4e159d 100644
+index e4591154..10a5b0e8 100644
 --- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
 +++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
-@@ -154,7 +154,10 @@ impl Game<'_> {
+@@ -155,7 +155,10 @@ impl Game<'_> {
                      return Some((f.sprite, f.tint_index));
                  }
              }

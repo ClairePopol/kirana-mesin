@@ -1,7 +1,7 @@
-From f132f12a01c775f2de2c1672acbf1c71d8e5d88f Mon Sep 17 00:00:00 2001
+From c4aaf7bdf72d79d22a0635d60781c068e17e1ee0 Mon Sep 17 00:00:00 2001
 From: ClairePopol <ClairePopol@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 12:41:59 +0700
-Subject: [PATCH 08/14] Kirana: zoom 1-16x with the wheel while the zoom key is
+Subject: [PATCH 08/44] Kirana: zoom 1-16x with the wheel while the zoom key is
  held (action bar readout, kept in extras); KIRANA_PACK_FAR sets the far
  classic shader packs see to the far terrain's reach
 
@@ -12,10 +12,10 @@ Subject: [PATCH 08/14] Kirana: zoom 1-16x with the wheel while the zoom key is
  3 files changed, 31 insertions(+), 6 deletions(-)
 
 diff --git a/crates/horizon-client-render/src/gfx/pack_uniforms.rs b/crates/horizon-client-render/src/gfx/pack_uniforms.rs
-index a8b0475..9282008 100644
+index c51831b4..471871c2 100644
 --- a/crates/horizon-client-render/src/gfx/pack_uniforms.rs
 +++ b/crates/horizon-client-render/src/gfx/pack_uniforms.rs
-@@ -1006,7 +1006,7 @@ impl FrameUniforms {
+@@ -1049,7 +1049,7 @@ impl FrameUniforms {
                  "fsrRenderScale" => Value::f(&[1.0]),
                  "near" => Value::f(&[0.05]),
                  // The chunk render distance, not the distant terrain's reach.
@@ -24,7 +24,7 @@ index a8b0475..9282008 100644
                  "rainStrength" => Value::f(&[inputs.rain]),
                  "wetness" => Value::f(&[self.wetness]),
                  "thunderStrength" => Value::f(&[inputs.thunder]),
-@@ -2948,3 +2948,11 @@ fn dynamic_light_index(name: &str) -> Option<usize> {
+@@ -3118,3 +3118,11 @@ fn dynamic_light_index(name: &str) -> Option<usize> {
  #[cfg(test)]
  #[path = "pack_uniforms/ftransform_test.rs"]
  mod ftransform_test;
@@ -37,10 +37,10 @@ index a8b0475..9282008 100644
 +    *FAR.get_or_init(|| std::env::var("KIRANA_PACK_FAR").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 16.0))
 +}
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
-index 2898d5d..6b836fe 100644
+index cc6dc469..bcad2c02 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs
 +++ b/crates/horizon-client/src/game/interface/extras.rs
-@@ -194,15 +194,28 @@ impl Game<'_> {
+@@ -192,15 +192,28 @@ impl Game<'_> {
          }
          // Kirana's own zoom (Horizon's is a separate mod): hold the extras' zoom key (Z), 4x
          // and smooth, turning slower; far terrain in the zoomed cone refines (`lodZoomDetail`).
@@ -75,10 +75,10 @@ index 2898d5d..6b836fe 100644
      pub(super) fn zoomed_fov_target(&self, vanilla: f32) -> f32 {
          match self.zoom_now() {
 diff --git a/crates/horizon-client/src/game/interface/play_input.rs b/crates/horizon-client/src/game/interface/play_input.rs
-index 380b47d..09d451d 100644
+index af9e1fa9..21a8782d 100644
 --- a/crates/horizon-client/src/game/interface/play_input.rs
 +++ b/crates/horizon-client/src/game/interface/play_input.rs
-@@ -444,6 +444,10 @@ impl Game<'_> {
+@@ -455,6 +455,10 @@ impl Game<'_> {
          if self.replay.playing() {
              return;
          }
