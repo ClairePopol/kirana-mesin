@@ -1,0 +1,114 @@
+From 2de3f117e002b6e0c313f95e67433e1e6f5f5d93 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:13:11 +0700
+Subject: [PATCH 40/40] Kirana: chest yang ditandai punya garis tepi berdenyut
+ (tertutup blok) dan cahaya lembut; pesan pencarian menyebut semua chest dan
+ totalnya
+
+---
+ crates/horizon-client/src/game.rs             |  1 +
+ .../src/game/interface/dynamic_lights.rs      |  6 ++-
+ .../src/game/interface/kirana_chests.rs       | 47 ++++++++++++++++++-
+ 3 files changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index f65e709..7a8d5c2 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -9180,6 +9180,7 @@ impl Game<'_> {
+         let mut lines = self.fishing_line(alpha, size);
+         let mut g = self.debug_gizmos(alpha as f32, camera.to_array());
+         self.studio_camera_path(&mut g);
++        self.kirana_chest_gizmos(&mut g);
+         lines.extend(g.lines);
+         let on_top = g.on_top;
+         pr.lap("pr_debug");
+diff --git a/crates/horizon-client/src/game/interface/dynamic_lights.rs b/crates/horizon-client/src/game/interface/dynamic_lights.rs
+index 09d9b39..9c6457f 100644
+--- a/crates/horizon-client/src/game/interface/dynamic_lights.rs
++++ b/crates/horizon-client/src/game/interface/dynamic_lights.rs
+@@ -107,14 +107,16 @@ impl Game<'_> {
+     }
+     /// The nearest MAX sources, without building an intermediate list or owning item names.
+     pub(super) fn gather_dynamic_lights(&mut self, camera: DVec3, alpha: f64) {
+-        if !self.settings.extras.dynamic_lights {
++        // Kirana: the chests the assistant marked glow even with dynamic lights off
++        let marked = self.kirana_chest_lights();
++        if !self.settings.extras.dynamic_lights && marked.is_empty() {
+             self.dynamic_lights.clear();
+             return;
+         }
+         let _span = horizon_client::spans::guard("pr_light_gather");
+         let mut out = std::mem::take(&mut self.dynamic_lights);
+         dynamic_light::select_iter(
+-            self.dynamic_light_sources(alpha).map(|(s, _)| s),
++            self.dynamic_light_sources(alpha).map(|(s, _)| s).chain(marked),
+             camera,
+             &mut out,
+         );
+diff --git a/crates/horizon-client/src/game/interface/kirana_chests.rs b/crates/horizon-client/src/game/interface/kirana_chests.rs
+index f59307f..838fdc2 100644
+--- a/crates/horizon-client/src/game/interface/kirana_chests.rs
++++ b/crates/horizon-client/src/game/interface/kirana_chests.rs
+@@ -172,8 +172,14 @@ impl Game<'_> {
+         for (pos, name, count) in found.iter().take(5) {
+             self.kirana_chests.marks.push(Mark { pos: *pos, label: format!("{} ×{count}", nice(name)), until });
+         }
+-        let (pos, name, count) = &found[0];
+-        format!("{} ×{count} ada di chest di {} {} {} (terdekat).", nice(name), pos[0], pos[1], pos[2])
++        if let [(pos, name, count)] = found.as_slice() {
++            return format!("{} ×{count} ada di chest di {} {} {}.", nice(name), pos[0], pos[1], pos[2]);
++        }
++        // several chests: the nearest first, then the total of what they hold
++        let list: Vec<String> = found.iter().take(3).map(|(pos, _, count)| format!("{count} di {} {} {}", pos[0], pos[1], pos[2])).collect();
++        let total: u32 = found.iter().map(|(_, _, c)| *c).sum();
++        let more = if found.len() > 3 { format!(" dan {} chest lain", found.len() - 3) } else { String::new() };
++        format!("{} ada di {} chest, total {total}: {}{more} (urut dari yang terdekat).", nice(&found[0].1), found.len(), list.join(", "))
+     }
+ 
+     pub(super) fn kirana_chest_clear_marks(&mut self) {
+@@ -244,4 +250,41 @@ impl Game<'_> {
+         }
+         ui.finish();
+     }
++
++    /// A pulsing rose outline round every marked chest, drawn in the world (hidden by blocks in
++    /// front of it, unlike the label).
++    pub(super) fn kirana_chest_gizmos(&self, g: &mut horizon_client::gizmos::Gizmos) {
++        if self.kirana_chests.marks.is_empty() || !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        let pulse = ((self.kirana_chest_phase() * std::f32::consts::TAU).sin() * 0.5 + 0.5) as f32;
++        let alpha = (150.0 + 105.0 * pulse) as u32;
++        let color = alpha << 24 | 0x00e8_708f;
++        for m in &self.kirana_chests.marks {
++            let (x, y, z) = (f64::from(m.pos[0]), f64::from(m.pos[1]), f64::from(m.pos[2]));
++            g.cuboid([x - 0.01, y - 0.01, z - 0.01], [x + 1.01, y + 1.01, z + 1.01], color, 4.0);
++        }
++    }
++
++    /// The same chests as soft light, so they and what is round them glow (blocks stop it, as they do
++    /// any light): a level that breathes between 7 and 10.
++    pub(super) fn kirana_chest_lights(&self) -> Vec<horizon_client::dynamic_light::Source> {
++        if self.kirana_chests.marks.is_empty() || !horizon_client::level_loading::kirana_mode() {
++            return Vec::new();
++        }
++        let level = (7.0 + 3.0 * ((self.kirana_chest_phase() * std::f32::consts::TAU).sin() * 0.5 + 0.5)).round() as u8;
++        self.kirana_chests
++            .marks
++            .iter()
++            .map(|m| horizon_client::dynamic_light::Source {
++                at: glam::DVec3::new(f64::from(m.pos[0]) + 0.5, f64::from(m.pos[1]) + 1.2, f64::from(m.pos[2]) + 0.5),
++                level,
++            })
++            .collect()
++    }
++
++    /// 0..1, once a second.
++    fn kirana_chest_phase(&self) -> f32 {
++        (self.visual_ticks() % 20) as f32 / 20.0
++    }
+ }
+-- 
+2.56.1
+

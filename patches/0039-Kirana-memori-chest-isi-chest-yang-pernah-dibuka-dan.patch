@@ -1,0 +1,1323 @@
+From 5bab390596bdde81e5ea935703e1676a864d8dd8 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 01:48:13 +0700
+Subject: [PATCH 39/40] Kirana: memori chest (isi chest yang pernah dibuka) dan
+ tanda di atas chest yang berisi barang yang dicari (tombol J sementara)
+
+---
+ crates/horizon-client/src/game.rs             |  11 +
+ .../src/game/interface/inventory_slots.rs     |   2 +
+ .../src/game/interface/kirana_chests.rs       | 247 ++++++
+ .../src/game/interface/kirana_music.rs        |  92 ++-
+ .../src/game/interface/kirana_teman.rs        | 744 ++++++++++++++++++
+ .../horizon-client/src/game/world/storage.rs  |   1 +
+ 6 files changed, 1093 insertions(+), 4 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_chests.rs
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_teman.rs
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 0b7c89c..f65e709 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1040,7 +1040,10 @@ struct Game<'a> {
+     kirana_hub: kirana_hub::KiranaHub,
+     /// Kirana's HUD layout (`kirana_hud`) and music widget (`kirana_music`).
+     kirana_hud: kirana_hud::KiranaHud,
++    kirana_chests: kirana_chests::Chests,
+     kirana_music: kirana_music::KiranaMusic,
++    /// Kirana's friends drawer (`kirana_teman`).
++    kirana_teman: kirana_teman::KiranaTeman,
+     lod_source_attempted: bool,
+     /// Whether the next far terrain created should arm its world-entry
+     /// first-load hold (`Lod::arm_first_load`).
+@@ -5649,7 +5652,9 @@ impl Game<'_> {
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_music_layers(batch);
++                self.draw_kirana_teman(batch);
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
++                self.draw_kirana_chest_marks(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+                 self.gui_layer("minecraft:subtitle_overlay", batch, |g, batch| {
+@@ -10188,6 +10193,10 @@ impl Game<'_> {
+             }
+             return;
+         }
++        // Kirana: the friends drawer takes the keys, clicks and wheel while it is open
++        if self.kirana_teman_event(&event) {
++            return;
++        }
+         let mut typed: Option<String> = None;
+         if let WindowEvent::KeyboardInput {
+             event: key_event, ..
+@@ -11706,7 +11715,9 @@ impl<'a> Game<'a> {
+             kirana_pause: Default::default(),
+             kirana_hub: Default::default(),
+             kirana_hud: Default::default(),
++            kirana_chests: Default::default(),
+             kirana_music: Default::default(),
++            kirana_teman: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+             far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/inventory_slots.rs b/crates/horizon-client/src/game/interface/inventory_slots.rs
+index 30e1c6e..7280a27 100644
+--- a/crates/horizon-client/src/game/interface/inventory_slots.rs
++++ b/crates/horizon-client/src/game/interface/inventory_slots.rs
+@@ -455,6 +455,8 @@ impl Game<'_> {
+                 }
+             };
+             let grey = rgba(64, 64, 64, 255);
++            // Kirana: what the open container holds, as its screen shows it
++            self.kirana_chest_observe();
+             match self
+                 .container
+                 .and_then(|k| self.world.block_entities.get(&k))
+diff --git a/crates/horizon-client/src/game/interface/kirana_chests.rs b/crates/horizon-client/src/game/interface/kirana_chests.rs
+new file mode 100644
+index 0000000..f59307f
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_chests.rs
+@@ -0,0 +1,247 @@
++//! Kirana's chest memory: what a chest held when the player last closed it (`kirana-chest.txt` in
++//! the world's folder, or `kirana-chest/<world>.txt` in the player folder when the game has none),
++//! and marks drawn over the chests that hold something asked for, seen through the blocks. Only
++//! chests the player has opened are known.
++use super::Game;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{hud::HudBatch, menu_style::hud_colour};
++use std::path::PathBuf;
++use std::time::{Duration, Instant};
++
++#[derive(Clone)]
++struct Chest {
++    dim: String,
++    pos: [i32; 3],
++    items: Vec<(String, u32)>,
++}
++
++/// A chest marked on screen.
++pub(super) struct Mark {
++    pos: [i32; 3],
++    label: String,
++    until: Instant,
++}
++
++#[derive(Default)]
++pub(super) struct Chests {
++    path: Option<PathBuf>,
++    list: Vec<Chest>,
++    pub(super) marks: Vec<Mark>,
++    /// What the open chest holds, as the last frame of its screen saw it; kept when the screen is gone.
++    pending: std::cell::RefCell<Vec<Chest>>,
++}
++
++const MARK_FOR: Duration = Duration::from_secs(300);
++
++impl Chests {
++    /// `dim x y z item:count,item:count` per line.
++    fn read(&mut self, path: &std::path::Path) {
++        self.path = Some(path.to_owned());
++        self.list.clear();
++        self.marks.clear();
++        let text = std::fs::read_to_string(path).unwrap_or_default();
++        for line in text.lines() {
++            let mut p = line.split(' ');
++            let (Some(dim), Some(x), Some(y), Some(z)) = (p.next(), p.next(), p.next(), p.next()) else { continue };
++            let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) else { continue };
++            let items = p
++                .next()
++                .unwrap_or("")
++                .split(',')
++                .filter_map(|e| e.rsplit_once(':'))
++                .filter_map(|(n, c)| Some((n.to_owned(), c.parse().ok()?)))
++                .collect();
++            self.list.push(Chest { dim: dim.to_owned(), pos: [x, y, z], items });
++        }
++    }
++    fn write(&self) {
++        let Some(path) = &self.path else { return };
++        let mut out = String::new();
++        for c in &self.list {
++            let items: Vec<String> = c.items.iter().map(|(n, k)| format!("{n}:{k}")).collect();
++            out.push_str(&format!("{} {} {} {} {}\n", c.dim, c.pos[0], c.pos[1], c.pos[2], items.join(",")));
++        }
++        if let Some(dir) = path.parent() {
++            let _ = std::fs::create_dir_all(dir);
++        }
++        let _ = std::fs::write(path, out);
++    }
++}
++
++fn nice(item: &str) -> String {
++    let id = item.trim_start_matches("minecraft:");
++    horizon_client::lang::get_or(&format!("item.minecraft.{id}"), &horizon_client::lang::get_or(&format!("block.minecraft.{id}"), &id.replace('_', " ")))
++}
++
++impl Game<'_> {
++    /// Where this world's chests are kept: its folder when the game has one, else (a game inside a
++    /// server of its own, as singleplayer runs) a file named for the world in the player folder.
++    fn kirana_chest_path(&self) -> PathBuf {
++        if !self.world_root.as_os_str().is_empty() {
++            return self.world_root.join("kirana-chest.txt");
++        }
++        let name = std::env::var("KIRANA_JUDUL").unwrap_or_else(|_| "dunia".into());
++        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
++        horizon_client::logging::player_dir().join("kirana-chest").join(format!("{safe}.txt"))
++    }
++    fn kirana_chests_ready(&mut self) {
++        let path = self.kirana_chest_path();
++        if self.kirana_chests.path.as_deref() != Some(path.as_path()) {
++            self.kirana_chests.read(&path);
++        }
++    }
++
++    /// Every frame of a chest's screen: what it holds now (both halves of a double chest).
++    pub(super) fn kirana_chest_observe(&self) {
++        if !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        let dim = format!("{:?}", self.dim);
++        let mut seen = Vec::new();
++        for (key, _) in self.container_parts() {
++            let Some(entity) = self.world.block_entities.get(&key) else { continue };
++            let mut items: Vec<(String, u32)> = Vec::new();
++            for stack in entity.slots().iter().flatten() {
++                match items.iter_mut().find(|(n, _)| **n == *stack.item) {
++                    Some((_, c)) => *c += stack.count,
++                    None => items.push((stack.item.to_string(), stack.count)),
++                }
++            }
++            seen.push(Chest { dim: dim.clone(), pos: [key.0, key.1, key.2], items });
++        }
++        if !seen.is_empty() {
++            *self.kirana_chests.pending.borrow_mut() = seen;
++        }
++    }
++
++    /// The chest screen is gone: what it last held goes into the memory (and the file).
++    pub(super) fn kirana_chest_commit(&mut self) {
++        let seen = std::mem::take(&mut *self.kirana_chests.pending.borrow_mut());
++        if seen.is_empty() {
++            return;
++        }
++        self.kirana_chests_ready();
++        for chest in seen {
++            self.kirana_chests.list.retain(|c| !(c.dim == chest.dim && c.pos == chest.pos));
++            if !chest.items.is_empty() {
++                self.kirana_chests.list.push(chest);
++            }
++        }
++        self.kirana_chests.write();
++    }
++
++    /// The chests holding something that matches `query` (an item id or a part of its name), nearest
++    /// first: position, item, how many (as the chest held it when last closed).
++    pub(super) fn kirana_chest_search(&mut self, query: &str) -> Vec<([i32; 3], String, u32)> {
++        self.kirana_chest_commit();
++        self.kirana_chests_ready();
++        let q = query.trim().to_lowercase().replace(' ', "_");
++        if q.is_empty() {
++            return Vec::new();
++        }
++        let dim = format!("{:?}", self.dim);
++        let me = self.player.as_ref().map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
++        let mut found = Vec::new();
++        for c in &self.kirana_chests.list {
++            if c.dim != dim {
++                continue;
++            }
++            for (name, count) in &c.items {
++                let words = nice(name).to_lowercase().replace(' ', "_");
++                if name.contains(&q) || words.contains(&q) {
++                    found.push((c.pos, name.clone(), *count));
++                }
++            }
++        }
++        found.sort_by(|a, b| {
++            let d = |p: [i32; 3]| (0..3).map(|i| (f64::from(p[i]) - me[i]).powi(2)).sum::<f64>();
++            d(a.0).total_cmp(&d(b.0))
++        });
++        found
++    }
++
++    /// Marks the (up to five nearest) chests holding `query` on screen; returns what was found as a
++    /// sentence for the answer.
++    pub(super) fn kirana_chest_mark(&mut self, query: &str) -> String {
++        let found = self.kirana_chest_search(query);
++        self.kirana_chests.marks.clear();
++        if found.is_empty() {
++            return format!("Tidak ada chest yang kamu tahu berisi \"{query}\".");
++        }
++        let until = Instant::now() + MARK_FOR;
++        for (pos, name, count) in found.iter().take(5) {
++            self.kirana_chests.marks.push(Mark { pos: *pos, label: format!("{} ×{count}", nice(name)), until });
++        }
++        let (pos, name, count) = &found[0];
++        format!("{} ×{count} ada di chest di {} {} {} (terdekat).", nice(name), pos[0], pos[1], pos[2])
++    }
++
++    pub(super) fn kirana_chest_clear_marks(&mut self) {
++        self.kirana_chests.marks.clear();
++    }
++
++    /// The marks over their chests, through the blocks: a pill with the item, how many and how far;
++    /// at the screen's edge, pointing the way, when the chest is off screen or behind.
++    pub(super) fn draw_kirana_chest_marks(&mut self, batch: &mut HudBatch) {
++        self.kirana_chest_commit();
++        if self.kirana_chests.marks.is_empty() || !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        let (Some((cam, yaw, pitch, fov)), Some(p)) = (self.locator_camera, &self.player) else { return };
++        let me = [p.position.x, p.position.y, p.position.z];
++        self.kirana_chests.marks.retain(|m| {
++            let d = (0..3).map(|i| (f64::from(m.pos[i]) + 0.5 - me[i]).powi(2)).sum::<f64>().sqrt();
++            m.until > Instant::now() && d > 3.0
++        });
++        let (gw, gh, k) = (batch.width, batch.height, batch.scale);
++        let (sy, cy) = (f64::from(yaw.to_radians()).sin(), f64::from(yaw.to_radians()).cos());
++        let (sp, cp) = (f64::from(pitch.to_radians()).sin(), f64::from(pitch.to_radians()).cos());
++        let forward = [-sy * cp, -sp, cy * cp];
++        let up = [-sy * sp, cp, cy * sp];
++        let right = [-cy, 0.0, -sy];
++        let focal = 1.0 / f64::from((fov / 2.0).to_radians()).tan();
++        let aspect = f64::from(gw / gh);
++        let marks: Vec<(String, f64, [f64; 3])> = self
++            .kirana_chests
++            .marks
++            .iter()
++            .map(|m| {
++                let o = [f64::from(m.pos[0]) + 0.5 - cam[0], f64::from(m.pos[1]) + 1.4 - cam[1], f64::from(m.pos[2]) + 0.5 - cam[2]];
++                let dot = |a: [f64; 3]| a[0] * o[0] + a[1] * o[1] + a[2] * o[2];
++                let dist = ((f64::from(m.pos[0]) + 0.5 - me[0]).powi(2) + (f64::from(m.pos[1]) + 0.5 - me[1]).powi(2) + (f64::from(m.pos[2]) + 0.5 - me[2]).powi(2)).sqrt();
++                (m.label.clone(), dist, [dot(right), dot(up), dot(forward)])
++            })
++            .collect();
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let d = k / ui.density;
++        let (sw, sh) = (gw * d, gh * d);
++        let c = |rgb: u32, a: f32| hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
++        for (label, dist, [r, u, depth]) in marks {
++            let behind = depth <= 0.05;
++            let (mut nx, mut ny) = if behind {
++                (if r >= 0.0 { 2.0 } else { -2.0 }, -1.0)
++            } else {
++                (r / depth * focal / aspect, u / depth * focal)
++            };
++            let edge = behind || nx.abs() > 0.9 || ny.abs() > 0.9;
++            nx = nx.clamp(-0.9, 0.9);
++            ny = ny.clamp(-0.85, 0.85);
++            let (px, py) = (((nx * 0.5 + 0.5) as f32) * sw, ((0.5 - ny * 0.5) as f32) * sh);
++            let arrow = if !edge { "" } else if nx < -0.5 { "◀ " } else if nx > 0.5 { "▶ " } else { "▲ " };
++            let text = format!("{arrow}{label} · {} m", dist.round() as i32);
++            let tw = ui.measure(Face::SemiBold, 12.0, &text);
++            let (w, h) = (tw + 28.0, 26.0);
++            let (x, y) = ((px - w / 2.0).clamp(4.0, (sw - w - 4.0).max(4.0)), (py - h).clamp(4.0, (sh - h - 4.0).max(4.0)));
++            ui.rounded(x - 2.0, y - 2.0, w + 4.0, h + 4.0, h / 2.0 + 2.0, c(0xe8708f, 0.22));
++            ui.rounded(x, y, w, h, h / 2.0, c(0x16131c, 0.88));
++            ui.border(x, y, w, h, h / 2.0, c(0xe8708f, 0.9));
++            ui.rounded(x + 9.0, y + h / 2.0 - 3.0, 6.0, 6.0, 3.0, c(0xe8708f, 1.0));
++            ui.text(Face::SemiBold, 12.0, x + 20.0, y + (h - 12.0 * 1.45) / 2.0, c(0xf4ece1, 1.0), &text);
++            if !edge {
++                // a small point under the pill, on the chest
++                ui.rounded(px - 3.0, y + h + 1.0, 6.0, 6.0, 3.0, c(0xe8708f, 1.0));
++            }
++        }
++        ui.finish();
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 0862b74..bef0bfe 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -29,7 +29,7 @@ const GAP: f32 = 8.0;
+ /// The compass between the bar and the lyric.
+ const KOMPAS_H: f32 = 30.0;
+ const CARD_W: f32 = 380.0;
+-const CARD_H: f32 = 214.0;
++const CARD_H: f32 = 242.0;
+ const CARD_H_STAT: f32 = 270.0;
+ const LYR1: f32 = 30.0;
+ const LYR3: f32 = 66.0;
+@@ -65,6 +65,8 @@ enum Hit {
+     Tab(u8),
+     Gear,
+     Seek,
++    /// The volume track on the open card.
++    Volume,
+     /// The open card itself: a click on it that is no button does nothing.
+     Card,
+ }
+@@ -76,6 +78,8 @@ pub(super) enum Control {
+     Next,
+     /// Jump to this fraction of the song.
+     Seek(f32),
++    /// The player's own volume, 0..1.
++    Volume(f32),
+ }
+ 
+ impl Control {
+@@ -85,10 +89,27 @@ impl Control {
+             Control::PlayPause => "PlayPause",
+             Control::Next => "Next",
+             Control::Seek(_) => "SetPosition",
++            Control::Volume(_) => "Volume",
+         }
+     }
+ }
+ 
++/// How much the bar is swollen `at` seconds after a song change: up fast, held, then settling
++/// back (1.0 = its own size).
++fn swell_curve(t: f32) -> f32 {
++    let e = if t < 0.28 {
++        1.0 - (1.0 - t / 0.28).powi(3)
++    } else if t < 1.9 {
++        1.0
++    } else if t < 2.6 {
++        let u = (t - 1.9) / 0.7;
++        1.0 - u * u * (3.0 - 2.0 * u)
++    } else {
++        0.0
++    };
++    1.0 + 0.22 * e
++}
++
+ /// What the player plays now, as the thread last read it.
+ #[derive(Clone, Debug, Default)]
+ pub(super) struct Song {
+@@ -103,6 +124,8 @@ pub(super) struct Song {
+     /// The cover's address and the player's track id (for seeking).
+     pub art: String,
+     pub track: String,
++    /// The player's volume 0..1, when it has one.
++    pub volume: Option<f32>,
+     /// Line-synced lyrics: (start in seconds, line). None while looking, empty when none.
+     pub lyrics: Option<Arc<Vec<(f64, String)>>>,
+ }
+@@ -142,6 +165,11 @@ pub(super) struct KiranaMusic {
+     pub(super) keys: String,
+     /// The line shown and when it changed (its words fade in).
+     line: Option<(usize, Instant)>,
++    /// The song the bar showed last, and when it changed (the bar swells for a moment).
++    shown_key: String,
++    pulse_at: Option<Instant>,
++    /// A volume the player just set, shown until the next read catches up.
++    volume_set: Option<(f32, Instant)>,
+ }
+ 
+ impl KiranaMusic {
+@@ -244,6 +272,11 @@ fn read(player: &str) -> Option<Song> {
+         _ => String::new(),
+     };
+     let micros = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0) / 1e6;
++    // asked apart: a player without a volume still shows its song
++    let volume = busctl(&["--json=short", "get-property", player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Volume"])
++        .and_then(|o| serde_json::from_str::<serde_json::Value>(o.lines().next()?).ok())
++        .and_then(|v| v["data"].as_f64())
++        .map(|v| (v as f32).clamp(0.0, 1.0));
+     Some(Song {
+         player: player.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next().unwrap_or_default().to_owned(),
+         title,
+@@ -254,6 +287,7 @@ fn read(player: &str) -> Option<Song> {
+         length: micros(&m["mpris:length"]["data"]),
+         art: m["mpris:artUrl"]["data"].as_str().unwrap_or_default().to_owned(),
+         track: m["mpris:trackid"]["data"].as_str().unwrap_or_default().to_owned(),
++        volume,
+         lyrics: None,
+     })
+ }
+@@ -269,7 +303,7 @@ fn watch(song: Arc<Mutex<Option<Song>>>, cover: Arc<Mutex<Option<Cover>>>, rx: m
+     loop {
+         // the playing one first, then any paused
+         let found = if demo {
+-            Some(Song { player: "spotify".into(), title: "Evaluasi".into(), artist: "Hindia".into(), playing: true, position: 24.0 + started.elapsed().as_secs_f64(), read_at: Some(Instant::now()), length: 263.0, art: String::new(), track: String::new(), lyrics: None })
++            Some(Song { player: "spotify".into(), title: "Evaluasi".into(), artist: "Hindia".into(), playing: true, position: 24.0 + started.elapsed().as_secs_f64(), read_at: Some(Instant::now()), length: 263.0, art: String::new(), track: String::new(), volume: Some(0.6), lyrics: None })
+         } else {
+             let mut best: Option<Song> = None;
+             for p in players() {
+@@ -329,6 +363,8 @@ fn watch(song: Arc<Mutex<Option<Song>>>, cover: Arc<Mutex<Option<Cover>>>, rx: m
+                             let micros = ((f.clamp(0.0, 1.0) as f64) * length * 1e6) as i64;
+                             busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition", "ox", &track, &micros.to_string()]);
+                         }
++                    } else if let Control::Volume(v) = c {
++                        busctl(&["set-property", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Volume", "d", &format!("{:.3}", v.clamp(0.0, 1.0))]);
+                     } else {
+                         busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
+                     }
+@@ -667,7 +703,7 @@ impl Game<'_> {
+         self.kirana_music.start();
+         self.kirana_sys_refresh();
+         let song = self.kirana_music.song().or_else(|| {
+-            editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])), ..Song::default() })
++            editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, volume: Some(0.6), lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])), ..Song::default() })
+         });
+         let needs_song = !matches!(part, Part::Clock | Part::Stat);
+         if song.is_none() && needs_song {
+@@ -695,6 +731,23 @@ impl Game<'_> {
+         let accent = cover_accent.unwrap_or_else(|| accent_of(&song.title, &song.artist));
+         let now = song.now();
+         let open_e = self.kirana_music.open_value();
++        // a new song makes the bar swell for a moment, then settle back
++        if matches!(part, Part::Bar | Part::Both) && !editing && !song.title.is_empty() {
++            let key = format!("{}\u{1}{}", song.artist, song.title);
++            if key != self.kirana_music.shown_key {
++                self.kirana_music.shown_key = key;
++                self.kirana_music.pulse_at = Some(Instant::now());
++            }
++        }
++        let swell = match self.kirana_music.pulse_at {
++            Some(at) if at.elapsed().as_secs_f32() < 2.6 => swell_curve(at.elapsed().as_secs_f32()),
++            Some(_) => {
++                self.kirana_music.pulse_at = None;
++                1.0
++            }
++            None => 1.0,
++        };
++        let volume = self.kirana_music.volume_set.filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(v, _)| v).or(song.volume);
+         let sys_fps = self.kirana_hud.sys.fps;
+         let sys_ping = self.kirana_hud.sys.ping;
+         let tab = self.kirana_music.tab;
+@@ -717,7 +770,7 @@ impl Game<'_> {
+         let ga = super::kirana_hud::glass_alpha();
+         let mut covers: Vec<[f32; 4]> = Vec::new();
+         // the chips and a lyric of its own step aside for the open card
+-        let side = (CARD_W - PILL_W) / 2.0 * open_e * to_gui;
++        let side = ((CARD_W - PILL_W) / 2.0 * open_e + (swell - 1.0) * PILL_W / 2.0 * (1.0 - open_e)) * to_gui;
+         match part {
+             Part::Clock => self.kirana_hud.set_offset(super::kirana_hud::JAM, [-side, 0.0]),
+             Part::Stat => self.kirana_hud.set_offset(super::kirana_hud::STAT, [side, 0.0]),
+@@ -764,6 +817,7 @@ impl Game<'_> {
+                 ui.text(Face::SemiBold, 11.5, x + STAT_W - 12.0 - fw, y + (CHIP_H - 11.5 * 1.45) / 2.0, col(accent, 1.0), &fps);
+             }
+             Part::Bar | Part::Both => {
++                let pill_start = ui.batch.vertices.len();
+                 let hits_empty = Vec::new();
+                 let mut hits: Vec<([f32; 4], Hit)> = hits_empty;
+                 // the bar grows into the card
+@@ -875,6 +929,21 @@ impl Game<'_> {
+                             draw_icon(&mut ui, g, bx - sz / 2.0, cyy - sz / 2.0, sz, col(if big { INK } else { CREAM }, 0.95 * a));
+                             hits.push(([bx - r, cyy - r, r * 2.0, r * 2.0], Hit::Ctl(c)));
+                         }
++                        // volume: its label, the track with its knob, the percent
++                        let (vx, vy) = (cx + 16.0, py + 226.0);
++                        ui.text(Face::Mono, 10.0, vx, vy - 4.0, col(CREAM, 0.6 * a), "Volume");
++                        if let Some(v) = volume {
++                            let (tx, tw) = (vx + 58.0, CARD_W - 32.0 - 58.0 - 44.0);
++                            ui.rounded(tx, vy, tw, 5.0, 2.5, col(0xffffff, 0.14 * a));
++                            ui.rounded(tx, vy, (tw * v).max(5.0), 5.0, 2.5, col(accent, a));
++                            ui.rounded(tx + tw * v - 6.0, vy - 3.5, 12.0, 12.0, 6.0, col(CREAM, a));
++                            let pct = format!("{}%", (v * 100.0).round() as u32);
++                            let pw = ui.measure(Face::SemiBold, 11.0, &pct);
++                            ui.text(Face::SemiBold, 11.0, vx + CARD_W - 32.0 - pw, vy - 5.0, col(CREAM, 0.9 * a), &pct);
++                            hits.push(([tx, vy - 8.0, tw, 22.0], Hit::Volume));
++                        } else {
++                            ui.text(Face::Regular, 10.5, vx + 58.0, vy - 5.0, col(CREAM, 0.4 * a), "pemutar ini tidak punya kontrol volume");
++                        }
+                     } else {
+                         // Statistik: FPS with its history, CPU and RAM bars, the rest as chips
+                         let x0 = cx + 16.0;
+@@ -927,6 +996,10 @@ impl Game<'_> {
+                     }
+                 }
+                 self.kirana_music.hits = hits.into_iter().map(|([x, y, w, h], hit)| ([x * to_gui, y * to_gui, w * to_gui, h * to_gui], hit)).collect();
++                if swell > 1.0005 && open_e < 0.01 {
++                    let c = [(px + PILL_W / 2.0) * to_gui, (py + PILL_H / 2.0) * to_gui];
++                    ui.batch.place_since(pill_start, c, c, swell);
++                }
+                 // the lyric under the bar when it is one with it
+                 if !matches!(part, Part::Both) {
+                 } else if show_lyrics && let Some(lines) = song.lyrics.clone().filter(|l| !l.is_empty()) {
+@@ -947,9 +1020,14 @@ impl Game<'_> {
+         if !covers.is_empty()
+             && let Some(rect) = self.kirana_music.cover_rect
+         {
++            let from = batch.vertices.len();
+             for [x, y, w, h] in covers {
+                 batch.rect_uv(x * to_gui, y * to_gui, w * to_gui, h * to_gui, rect, u32::MAX);
+             }
++            if swell > 1.0005 && open_e < 0.01 {
++                let c = [(px + PILL_W / 2.0) * to_gui, (py + PILL_H / 2.0) * to_gui];
++                batch.place_since(from, c, c, swell);
++            }
+         }
+     }
+ 
+@@ -986,6 +1064,12 @@ impl Game<'_> {
+                 self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
+             }
+             Hit::Seek => self.kirana_music.send(Control::Seek(((x - r[0]) / r[2]).clamp(0.0, 1.0))),
++            Hit::Volume => {
++                let v = ((x - r[0]) / r[2]).clamp(0.0, 1.0);
++                let v = if v < 0.03 { 0.0 } else if v > 0.97 { 1.0 } else { v };
++                self.kirana_music.volume_set = Some((v, Instant::now()));
++                self.kirana_music.send(Control::Volume(v));
++            }
+         }
+         true
+     }
+diff --git a/crates/horizon-client/src/game/interface/kirana_teman.rs b/crates/horizon-client/src/game/interface/kirana_teman.rs
+new file mode 100644
+index 0000000..99018a7
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_teman.rs
+@@ -0,0 +1,744 @@
++//! Kirana's friends drawer: the launcher's Teman tab inside the game. U (or a click on the small tab
++//! at the right edge while the mouse is free) opens it: friends and who is online, requests, the
++//! party, and a conversation with a friend or the party, with a box to type in.
++//!
++//! The game holds no account. The `kirana mesin` wrapper that started it is signed in and talks to the
++//! server; the two share a folder (`KIRANA_TEMAN_DIR`): the wrapper rewrites `state.json`, this file
++//! appends one JSON command per line to `cmd.jsonl` (see `crates/launcher/src/ingame.rs`).
++use std::io::Write;
++use std::path::PathBuf;
++use std::time::{Duration, Instant, SystemTime};
++
++use serde_json::{Value, json};
++use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
++use winit::keyboard::{KeyCode, PhysicalKey};
++
++use super::{Game, Screen};
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{hud::HudBatch, menu_style::hud_colour};
++
++const INK: u32 = 0x16131c;
++const PANEL: u32 = 0x1d1924;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const GOLD: u32 = 0xf2c46d;
++const GREEN: u32 = 0x62d394;
++const AVATARS: [u32; 6] = [0xe8708f, 0xf2c46d, 0x62d394, 0x6fb1f0, 0xb48cf0, 0xf09a6f];
++const MAX_TEXT: usize = 400;
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++fn inside(p: (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
++    p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h
++}
++
++/// What a place on the drawer does.
++#[derive(Clone, Debug, PartialEq)]
++enum Act {
++    Close,
++    Back,
++    Handle,
++    FocusAdd,
++    AddFriend,
++    Chat(Option<String>),
++    FocusInput,
++    Send,
++    Accept(String),
++    Remove(String),
++    Invite(String),
++    Join(String),
++    Leave,
++    Kick(String),
++}
++
++#[derive(Default, Clone, Copy, PartialEq)]
++enum Focus {
++    #[default]
++    None,
++    Add,
++    Chat,
++}
++
++#[derive(Default)]
++pub(super) struct KiranaTeman {
++    dir: Option<PathBuf>,
++    checked: Option<Instant>,
++    stamp: Option<SystemTime>,
++    data: Value,
++    loaded: bool,
++    open: bool,
++    /// The conversation shown: `Some(None)` is the party's.
++    chat: Option<Option<String>>,
++    focus: Focus,
++    draft: String,
++    add: String,
++    /// How far up the list / the conversation is scrolled, in dp.
++    scroll: f32,
++    to_dp: f32,
++    hits: Vec<([f32; 4], Act)>,
++    seen_news: u64,
++    toast: Option<(String, Instant)>,
++}
++
++impl KiranaTeman {
++    fn available(&mut self) -> bool {
++        if self.dir.is_none() {
++            self.dir = std::env::var_os("KIRANA_TEMAN_DIR").map(PathBuf::from);
++        }
++        self.dir.is_some()
++    }
++
++    /// Reads the wrapper's state when it changed (looked at a few times a second).
++    fn refresh(&mut self) {
++        let Some(dir) = &self.dir else { return };
++        if self.checked.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
++            return;
++        }
++        self.checked = Some(Instant::now());
++        let path = dir.join("state.json");
++        let Ok(stamp) = std::fs::metadata(&path).and_then(|m| m.modified()) else { return };
++        if self.stamp == Some(stamp) {
++            return;
++        }
++        let Ok(text) = std::fs::read_to_string(&path) else { return };
++        let Ok(data) = serde_json::from_str::<Value>(&text) else { return };
++        self.stamp = Some(stamp);
++        let news = data["news"].as_array().cloned().unwrap_or_default();
++        let latest = news.iter().filter_map(|n| n["id"].as_u64()).max().unwrap_or(0);
++        if !self.loaded {
++            self.loaded = true;
++            self.seen_news = latest;
++        } else if let Some(n) = news.iter().find(|n| n["id"].as_u64().is_some_and(|i| i > self.seen_news)) {
++            self.toast = n["text"].as_str().map(|t| (t.to_owned(), Instant::now()));
++            self.seen_news = n["id"].as_u64().unwrap_or(self.seen_news);
++        }
++        self.data = data;
++    }
++
++    fn command(&self, cmd: Value) {
++        let Some(dir) = &self.dir else { return };
++        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("cmd.jsonl")) {
++            let _ = writeln!(f, "{cmd}");
++        }
++    }
++
++    fn signed_in(&self) -> bool {
++        self.data["username"].is_string()
++    }
++
++    fn unread_total(&self) -> u64 {
++        self.data["unread"].as_object().map(|m| m.values().filter_map(Value::as_u64).sum()).unwrap_or(0)
++    }
++
++    fn online(&self) -> usize {
++        self.data["friends"].as_array().map(|f| f.iter().filter(|f| f["online"].as_bool() == Some(true)).count()).unwrap_or(0)
++    }
++
++    fn me(&self) -> &str {
++        self.data["username"].as_str().unwrap_or("")
++    }
++
++    fn leading(&self) -> bool {
++        let p = &self.data["party"];
++        p.is_object() && p["leader"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(self.me()))
++    }
++
++    fn in_party(&self, name: &str) -> bool {
++        self.data["party"]["members"].as_array().is_some_and(|m| m.iter().any(|f| f["username"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(name))))
++    }
++
++    fn close_chat(&mut self) {
++        if self.chat.take().is_some() {
++            self.command(json!({ "c": "close" }));
++        }
++        self.focus = Focus::None;
++        self.draft.clear();
++        self.scroll = 0.0;
++    }
++
++    fn run(&mut self, act: Act) -> bool {
++        match act {
++            Act::Close => return true,
++            Act::Handle => self.open = true,
++            Act::Back => self.close_chat(),
++            Act::FocusAdd => self.focus = Focus::Add,
++            Act::FocusInput => self.focus = Focus::Chat,
++            Act::AddFriend => self.submit_add(),
++            Act::Send => self.submit_chat(),
++            Act::Chat(with) => {
++                self.command(json!({ "c": "open", "with": with }));
++                self.chat = Some(with);
++                self.focus = Focus::Chat;
++                self.draft.clear();
++                self.scroll = 0.0;
++            }
++            Act::Accept(n) => self.command(json!({ "c": "accept", "name": n })),
++            Act::Remove(n) => self.command(json!({ "c": "remove", "name": n })),
++            Act::Invite(n) => self.command(json!({ "c": "invite", "name": n })),
++            Act::Join(p) => self.command(json!({ "c": "join", "party": p })),
++            Act::Leave => self.command(json!({ "c": "leave" })),
++            Act::Kick(n) => self.command(json!({ "c": "kick", "name": n })),
++        }
++        false
++    }
++
++    fn submit_add(&mut self) {
++        let name = self.add.trim().to_owned();
++        if !name.is_empty() {
++            self.command(json!({ "c": "add", "name": name }));
++            self.add.clear();
++        }
++    }
++
++    fn submit_chat(&mut self) {
++        let text = self.draft.trim().to_owned();
++        if let Some(with) = &self.chat
++            && !text.is_empty()
++        {
++            self.command(json!({ "c": "send", "to": with, "text": text }));
++            self.draft.clear();
++            self.scroll = 0.0;
++        }
++    }
++
++    fn field(&mut self) -> Option<&mut String> {
++        match self.focus {
++            Focus::Add => Some(&mut self.add),
++            Focus::Chat => Some(&mut self.draft),
++            Focus::None => None,
++        }
++    }
++}
++
++impl Game<'_> {
++    fn teman_close(&mut self) {
++        self.kirana_teman.open = false;
++        self.kirana_teman.close_chat();
++        if self.screen == Screen::Playing {
++            self.capture(true);
++        }
++    }
++
++    /// Keys, clicks and the wheel for the drawer; true when it took `event`.
++    pub(in crate::game) fn kirana_teman_event(&mut self, event: &WindowEvent) -> bool {
++        if !horizon_client::level_loading::kirana_mode() || !self.kirana_teman.available() {
++            return false;
++        }
++        if self.screen != Screen::Playing {
++            self.kirana_teman.open = false;
++            return false;
++        }
++        let open = self.kirana_teman.open;
++        match event {
++            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
++                let PhysicalKey::Code(code) = key.physical_key else { return open };
++                if !open {
++                    let plain = !self.modifiers.alt_key() && !self.modifiers.control_key() && !self.modifiers.super_key();
++                    if code == KeyCode::KeyU && plain && !key.repeat && self.captured {
++                        self.kirana_teman.open = true;
++                        self.capture(false);
++                        return true;
++                    }
++                    return false;
++                }
++                let t = &mut self.kirana_teman;
++                match code {
++                    KeyCode::Escape => {
++                        if t.focus != Focus::None && t.chat.is_none() {
++                            t.focus = Focus::None;
++                        } else if t.chat.is_some() {
++                            t.close_chat();
++                        } else {
++                            self.teman_close();
++                        }
++                    }
++                    KeyCode::Enter | KeyCode::NumpadEnter => match t.focus {
++                        Focus::Add => t.submit_add(),
++                        Focus::Chat => t.submit_chat(),
++                        Focus::None => {}
++                    },
++                    KeyCode::Backspace => {
++                        if let Some(f) = t.field() {
++                            f.pop();
++                        }
++                    }
++                    KeyCode::KeyU if t.focus == Focus::None => self.teman_close(),
++                    _ => {
++                        if let Some(text) = key.text.as_deref()
++                            && let Some(f) = t.field()
++                        {
++                            for c in text.chars().filter(|c| !c.is_control()) {
++                                if f.chars().count() < MAX_TEXT {
++                                    f.push(c);
++                                }
++                            }
++                        }
++                    }
++                }
++                true
++            }
++            WindowEvent::MouseInput { state, button, .. } => {
++                if !open {
++                    // the tab at the right edge, while the mouse is free
++                    if *state == ElementState::Pressed
++                        && *button == MouseButton::Left
++                        && !self.captured
++                        && self.kirana_teman.signed_in()
++                        && self.kirana_teman.hits.iter().any(|(r, a)| *a == Act::Handle && inside(self.teman_cursor(), *r))
++                    {
++                        self.kirana_teman.open = true;
++                        return true;
++                    }
++                    return false;
++                }
++                if *state == ElementState::Pressed && *button == MouseButton::Left {
++                    let p = self.teman_cursor();
++                    let hit = self.kirana_teman.hits.iter().rev().find(|(r, _)| inside(p, *r)).map(|(_, a)| a.clone());
++                    match hit {
++                        Some(a) => {
++                            self.audio.play_button_click();
++                            if self.kirana_teman.run(a) {
++                                self.teman_close();
++                            }
++                        }
++                        None => self.kirana_teman.focus = Focus::None,
++                    }
++                }
++                true
++            }
++            WindowEvent::MouseWheel { delta, .. } if open => {
++                let y = match delta {
++                    MouseScrollDelta::LineDelta(_, y) => *y * 40.0,
++                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
++                };
++                self.kirana_teman.scroll = (self.kirana_teman.scroll + y).max(0.0);
++                true
++            }
++            _ => false,
++        }
++    }
++
++    fn teman_cursor(&self) -> (f32, f32) {
++        let k = self.kirana_teman.to_dp;
++        (self.cursor.0 * k, self.cursor.1 * k)
++    }
++
++    /// The drawer, or just its tab / a toast while it is closed.
++    pub(super) fn draw_kirana_teman(&mut self, batch: &mut HudBatch) {
++        if !horizon_client::level_loading::kirana_mode() || !self.kirana_teman.available() || self.screen != Screen::Playing {
++            return;
++        }
++        self.kirana_teman.refresh();
++        let free = !self.captured;
++        let scale = batch.scale;
++        let atlas = &self.gui.atlas;
++        let mut ui = Ui::new(atlas, batch, self.cursor);
++        let t = &mut self.kirana_teman;
++        t.to_dp = scale / ui.density;
++        t.hits.clear();
++        if !t.signed_in() {
++            if t.open {
++                let (sw, sh) = (ui.w, ui.h);
++                let (w, h) = (300.0, 120.0);
++                let (x, y) = (sw - w - 12.0, (sh - h) / 2.0);
++                ui.rounded(x, y, w, h, 18.0, col(PANEL, 0.97));
++                ui.text(Face::SemiBold, 14.0, x + 20.0, y + 22.0, col(CREAM, 1.0), "Belum masuk");
++                ui.text(Face::Regular, 11.5, x + 20.0, y + 50.0, col(CREAM, 0.6), "masuk dari launcher Kirana (menu Teman)");
++                ui.text(Face::Regular, 11.5, x + 20.0, y + 68.0, col(CREAM, 0.6), "supaya teman muncul di sini");
++                t.hits.push(([0.0, 0.0, sw, sh], Act::Close));
++            }
++            ui.finish();
++            return;
++        }
++        if t.open {
++            draw_drawer(&mut ui, t);
++        } else {
++            draw_tab(&mut ui, t, free);
++        }
++        ui.finish();
++    }
++}
++
++fn avatar(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, name: &str, online: bool) {
++    let hue = AVATARS[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % AVATARS.len()];
++    ui.rounded(x, y, size, size, size / 2.0, col(hue, if online { 0.95 } else { 0.5 }));
++    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
++    let w = ui.measure(Face::SemiBold, size * 0.45, &letter);
++    ui.text(Face::SemiBold, size * 0.45, x + (size - w) / 2.0, y + size * 0.26, col(INK, 1.0), &letter);
++    if online {
++        let d = size * 0.3;
++        ui.rounded(x + size - d, y + size - d, d, d, d / 2.0, col(GREEN, 1.0));
++        ui.border(x + size - d, y + size - d, d, d, d / 2.0, col(PANEL, 1.0));
++    }
++}
++
++fn fit(ui: &Ui<'_>, face: Face, size: f32, text: &str, room: f32) -> String {
++    if ui.measure(face, size, text) <= room {
++        return text.to_owned();
++    }
++    let mut chars: Vec<char> = text.chars().collect();
++    while chars.pop().is_some() {
++        let t = chars.iter().collect::<String>() + "…";
++        if ui.measure(face, size, &t) <= room {
++            return t;
++        }
++    }
++    String::new()
++}
++
++/// Words laid out in lines no wider than `room`; a word longer than a line is cut.
++fn wrap(ui: &Ui<'_>, size: f32, text: &str, room: f32) -> Vec<String> {
++    let mut lines: Vec<String> = Vec::new();
++    let mut line = String::new();
++    for word in text.split_whitespace() {
++        let tried = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
++        if ui.measure(Face::Regular, size, &tried) <= room {
++            line = tried;
++            continue;
++        }
++        if !line.is_empty() {
++            lines.push(std::mem::take(&mut line));
++        }
++        let mut piece = String::new();
++        for c in word.chars() {
++            piece.push(c);
++            if ui.measure(Face::Regular, size, &piece) > room && piece.chars().count() > 1 {
++                let last = piece.pop().unwrap_or(c);
++                lines.push(std::mem::take(&mut piece));
++                piece.push(last);
++            }
++        }
++        line = piece;
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    if lines.is_empty() {
++        lines.push(String::new());
++    }
++    lines
++}
++
++fn button(ui: &mut Ui<'_>, t: &mut KiranaTeman, r: [f32; 4], label: &str, act: Act, primary: bool) {
++    let over = inside(ui.cursor, r);
++    let fill = if primary { col(ROSE, if over { 0.95 } else { 0.8 }) } else { col(0xffffff, if over { 0.16 } else { 0.08 }) };
++    ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, fill);
++    let w = ui.measure(Face::SemiBold, 11.0, label);
++    ui.text(Face::SemiBold, 11.0, r[0] + (r[2] - w) / 2.0, r[1] + (r[3] - 16.0) / 2.0, col(if primary { INK } else { CREAM }, 0.95), label);
++    t.hits.push((r, act));
++}
++
++/// A line to type in, with its caret while it has the focus.
++fn input(ui: &mut Ui<'_>, r: [f32; 4], text: &str, hint: &str, focused: bool) {
++    ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, col(0xffffff, if focused { 0.12 } else { 0.07 }));
++    if focused {
++        ui.border(r[0], r[1], r[2], r[3], r[3] / 2.0, col(ROSE, 0.7));
++    }
++    let room = r[2] - 28.0;
++    let ty = r[1] + (r[3] - 17.0) / 2.0;
++    if text.is_empty() {
++        ui.text(Face::Regular, 12.0, r[0] + 14.0, ty, col(CREAM, 0.35), hint);
++    }
++    // the end of what is typed stays in view
++    let mut shown: Vec<char> = text.chars().collect();
++    while shown.len() > 1 && ui.measure(Face::Regular, 12.0, &shown.iter().collect::<String>()) > room {
++        shown.remove(0);
++    }
++    let shown: String = shown.into_iter().collect();
++    let w = ui.text(Face::Regular, 12.0, r[0] + 14.0, ty, col(CREAM, 0.95), &shown);
++    let blink = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() / 500 % 2 == 0).unwrap_or(true);
++    if focused && blink {
++        ui.rounded(r[0] + 14.0 + w + 1.0, ty + 1.0, 1.5, 14.0, 0.0, col(CREAM, 0.9));
++    }
++}
++
++/// The small tab at the right edge: U, how many are online, a dot when something was not read.
++fn draw_tab(ui: &mut Ui<'_>, t: &mut KiranaTeman, free: bool) {
++    let (sw, sh) = (ui.w, ui.h);
++    let unread = t.unread_total();
++    if let Some((text, at)) = &t.toast {
++        if at.elapsed() > Duration::from_secs(5) {
++            t.toast = None;
++        } else {
++            let text = fit(ui, Face::Medium, 12.0, text, 260.0);
++            let w = ui.measure(Face::Medium, 12.0, &text) + 36.0;
++            let (x, y) = (sw - w - 14.0, 74.0);
++            ui.rounded(x, y, w, 34.0, 17.0, col(PANEL, 0.94));
++            ui.border(x, y, w, 34.0, 17.0, col(ROSE, 0.5));
++            ui.text(Face::Medium, 12.0, x + 18.0, y + 9.0, col(CREAM, 0.95), &text);
++        }
++    }
++    if !free && unread == 0 {
++        return;
++    }
++    let r = [sw - 30.0, sh / 2.0 - 36.0, 30.0, 72.0];
++    let over = inside(ui.cursor, r);
++    ui.rounded(r[0], r[1], r[2] + 14.0, r[3], 14.0, col(PANEL, if over { 0.98 } else { 0.86 }));
++    ui.border(r[0], r[1], r[2] + 14.0, r[3], 14.0, col(ROSE, if over { 0.7 } else { 0.3 }));
++    let u = "U";
++    let w = ui.measure(Face::Mono, 12.0, u);
++    ui.text(Face::Mono, 12.0, r[0] + (r[2] - w) / 2.0 - 2.0, r[1] + 11.0, col(GOLD, 0.95), u);
++    let n = t.online().to_string();
++    let w = ui.measure(Face::SemiBold, 14.0, &n);
++    ui.rounded(r[0] + 6.0, r[1] + 38.0, 6.0, 6.0, 3.0, col(GREEN, 1.0));
++    ui.text(Face::SemiBold, 14.0, r[0] + 16.0 + (10.0 - w).max(0.0) / 2.0 - 2.0, r[1] + 33.0, col(CREAM, 0.95), &n);
++    if unread > 0 {
++        ui.rounded(r[0] - 4.0, r[1] - 4.0, 16.0, 16.0, 8.0, col(ROSE, 1.0));
++        let n = unread.min(9).to_string();
++        let w = ui.measure(Face::SemiBold, 10.0, &n);
++        ui.text(Face::SemiBold, 10.0, r[0] + 4.0 - w / 2.0, r[1] - 1.0, col(INK, 1.0), &n);
++    }
++    if free {
++        t.hits.push(([r[0], r[1], r[2] + 14.0, r[3]], Act::Handle));
++    }
++}
++
++enum Row {
++    Head(String),
++    Info(String),
++    Friend { name: String, status: String, online: bool, unread: u64 },
++    Incoming(String),
++    Outgoing(String),
++    Invite { party: String, from: String },
++    Member { name: String, leader: bool },
++    PartyChat,
++}
++
++impl Row {
++    fn height(&self) -> f32 {
++        match self {
++            Row::Head(_) => 30.0,
++            Row::Info(_) => 24.0,
++            Row::Friend { .. } => 52.0,
++            Row::Incoming(_) | Row::Invite { .. } => 48.0,
++            Row::Outgoing(_) | Row::Member { .. } => 42.0,
++            Row::PartyChat => 44.0,
++        }
++    }
++}
++
++fn rows(t: &KiranaTeman) -> Vec<Row> {
++    let d = &t.data;
++    let text = |v: &Value| v.as_str().unwrap_or("").to_owned();
++    let mut out = Vec::new();
++    for i in d["invites"].as_array().into_iter().flatten() {
++        out.push(Row::Invite { party: text(&i["party"]), from: text(&i["from"]) });
++    }
++    if let Some(p) = d["party"].as_object() {
++        out.push(Row::Head("PARTY".into()));
++        let leader = p.get("leader").map(text).unwrap_or_default();
++        for m in p.get("members").and_then(Value::as_array).into_iter().flatten() {
++            let name = text(&m["username"]);
++            out.push(Row::Member { leader: name.eq_ignore_ascii_case(&leader), name });
++        }
++        out.push(Row::PartyChat);
++    }
++    let incoming: Vec<_> = d["incoming"].as_array().into_iter().flatten().map(text).collect();
++    if !incoming.is_empty() {
++        out.push(Row::Head("PERMINTAAN TEMAN".into()));
++        out.extend(incoming.into_iter().map(Row::Incoming));
++    }
++    let mut friends: Vec<&Value> = d["friends"].as_array().into_iter().flatten().collect();
++    friends.sort_by_key(|f| (f["online"].as_bool() != Some(true), text(&f["username"]).to_lowercase()));
++    out.push(Row::Head(format!("TEMAN · {} online", t.online())));
++    if friends.is_empty() {
++        out.push(Row::Info("belum ada teman, tambahkan di atas".into()));
++    }
++    for f in friends {
++        let name = text(&f["username"]);
++        let unread = d["unread"][&name].as_u64().unwrap_or(0);
++        out.push(Row::Friend { status: text(&f["status"]), online: f["online"].as_bool() == Some(true), name, unread });
++    }
++    let outgoing: Vec<_> = d["outgoing"].as_array().into_iter().flatten().map(text).collect();
++    if !outgoing.is_empty() {
++        out.push(Row::Head("MENUNGGU DITERIMA".into()));
++        out.extend(outgoing.into_iter().map(Row::Outgoing));
++    }
++    out
++}
++
++fn draw_drawer(ui: &mut Ui<'_>, t: &mut KiranaTeman) {
++    let (sw, sh) = (ui.w, ui.h);
++    ui.rounded(0.0, 0.0, sw, sh, 0.0, col(INK, 0.35));
++    let w = (sw * 0.42).clamp(300.0, 380.0);
++    let (x, y, h) = (sw - w - 12.0, 12.0, sh - 24.0);
++    ui.rounded(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 21.0, col(0xffffff, 0.08));
++    ui.rounded(x, y, w, h, 20.0, col(PANEL, 0.97));
++    let left = x + 18.0;
++    let inner = w - 36.0;
++    let on = t.data["connected"].as_bool() == Some(true);
++    ui.text(Face::Mono, 10.0, left, y + 16.0, col(GOLD, 0.95), "KIRANA");
++    let who = fit(ui, Face::SemiBold, 17.0, if t.chat.is_some() { "" } else { "Teman" }, inner - 90.0);
++    ui.text(Face::SemiBold, 17.0, left, y + 30.0, col(CREAM, 1.0), &who);
++    ui.rounded(left + 66.0, y + 38.0, 7.0, 7.0, 3.5, col(if on { GREEN } else { 0xe05555 }, 1.0));
++    let me = t.me().to_owned();
++    let me = fit(ui, Face::Regular, 10.5, &format!("{me}{}", if on { "" } else { " · terputus" }), 110.0);
++    ui.text(Face::Regular, 10.5, left + 78.0, y + 35.0, col(CREAM, 0.5), &me);
++    button(ui, t, [x + w - 18.0 - 58.0, y + 20.0, 58.0, 26.0], "Tutup", Act::Close, false);
++    let top = y + 62.0;
++    // swallow clicks anywhere on the panel so the world behind never gets them
++    t.hits.push(([x, y, w, h], Act::FocusAdd));
++    t.hits.pop();
++    match t.chat.clone() {
++        Some(with) => chat_view(ui, t, [left, top, inner, y + h - top - 16.0], with),
++        None => list_view(ui, t, [left, top, inner, y + h - top - 16.0]),
++    }
++    // a click on the dimmed world closes nothing; the panel keeps focus rules in `run`
++}
++
++fn list_view(ui: &mut Ui<'_>, t: &mut KiranaTeman, [x, y, w, h]: [f32; 4]) {
++    // add a friend
++    let add = [x, y, w - 74.0, 32.0];
++    let focused = t.focus == Focus::Add;
++    input(ui, add, &t.add.clone(), "tambah teman: nama pengguna", focused);
++    t.hits.push((add, Act::FocusAdd));
++    button(ui, t, [x + w - 66.0, y + 3.0, 66.0, 26.0], "Tambah", Act::AddFriend, true);
++    if let Some(e) = t.data["error"].as_str() {
++        let e = fit(ui, Face::Regular, 10.5, e, w);
++        ui.text(Face::Regular, 10.5, x + 4.0, y + 36.0, col(0xf08a8a, 0.95), &e);
++    }
++    let area_top = y + 54.0;
++    let area_bottom = y + h;
++    let list = rows(t);
++    let total: f32 = list.iter().map(Row::height).sum();
++    t.scroll = t.scroll.min((total - (area_bottom - area_top)).max(0.0));
++    let mut cy = area_top - t.scroll;
++    let leading = t.leading();
++    let me = t.me().to_owned();
++    for row in list {
++        let rh = row.height();
++        let visible = cy >= area_top - 1.0 && cy + rh <= area_bottom + 1.0;
++        if visible {
++            draw_row(ui, t, &row, [x, cy, w, rh], leading, &me);
++        }
++        cy += rh;
++    }
++}
++
++fn draw_row(ui: &mut Ui<'_>, t: &mut KiranaTeman, row: &Row, [x, y, w, h]: [f32; 4], leading: bool, me: &str) {
++    let r = [x, y, w, h - 4.0];
++    let over = inside(ui.cursor, r);
++    let name_x = x + 46.0;
++    match row {
++        Row::Head(text) => {
++            ui.text(Face::Mono, 10.0, x + 2.0, y + 12.0, col(CREAM, 0.45), text);
++        }
++        Row::Info(text) => {
++            ui.text(Face::Regular, 11.5, x + 2.0, y + 3.0, col(CREAM, 0.45), text);
++        }
++        Row::Friend { name, status, online, unread } => {
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, if over { 0.11 } else { 0.05 }));
++            avatar(ui, x + 8.0, y + 6.0, 34.0, name, *online);
++            let nm = fit(ui, Face::SemiBold, 13.0, name, w - 150.0);
++            ui.text(Face::SemiBold, 13.0, name_x + 4.0, y + 8.0, col(CREAM, if *online { 1.0 } else { 0.6 }), &nm);
++            let st = if *online { if status.is_empty() { "online" } else { status } } else { "offline" };
++            let st = fit(ui, Face::Regular, 10.5, st, w - 150.0);
++            ui.text(Face::Regular, 10.5, name_x + 4.0, y + 26.0, col(if *online { GREEN } else { CREAM }, if *online { 0.85 } else { 0.4 }), &st);
++            t.hits.push((r, Act::Chat(Some(name.clone()))));
++            if *unread > 0 {
++                let n = (*unread).min(99).to_string();
++                ui.rounded(x + w - 30.0, y + 14.0, 20.0, 20.0, 10.0, col(ROSE, 1.0));
++                let tw = ui.measure(Face::SemiBold, 10.5, &n);
++                ui.text(Face::SemiBold, 10.5, x + w - 20.0 - tw / 2.0, y + 18.0, col(INK, 1.0), &n);
++            } else if *online && !t.in_party(name) {
++                button(ui, t, [x + w - 70.0, y + 12.0, 60.0, 24.0], "Undang", Act::Invite(name.clone()), false);
++            }
++        }
++        Row::Incoming(name) => {
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(GOLD, 0.1));
++            avatar(ui, x + 8.0, y + 5.0, 34.0, name, false);
++            let nm = fit(ui, Face::SemiBold, 13.0, name, w - 190.0);
++            ui.text(Face::SemiBold, 13.0, name_x + 4.0, y + 7.0, col(CREAM, 1.0), &nm);
++            ui.text(Face::Regular, 10.5, name_x + 4.0, y + 25.0, col(GOLD, 0.8), "ingin berteman");
++            button(ui, t, [x + w - 124.0, y + 10.0, 58.0, 24.0], "Terima", Act::Accept(name.clone()), true);
++            button(ui, t, [x + w - 62.0, y + 10.0, 54.0, 24.0], "Tolak", Act::Remove(name.clone()), false);
++        }
++        Row::Outgoing(name) => {
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, 0.04));
++            let nm = fit(ui, Face::Medium, 12.5, name, w - 110.0);
++            ui.text(Face::Medium, 12.5, x + 12.0, y + 11.0, col(CREAM, 0.6), &nm);
++            button(ui, t, [x + w - 66.0, y + 7.0, 58.0, 24.0], "Batal", Act::Remove(name.clone()), false);
++        }
++        Row::Invite { party, from } => {
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(ROSE, 0.14));
++            ui.border(r[0], r[1], r[2], r[3], 14.0, col(ROSE, 0.45));
++            let text = fit(ui, Face::Medium, 12.0, &format!("{from} mengundang ke party"), w - 100.0);
++            ui.text(Face::Medium, 12.0, x + 12.0, y + 14.0, col(CREAM, 1.0), &text);
++            button(ui, t, [x + w - 70.0, y + 10.0, 60.0, 24.0], "Gabung", Act::Join(party.clone()), true);
++        }
++        Row::Member { name, leader } => {
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xffffff, 0.05));
++            avatar(ui, x + 8.0, y + 3.0, 30.0, name, true);
++            let nm = fit(ui, Face::SemiBold, 12.5, name, w - 150.0);
++            let nw = ui.text(Face::SemiBold, 12.5, x + 48.0, y + 10.0, col(CREAM, 1.0), &nm);
++            if *leader {
++                ui.text(Face::Mono, 9.5, x + 48.0 + nw + 8.0, y + 12.0, col(GOLD, 0.95), "PEMIMPIN");
++            } else if leading && !name.eq_ignore_ascii_case(me) {
++                button(ui, t, [x + w - 56.0, y + 7.0, 48.0, 22.0], "Kick", Act::Kick(name.clone()), false);
++            }
++        }
++        Row::PartyChat => {
++            button(ui, t, [x, y + 4.0, (w - 8.0) * 0.6, 28.0], "Chat party", Act::Chat(None), true);
++            button(ui, t, [x + (w - 8.0) * 0.6 + 8.0, y + 4.0, (w - 8.0) * 0.4, 28.0], "Keluar party", Act::Leave, false);
++        }
++    }
++}
++
++fn chat_view(ui: &mut Ui<'_>, t: &mut KiranaTeman, [x, y, w, h]: [f32; 4], with: Option<String>) {
++    button(ui, t, [x, y, 84.0, 26.0], "‹ Kembali", Act::Back, false);
++    let title = with.clone().unwrap_or_else(|| "Chat party".to_owned());
++    let title = fit(ui, Face::SemiBold, 14.0, &title, w - 96.0);
++    ui.text(Face::SemiBold, 14.0, x + 96.0, y + 4.0, col(CREAM, 1.0), &title);
++    let in_h = 36.0;
++    let area_top = y + 38.0;
++    let area_bottom = y + h - in_h - 10.0;
++    let key = with.clone().unwrap_or_default();
++    let msgs = t.data["chats"][&key].as_array().cloned().unwrap_or_default();
++    let me = t.me().to_owned();
++    let size = 12.0;
++    let max_w = w * 0.78;
++    // newest at the bottom; the wheel scrolls older ones into view
++    let mut laid: Vec<(bool, String, Vec<String>, f32)> = Vec::new();
++    let mut total = 0.0;
++    for m in &msgs {
++        let sender = m["sender"].as_str().unwrap_or("").to_owned();
++        let mine = sender.eq_ignore_ascii_case(&me);
++        let lines = wrap(ui, size, m["body"].as_str().unwrap_or(""), max_w - 22.0);
++        let head = if !mine && with.is_none() { 14.0 } else { 0.0 };
++        let bh = lines.len() as f32 * 17.0 + 12.0 + head;
++        total += bh + 6.0;
++        laid.push((mine, sender, lines, bh));
++    }
++    t.scroll = t.scroll.min((total - (area_bottom - area_top)).max(0.0));
++    if msgs.is_empty() {
++        ui.text(Face::Regular, 11.5, x + 4.0, area_top + 6.0, col(CREAM, 0.4), "belum ada pesan, tulis yang pertama");
++    }
++    let mut by = area_bottom + t.scroll;
++    for (mine, sender, lines, bh) in laid.iter().rev() {
++        let top = by - bh;
++        if top >= area_top && by <= area_bottom + 0.5 + t.scroll.max(0.0) && by <= area_bottom + t.scroll {
++            let tw = lines.iter().map(|l| ui.measure(Face::Regular, size, l)).fold(0.0f32, f32::max).max(ui.measure(Face::Medium, 10.0, sender) * f32::from(!*mine && with.is_none()));
++            let bw = tw + 22.0;
++            let bx = if *mine { x + w - bw } else { x };
++            if top >= area_top && by <= area_bottom + 0.01 + 0.0 || (top >= area_top && by <= area_bottom) {
++                ui.rounded(bx, top, bw, *bh, 14.0, if *mine { col(ROSE, 0.85) } else { col(0xffffff, 0.09) });
++                let mut ly = top + 6.0;
++                if !*mine && with.is_none() {
++                    ui.text(Face::Medium, 10.0, bx + 11.0, ly, col(GOLD, 0.9), sender);
++                    ly += 14.0;
++                }
++                for l in lines {
++                    ui.text(Face::Regular, size, bx + 11.0, ly, col(if *mine { INK } else { CREAM }, 0.98), l);
++                    ly += 17.0;
++                }
++            }
++        }
++        by = top - 6.0;
++    }
++    let field = [x, y + h - in_h, w - 70.0, in_h - 4.0];
++    input(ui, field, &t.draft.clone(), "tulis pesan…", t.focus == Focus::Chat);
++    t.hits.push((field, Act::FocusInput));
++    button(ui, t, [x + w - 62.0, y + h - in_h + 2.0, 62.0, in_h - 8.0], "Kirim", Act::Send, true);
++}
+diff --git a/crates/horizon-client/src/game/world/storage.rs b/crates/horizon-client/src/game/world/storage.rs
+index a894a28..b0d7d1e 100644
+--- a/crates/horizon-client/src/game/world/storage.rs
++++ b/crates/horizon-client/src/game/world/storage.rs
+@@ -541,6 +541,7 @@ impl Game<'_> {
+         ox: f32,
+         oy: f32,
+     ) {
++        self.kirana_chest_observe();
+         use horizon_client::hud::rgba;
+         let atlas = &self.gui.atlas;
+         let grey = rgba(64, 64, 64, 255);
+-- 
+2.56.1
+
