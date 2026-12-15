@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:11:00 +0700
+Subject: [PATCH] Kirana: musik (Spotify dll.) lewat kontrol media Windows,
+ mikrofon asisten lewat cpal di Windows, lokasi login asisten dan cache lirik
+ untuk Windows
+
+---
+ Cargo.lock                                    |   2 +
+ crates/horizon-client/Cargo.toml              |   4 +
+ .../src/game/interface/kirana_assistant.rs    | 140 ++++++++++++--
+ .../src/game/interface/kirana_music.rs        | 171 ++++++++++++++++--
+ 4 files changed, 290 insertions(+), 27 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 70e06d85..e03270ad 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2432,6 +2432,7 @@ dependencies = [
+  "cap-fs-ext",
+  "cap-std",
+  "chrono",
++ "cpal",
+  "crc32fast",
+  "flate2",
+  "fs4",
+@@ -2496,6 +2497,7 @@ dependencies = [
+  "ureq",
+  "wat",
+  "wgpu",
++ "windows 0.62.2",
+  "winit",
+  "winresource",
+  "zip",
+diff --git a/crates/horizon-client/Cargo.toml b/crates/horizon-client/Cargo.toml
+index 35560d92..47a851ec 100644
+--- a/crates/horizon-client/Cargo.toml
++++ b/crates/horizon-client/Cargo.toml
+@@ -113,6 +113,10 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "time
+ # Shaders compile with FXC (d3dcompiler_47.dll, part of Windows), or on integrated GPUs with DXC
+ # (dxcompiler.dll beside the game, gfx/dx12_compiler.rs).
+ wgpu = { version = "30.0.1", default-features = false, features = ["dx12"] }
++# Kirana's music bar follows what Windows plays (Spotify, a browser...) through the system media
++# controls, and the assistant's microphone is read with cpal (kirana_music.rs, kirana_assistant.rs).
++windows = { version = "0.62.2", features = ["Foundation", "Foundation_Collections", "Media_Control"] }
++cpal = "0.16"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # Splitscreen: a window filling a monitor goes over its menu bar (game/runtime/split/windows.rs
+diff --git a/crates/horizon-client/src/game/interface/kirana_assistant.rs b/crates/horizon-client/src/game/interface/kirana_assistant.rs
+index 4137dfcb..80a1b53c 100644
+--- a/crates/horizon-client/src/game/interface/kirana_assistant.rs
++++ b/crates/horizon-client/src/game/interface/kirana_assistant.rs
+@@ -27,7 +27,7 @@ struct Reply {
+ pub(super) struct Assistant {
+     pending: Option<(String, mpsc::Receiver<Result<Reply, String>>)>,
+     /// The microphone while the key is held: the recorder, and the sound it has made so far.
+-    recording: Option<(Child, Arc<Mutex<Vec<u8>>>, Instant)>,
++    recording: Option<(Recorder, Arc<Mutex<Vec<u8>>>, Instant)>,
+     /// The answer is being spoken.
+     speaking: Arc<AtomicBool>,
+     /// The question was spoken: the answer is spoken back.
+@@ -38,9 +38,39 @@ pub(super) struct Assistant {
+     history: Vec<(String, String)>,
+ }
+ 
++/// What is recording the microphone: a program (Linux) or a stream on a thread of its own (Windows).
++enum Recorder {
++    Program(Child),
++    #[cfg(windows)]
++    Stream(Arc<AtomicBool>),
++}
++
++impl Recorder {
++    fn stop(self) {
++        match self {
++            Recorder::Program(mut child) => {
++                let _ = child.kill();
++                let _ = child.wait();
++            }
++            #[cfg(windows)]
++            Recorder::Stream(stop) => stop.store(true, Ordering::Relaxed),
++        }
++    }
++}
++
++/// The launcher's settings folder (`~/.config` on Linux, `%APPDATA%` on Windows), as the launcher has it.
++fn config_dir() -> Option<std::path::PathBuf> {
++    std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| {
++        if cfg!(windows) {
++            std::env::var_os("APPDATA").map(std::path::PathBuf::from)
++        } else {
++            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
++        }
++    })
++}
++
+ fn token() -> Option<String> {
+-    let home = std::env::var_os("HOME")?;
+-    let text = std::fs::read_to_string(std::path::Path::new(&home).join(".config/kirana/sosial.json")).ok()?;
++    let text = std::fs::read_to_string(config_dir()?.join("kirana/sosial.json")).ok()?;
+     serde_json::from_str::<Value>(&text).ok()?.get("token")?.as_str().map(str::to_owned)
+ }
+ 
+@@ -115,8 +145,9 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
+     w
+ }
+ 
+-/// Starts the microphone (PipeWire/PulseAudio's `parecord`, else ALSA's `arecord`): raw 16 kHz mono.
+-fn start_recorder() -> Option<(Child, Arc<Mutex<Vec<u8>>>)> {
++/// Starts the microphone (Windows: the default input device through cpal; elsewhere PipeWire/PulseAudio's
++/// `parecord`, else ALSA's `arecord`): raw 16 kHz mono.
++fn start_recorder() -> Option<(Recorder, Arc<Mutex<Vec<u8>>>)> {
+     let attempts: [(&str, &[&str]); 2] = [
+         ("parecord", &["--raw", "--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50"]),
+         ("arecord", &["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]),
+@@ -134,7 +165,11 @@ fn start_recorder() -> Option<(Child, Arc<Mutex<Vec<u8>>>)> {
+                 *d = all;
+             }
+         });
+-        return Some((child, data));
++        return Some((Recorder::Program(child), data));
++    }
++    #[cfg(windows)]
++    if let Some(r) = windows_recorder() {
++        return Some(r);
+     }
+     for (program, args) in attempts {
+         let Ok(mut child) = Command::new(program).args(args).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn() else { continue };
+@@ -153,11 +188,94 @@ fn start_recorder() -> Option<(Child, Arc<Mutex<Vec<u8>>>)> {
+                 }
+             }
+         });
+-        return Some((child, data));
++        return Some((Recorder::Program(child), data));
+     }
+     None
+ }
+ 
++/// One input stream of cpal, whatever the sample type: mixes the channels to mono, averages down to
++/// 16 kHz and appends 16-bit little-endian samples to `sink`.
++#[cfg(windows)]
++fn input_stream<T>(device: &cpal::Device, config: &cpal::StreamConfig, sink: Arc<Mutex<Vec<u8>>>) -> Option<cpal::Stream>
++where
++    T: cpal::SizedSample + Send + 'static,
++    f32: cpal::FromSample<T>,
++{
++    use cpal::traits::DeviceTrait;
++    let channels = usize::from(config.channels).max(1);
++    let step = f64::from(config.sample_rate.0) / RATE as f64;
++    let (mut sum, mut count, mut index, mut next) = (0.0f32, 0u32, 0.0f64, step);
++    device
++        .build_input_stream(
++            config,
++            move |data: &[T], _: &cpal::InputCallbackInfo| {
++                let Ok(mut out) = sink.lock() else { return };
++                for frame in data.chunks_exact(channels) {
++                    let mono = frame.iter().map(|s| (*s).to_sample::<f32>()).sum::<f32>() / channels as f32;
++                    sum += mono;
++                    count += 1;
++                    index += 1.0;
++                    if index >= next {
++                        let value = (sum / count.max(1) as f32).clamp(-1.0, 1.0);
++                        if out.len() < TALK_MAX_SECS * RATE * 2 {
++                            out.extend_from_slice(&((value * 32767.0) as i16).to_le_bytes());
++                        }
++                        sum = 0.0;
++                        count = 0;
++                        next += step;
++                    }
++                }
++            },
++            |e| log::warn!("Kirana: mikrofon: {e}"),
++            None,
++        )
++        .ok()
++}
++
++/// The default microphone on Windows (cpal / WASAPI). The stream lives on a thread of its own (it must
++/// stay where it was made) until the recorder is stopped.
++#[cfg(windows)]
++fn windows_recorder() -> Option<(Recorder, Arc<Mutex<Vec<u8>>>)> {
++    use cpal::SampleFormat as F;
++    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
++    let data = Arc::new(Mutex::new(Vec::new()));
++    let stop = Arc::new(AtomicBool::new(false));
++    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
++    let (sink, flag) = (data.clone(), stop.clone());
++    std::thread::Builder::new()
++        .name("kirana-mikrofon".into())
++        .spawn(move || {
++            let built = (|| {
++                let device = cpal::default_host().default_input_device()?;
++                let supported = device.default_input_config().ok()?;
++                let config: cpal::StreamConfig = supported.config();
++                let stream = match supported.sample_format() {
++                    F::F32 => input_stream::<f32>(&device, &config, sink),
++                    F::I16 => input_stream::<i16>(&device, &config, sink),
++                    F::U16 => input_stream::<u16>(&device, &config, sink),
++                    F::I32 => input_stream::<i32>(&device, &config, sink),
++                    _ => None,
++                }?;
++                stream.play().ok()?;
++                Some(stream)
++            })();
++            let _ = ready_tx.send(built.is_some());
++            if let Some(stream) = built {
++                while !flag.load(Ordering::Relaxed) {
++                    std::thread::sleep(Duration::from_millis(30));
++                }
++                drop(stream);
++            }
++        })
++        .ok()?;
++    if ready_rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false) {
++        Some((Recorder::Stream(stop), data))
++    } else {
++        stop.store(true, Ordering::Relaxed);
++        None
++    }
++}
++
+ fn voice_dir() -> Option<std::path::PathBuf> {
+     let d = std::path::Path::new(&std::env::var_os("HOME")?).join(".local/share/kirana/voice");
+     (d.join("id.onnx").exists() && d.join("venv/bin/python").exists()).then_some(d)
+@@ -312,12 +430,12 @@ impl Game<'_> {
+         let busy = self.kirana_assistant.pending.is_some() || self.kirana_assistant.speaking.load(Ordering::Relaxed);
+         if down && self.kirana_assistant.recording.is_none() && !busy {
+             match start_recorder() {
+-                Some((child, data)) => self.kirana_assistant.recording = Some((child, data, Instant::now())),
++                Some((recorder, data)) => self.kirana_assistant.recording = Some((recorder, data, Instant::now())),
++                None if cfg!(windows) => self.assistant_say("Mikrofon tidak bisa dibuka (cek izin mikrofon dan perangkat masukan di pengaturan Windows)."),
+                 None => self.assistant_say("Mikrofon tidak bisa dibuka (perlu parecord atau arecord)."),
+             }
+-        } else if !down && let Some((mut child, data, since)) = self.kirana_assistant.recording.take() {
+-            let _ = child.kill();
+-            let _ = child.wait();
++        } else if !down && let Some((recorder, data, since)) = self.kirana_assistant.recording.take() {
++            recorder.stop();
+             let pcm = data.lock().map(|d| d.clone()).unwrap_or_default();
+             // under a third of a second is a tap, not a question
+             if since.elapsed() < Duration::from_millis(350) || pcm.len() < RATE * 2 / 3 {
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 802f4751..8dd371c6 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -2,8 +2,8 @@
+ //! player) in a glass bar with previous / play-pause / next, and under it the song's lyric line,
+ //! its words lighting up as they are sung.
+ //!
+-//! The player is read over D-Bus with `busctl` once a second on a thread of its own (position
+-//! runs on between reads); the lyrics come from LRCLIB (line-synced LRC), kept on disk. A line's
++//! The player is read over D-Bus with `busctl` (Windows: the system media controls, which Spotify
++//! and the browsers feed) once a second on a thread of its own (position runs on between reads); the lyrics come from LRCLIB (line-synced LRC), kept on disk. A line's
+ //! words are timed by spreading the line over its letters: LRC has no word times.
+ //!
+ //! The widget is the HUD layer `kirana:musik` (`kirana_hud`): the player puts it anywhere.
+@@ -83,6 +83,7 @@ pub(super) enum Control {
+ }
+ 
+ impl Control {
++    #[cfg_attr(windows, allow(dead_code))]
+     fn method(self) -> &'static str {
+         match self {
+             Control::Previous => "Previous",
+@@ -238,6 +239,7 @@ impl KiranaMusic {
+ 
+ // ---------------------------------------------------------------- the player, over D-Bus
+ 
++#[cfg_attr(windows, allow(dead_code))]
+ fn busctl(args: &[&str]) -> Option<String> {
+     // MPRIS lives on Linux's session bus; other systems have no player to follow here
+     if !cfg!(target_os = "linux") {
+@@ -247,8 +249,33 @@ fn busctl(args: &[&str]) -> Option<String> {
+     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+ }
+ 
+-/// The MPRIS players on the session bus.
++/// The players the system knows: MPRIS names on Linux, media-session app ids on Windows.
+ fn players() -> Vec<String> {
++    #[cfg(windows)]
++    {
++        smtc::players()
++    }
++    #[cfg(not(windows))]
++    {
++        players_mpris()
++    }
++}
++
++/// One player's status, song and position.
++fn read(player: &str) -> Option<Song> {
++    #[cfg(windows)]
++    {
++        smtc::read(player)
++    }
++    #[cfg(not(windows))]
++    {
++        read_mpris(player)
++    }
++}
++
++/// The MPRIS players on the session bus.
++#[cfg_attr(windows, allow(dead_code))]
++fn players_mpris() -> Vec<String> {
+     let Some(out) = busctl(&["--json=short", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames"]) else {
+         return Vec::new();
+     };
+@@ -256,8 +283,9 @@ fn players() -> Vec<String> {
+     v["data"][0].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|n| n.starts_with("org.mpris.MediaPlayer2.")).map(str::to_owned).collect()
+ }
+ 
+-/// One player's status, song and position.
+-fn read(player: &str) -> Option<Song> {
++/// One MPRIS player's status, song and position.
++#[cfg_attr(windows, allow(dead_code))]
++fn read_mpris(player: &str) -> Option<Song> {
+     let out = busctl(&["--json=short", "get-property", player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlaybackStatus", "Metadata", "Position"])?;
+     let mut lines = out.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap_or_default());
+     let (status, meta, position) = (lines.next()?, lines.next()?, lines.next().unwrap_or_default());
+@@ -360,17 +388,25 @@ fn watch(song: Arc<Mutex<Option<Song>>>, cover: Arc<Mutex<Option<Cover>>>, rx: m
+             if let Some(p) = player
+                 && !demo
+             {
+-                let name = players().into_iter().find(|n| n.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next() == Some(p.as_str()));
+-                if let Some(name) = name {
+-                    if let Control::Seek(f) = c {
+-                        if !track.is_empty() && length > 0.0 {
+-                            let micros = ((f.clamp(0.0, 1.0) as f64) * length * 1e6) as i64;
+-                            busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition", "ox", &track, &micros.to_string()]);
++                #[cfg(windows)]
++                {
++                    let _ = &track;
++                    smtc::control(&p, c, length);
++                }
++                #[cfg(not(windows))]
++                {
++                    let name = players().into_iter().find(|n| n.trim_start_matches("org.mpris.MediaPlayer2.").split('.').next() == Some(p.as_str()));
++                    if let Some(name) = name {
++                        if let Control::Seek(f) = c {
++                            if !track.is_empty() && length > 0.0 {
++                                let micros = ((f.clamp(0.0, 1.0) as f64) * length * 1e6) as i64;
++                                busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition", "ox", &track, &micros.to_string()]);
++                            }
++                        } else if let Control::Volume(v) = c {
++                            busctl(&["set-property", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Volume", "d", &format!("{:.3}", v.clamp(0.0, 1.0))]);
++                        } else {
++                            busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
+                         }
+-                    } else if let Control::Volume(v) = c {
+-                        busctl(&["set-property", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Volume", "d", &format!("{:.3}", v.clamp(0.0, 1.0))]);
+-                    } else {
+-                        busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", c.method()]);
+                     }
+                 }
+             }
+@@ -379,6 +415,107 @@ fn watch(song: Arc<Mutex<Option<Song>>>, cover: Arc<Mutex<Option<Cover>>>, rx: m
+     }
+ }
+ 
++// ---------------------------------------------------------------- the player, on Windows
++
++/// Windows' system media controls (the "now playing" Windows shows with its volume keys): Spotify,
++/// browsers and most players feed it. No cover or volume here, the bar works without them.
++#[cfg(windows)]
++mod smtc {
++    use super::{Control, Song};
++    use std::time::Instant;
++    use windows::Foundation::TimeSpan;
++    use windows::Media::Control::{
++        GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
++        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
++    };
++
++    fn manager() -> Option<Manager> {
++        Manager::RequestAsync().ok()?.join().ok()
++    }
++
++    fn sessions() -> Vec<Session> {
++        let Some(list) = manager().and_then(|m| m.GetSessions().ok()) else { return Vec::new() };
++        list.into_iter().collect()
++    }
++
++    /// "Spotify.exe" or "SpotifyAB.SpotifyMusic_...!Spotify" -> "spotify"; others: the app's own name.
++    fn short(id: &str) -> String {
++        let lower = id.to_lowercase();
++        if lower.contains("spotify") {
++            return "spotify".to_owned();
++        }
++        lower.split(['!', '_']).next().unwrap_or_default().trim_end_matches(".exe").to_owned()
++    }
++
++    fn id_of(s: &Session) -> Option<String> {
++        s.SourceAppUserModelId().ok().map(|h| h.to_string())
++    }
++
++    pub fn players() -> Vec<String> {
++        sessions().iter().filter_map(id_of).collect()
++    }
++
++    pub fn read(id: &str) -> Option<Song> {
++        let s = sessions().into_iter().find(|s| id_of(s).as_deref() == Some(id))?;
++        let status = s.GetPlaybackInfo().ok()?.PlaybackStatus().ok()?;
++        if status == Status::Closed || status == Status::Stopped {
++            return None;
++        }
++        let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
++        let title = props.Title().ok()?.to_string();
++        if title.is_empty() {
++            return None;
++        }
++        let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
++        let secs = |t: TimeSpan| t.Duration as f64 / 1e7;
++        let (position, length) = match s.GetTimelineProperties() {
++            Ok(t) => {
++                let start = t.StartTime().map(secs).unwrap_or(0.0);
++                let end = t.EndTime().map(secs).unwrap_or(0.0);
++                (t.Position().map(secs).unwrap_or(0.0), (end - start).max(0.0))
++            }
++            Err(_) => (0.0, 0.0),
++        };
++        Some(Song {
++            player: short(id),
++            title,
++            artist,
++            playing: status == Status::Playing,
++            position,
++            read_at: Some(Instant::now()),
++            length,
++            art: String::new(),
++            track: String::new(),
++            volume: None,
++            lyrics: None,
++        })
++    }
++
++    /// A button of the bar, for the player named `short` (as `Song::player` has it).
++    pub fn control(player: &str, c: Control, length: f64) {
++        let Some(s) = sessions().into_iter().find(|s| id_of(s).is_some_and(|id| short(&id) == player)) else { return };
++        match c {
++            Control::Previous => {
++                let _ = s.TrySkipPreviousAsync().and_then(|o| o.join());
++            }
++            Control::Next => {
++                let _ = s.TrySkipNextAsync().and_then(|o| o.join());
++            }
++            Control::PlayPause => {
++                let _ = s.TryTogglePlayPauseAsync().and_then(|o| o.join());
++            }
++            Control::Seek(f) => {
++                if length > 0.0 {
++                    let ticks = (f.clamp(0.0, 1.0) as f64 * length * 1e7) as i64;
++                    let _ = s.TryChangePlaybackPositionAsync(ticks).and_then(|o| o.join());
++                }
++            }
++            // Windows' media controls have no volume of the player's own
++            Control::Volume(_) => {}
++        }
++    }
++}
++
+ // ---------------------------------------------------------------- the cover
+ 
+ /// A cover, 128 x 128 RGBA, and the colour it gives the widget.
+@@ -521,7 +658,9 @@ fn parse_lrc(text: &str) -> Vec<(f64, String)> {
+ }
+ 
+ fn lyrics_cache(artist: &str, title: &str) -> Option<std::path::PathBuf> {
+-    let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
++    let base = std::env::var_os("XDG_CACHE_HOME")
++        .map(std::path::PathBuf::from)
++        .or_else(|| if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) } else { std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")) })?;
+     let name: String = format!("{artist}-{title}").chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(120).collect();
+     Some(base.join("kirana/lirik").join(format!("{name}.lrc")))
+ }
+-- 
+2.43.0
+
