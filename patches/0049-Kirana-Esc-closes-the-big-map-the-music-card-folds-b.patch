@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:36:52 +0700
+Subject: [PATCH] Kirana: Esc closes the big map; the music card folds back
+ when the pointer returns to the game
+
+---
+ crates/horizon-client/src/game/interface/kirana_hud.rs   | 9 ++++++++-
+ crates/horizon-client/src/game/interface/kirana_music.rs | 4 ++++
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 35304b32..bfce6409 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -597,7 +597,7 @@ impl Game<'_> {
+         self.cursor = cursor;
+     }
+ 
+-    /// M opens / closes the big map, − and = zoom it (the small one too): Kirana's minimap.
++    /// M opens / closes the big map (Esc closes it too), − and = zoom it (the small one too): Kirana's minimap.
+     pub(super) fn kirana_map_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
+         use winit::keyboard::KeyCode;
+         if !horizon_client::level_loading::kirana_mode() || self.screen != super::Screen::Playing || self.modifiers.alt_key() || self.modifiers.control_key() {
+@@ -626,6 +626,13 @@ impl Game<'_> {
+                 let big = m.big;
+                 self.capture(!big);
+             }
++            // Esc closes the big map (and gives the pointer back) instead of opening the pause menu
++            KeyCode::Escape if m.big => {
++                m.big = false;
++                m.pan = [0.0; 2];
++                m.dragging = false;
++                self.capture(true);
++            }
+             KeyCode::Home => m.pan = [0.0; 2],
+             KeyCode::KeyN => m.diorama = !m.diorama,
+             KeyCode::Minus => m.zoom = (m.zoom * 1.5).min(8.0),
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 1ed0820e..d3085476 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -904,6 +904,10 @@ impl Game<'_> {
+         let have_cover = cover_accent.is_some() || (self.kirana_music.cover_shown == song.art && !song.art.is_empty() && self.kirana_music.cover_rect.is_some());
+         let accent = cover_accent.unwrap_or_else(|| accent_of(&song.title, &song.artist));
+         let now = song.now();
++        // the open card folds back as soon as the pointer is the game's again (back to playing)
++        if self.kirana_music.open && !editing && self.screen == super::Screen::Playing && self.captured {
++            self.kirana_music.set_open(false);
++        }
+         let open_e = self.kirana_music.open_value();
+         // a new song makes the bar swell for a moment, then settle back
+         if matches!(part, Part::Bar | Part::Both) && !editing && !song.title.is_empty() {
