@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:37:39 +0700
+Subject: [PATCH] Kirana 3D GUI: the camera steps to the side with room, rises
+ over a tight spot, and stays first person when there is no room behind (the
+ panel alone floats)
+
+---
+ .../src/game/interface/kirana_spatial.rs      | 37 ++++++++++--
+ .../src/game/interface/perspective.rs         | 59 ++++++++++++-------
+ 2 files changed, 70 insertions(+), 26 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_spatial.rs b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+index c606ebc6..eb90f1de 100644
+--- a/crates/horizon-client/src/game/interface/kirana_spatial.rs
++++ b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+@@ -71,6 +71,12 @@ pub(super) struct Spatial {
+     raw: Option<(f32, f32)>,
+     /// The pose the last frame drew with.
+     pose: Option<Pose>,
++    /// The side the camera stepped to (1 right, -1 left where the right had no room): the panel
++    /// floats on the other side of the player.
++    pub(super) side: f32,
++    /// Whether there is room behind the player for the camera, measured as the screen opens
++    /// (None until then): without it the camera stays first person and only the panel floats.
++    pub(super) roomy: Option<bool>,
+ }
+ 
+ fn smooth(t: f32) -> f32 {
+@@ -103,9 +109,11 @@ impl Game<'_> {
+         }
+         if wanted && s.saved_camera.is_none() {
+             s.saved_camera = Some(self.camera_type);
+-            if self.camera_type != CameraType::ThirdPersonBack {
+-                self.apply_camera_type(CameraType::ThirdPersonBack);
+-            }
++            s.roomy = None;
++        }
++        // out over the shoulder once the room behind is known to be enough (camera_view measures it)
++        if wanted && s.roomy == Some(true) && self.camera_type != CameraType::ThirdPersonBack {
++            self.apply_camera_type(CameraType::ThirdPersonBack);
+         }
+         let s = &mut self.kirana_spatial;
+         if !wanted && s.out == 0.0 {
+@@ -119,17 +127,26 @@ impl Game<'_> {
+                 self.cursor = raw;
+             }
+             self.kirana_spatial.pose = None;
++            self.kirana_spatial.roomy = None;
+             return (1.0, 0.0, 0.0);
+         }
+         let Some(before) = s.saved_camera else {
+             return (1.0, 0.0, 0.0);
+         };
++        if s.roomy != Some(true) {
++            return (1.0, 0.0, 0.0);
++        }
+         let e = smooth(s.out);
+         // from the eye (first person) or the usual distance (already behind), out to the shoulder
+         let from = if before == CameraType::ThirdPersonBack { 1.0 } else { 0.02 };
+         (from + (BACK - from) * e, ASIDE * f64::from(e), LOOK_DOWN * e)
+     }
+ 
++    /// A screen floats and the room behind the player is not measured yet.
++    pub(super) fn kirana_spatial_measure(&self) -> bool {
++        self.kirana_spatial.saved_camera.is_some() && self.kirana_spatial.roomy.is_none()
++    }
++
+     /// The window moved the pointer (to `self.cursor`): while a screen floats, the screens see it
+     /// carried back from the panel onto their flat layout.
+     pub(super) fn kirana_spatial_cursor(&mut self) {
+@@ -194,7 +211,15 @@ impl Game<'_> {
+         }
+         let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+         let half = ((hi[0] - lo[0]) / 2.0).max(1.0);
+-        let place = [centre[0] + (PLACE[0] * w - centre[0]) * e, centre[1] + (PLACE[1] * h - centre[1]) * e];
++        let side = if self.kirana_spatial.side < 0.0 { -1.0 } else { 1.0 };
++        // no room for the camera behind: the panel floats where it is, turned a little
++        let roomy = self.kirana_spatial.roomy == Some(true);
++        let place_x = if !roomy { 0.5 } else if side < 0.0 { 1.0 - PLACE[0] } else { PLACE[0] };
++        let place_y = if roomy { PLACE[1] } else { 0.5 };
++        let target = [place_x * w, place_y * h];
++        let target = if roomy { target } else { centre };
++        let place = [centre[0] + (target[0] - centre[0]) * e, centre[1] + (target[1] - centre[1]) * e];
++        let turn = if roomy { TURN * side } else { TURN * 0.5 };
+         // the lean follows the pointer as the window has it
+         let raw = self.kirana_spatial.raw.unwrap_or(self.cursor);
+         let lean_target = ((raw.0 - place[0]) / (half * SIZE)).clamp(-1.0, 1.0) * LEAN;
+@@ -203,8 +228,8 @@ impl Game<'_> {
+         let pose = Pose {
+             centre,
+             place,
+-            scale: 1.0 + (SIZE - 1.0) * e,
+-            yaw: ((TURN + s.lean) * e).to_radians(),
++            scale: if roomy { 1.0 + (SIZE - 1.0) * e } else { 1.0 },
++            yaw: ((turn + s.lean) * e).to_radians(),
+             focal: h * 1.7,
+         };
+         s.pose = Some(pose);
+diff --git a/crates/horizon-client/src/game/interface/perspective.rs b/crates/horizon-client/src/game/interface/perspective.rs
+index dbc5e87a..61593418 100644
+--- a/crates/horizon-client/src/game/interface/perspective.rs
++++ b/crates/horizon-client/src/game/interface/perspective.rs
+@@ -397,6 +397,20 @@ impl Game<'_> {
+             },
+             facts: self.res.facts(),
+         };
++        if self.kirana_spatial_measure() {
++            // room behind the eye for the over-the-shoulder camera (Kirana's 3D GUI)
++            let eye = [entity.position[0], entity.position[1] + f64::from(entity.eye_height), entity.position[2]];
++            let yaw = f64::from(entity.y_rot).to_radians();
++            let to = [eye[0] + yaw.sin() * 3.0, eye[1], eye[2] - yaw.cos() * 3.0];
++            let room = clip_world(&mut rays, Vec3::new(eye[0], eye[1], eye[2]), Vec3::new(to[0], to[1], to[2]), RayBlockMode::Visual, RayFluidMode::None, 4096)
++                .ok()
++                .filter(|h| !h.miss)
++                .map_or(3.0, |h| {
++                    let (x, y, z) = (h.hit.location.x - eye[0], h.hit.location.y - eye[1], h.hit.location.z - eye[2]);
++                    (x * x + y * y + z * z).sqrt()
++                });
++            self.kirana_spatial.roomy = Some(room >= 2.3);
++        }
+         view.align_with_entity_distance(
+             &entity,
+             partial,
+@@ -420,28 +434,33 @@ impl Game<'_> {
+             },
+         );
+         if aside > 0.0 {
+-            // a step to the player's right, stopped short of what is in the way
++            // over the shoulder: a step to the side with room (right first), and up over the head
++            // when there is little room behind; each stopped short of what is in the way
+             let yaw = f64::from(view.y_rot).to_radians();
+-            let from = view.position;
+-            let to = [from[0] - yaw.cos() * aside, from[1] - 0.15 * aside, from[2] - yaw.sin() * aside];
+-            let hit = clip_world(
+-                &mut rays,
+-                Vec3::new(from[0], from[1], from[2]),
+-                Vec3::new(to[0], to[1], to[2]),
+-                RayBlockMode::Visual,
+-                RayFluidMode::None,
+-                4096,
+-            )
+-            .ok()
+-            .filter(|h| !h.miss);
+-            view.position = match hit {
+-                Some(h) => {
+-                    let at = [h.hit.location.x, h.hit.location.y, h.hit.location.z];
+-                    [from[0] + (at[0] - from[0]) * 0.7, from[1] + (at[1] - from[1]) * 0.7, from[2] + (at[2] - from[2]) * 0.7]
+-                }
+-                None => to,
++            let mut free = |a: [f64; 3], d: [f64; 3]| -> f64 {
++                let b = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
++                clip_world(&mut rays, Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]), RayBlockMode::Visual, RayFluidMode::None, 4096)
++                    .ok()
++                    .filter(|h| !h.miss)
++                    .map_or(1.0, |h| {
++                        let (x, y, z) = (h.hit.location.x - a[0], h.hit.location.y - a[1], h.hit.location.z - a[2]);
++                        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
++                        ((x * x + y * y + z * z).sqrt() / len - 0.15).max(0.0)
++                    })
+             };
+-            view.x_rot = (view.x_rot + look_down).clamp(-90.0, 90.0);
++            let from = view.position;
++            let step = |side: f64| [-yaw.cos() * aside * side, -0.15 * aside, -yaw.sin() * aside * side];
++            let (right, left) = (free(from, step(1.0)), free(from, step(-1.0)));
++            let (side, room) = if right >= 0.8 || right >= left { (1.0, right) } else { (-1.0, left) };
++            let d = step(side);
++            let mut pos = [from[0] + d[0] * room, from[1] + d[1] * room, from[2] + d[2] * room];
++            // little room behind (a wall pulled the camera in): rise over the head and look down more
++            let behind = free(pos, [yaw.sin() * 1.5, 0.0, -yaw.cos() * 1.5]);
++            let lift = if behind < 0.6 { free(pos, [0.0, 1.4, 0.0]) * 1.4 * (0.6 - behind) / 0.6 } else { 0.0 };
++            pos[1] += lift;
++            view.position = pos;
++            view.x_rot = (view.x_rot + look_down + lift as f32 * 14.0).clamp(-90.0, 90.0);
++            self.kirana_spatial.side = side as f32;
+         }
+         let mut detached = None;
+         self.native_camera_detached(&mut detached);
