@@ -1,0 +1,687 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:55:04 +0700
+Subject: [PATCH] Kirana 3D GUI: port of Spatial GUI's camera and screen
+ placement (camera behind and to the right of the feet, the screen a plane in
+ the world ahead of the player, a ray from the camera for the pointer,
+ first-person plane when there is no room); MIT notice
+
+---
+ THIRD_PARTY_NOTICES.md                        |  24 ++
+ crates/horizon-client/src/game.rs             |   7 +
+ .../src/game/interface/kirana_spatial.rs      | 402 +++++++++++-------
+ .../src/game/interface/perspective.rs         |  69 +--
+ 4 files changed, 327 insertions(+), 175 deletions(-)
+
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 0dfb35e1..3148e46e 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -457,3 +457,27 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
+ OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ ```
++
++## Spatial GUI (Kirana's 3D GUI)
++
++`crates/horizon-client/src/game/interface/kirana_spatial.rs` ports the camera and screen placement
++of Spatial GUI by tastytrash (https://github.com/tastytrash/Spatial-GUI).
++
++The MIT License (MIT)
++
++Copyright (c) 2026 tastytrash
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
++associated documentation files (the "Software"), to deal in the Software without restriction,
++including without limitation the rights to use, copy, modify, merge, publish, distribute,
++sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all copies or
++substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
++NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
++OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 12e8f1c6..84b93405 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -9075,6 +9075,13 @@ impl Game<'_> {
+         );
+         let _projection_frame = world_camera_active.then(|| self.activate_projection_frame());
+         pr.lap("pr_projection");
++        // Kirana's 3D GUI stands its screen in this frame's world, seen by this frame's camera.
++        self.kirana_spatial.frame_eye = (!title).then_some(kirana_spatial::Eye {
++            at: glam::DVec3::from_array(camera.to_array()),
++            yaw: view_yaw,
++            pitch: view_pitch,
++            fov: fov_degrees,
++        });
+         // GUI hooks project against this frame's camera, including its bob/spin and FOV.
+         let mut hud = self.prepare_frame_hud(size);
+         pr.lap("pr_hud");
+diff --git a/crates/horizon-client/src/game/interface/kirana_spatial.rs b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+index eb90f1de..4bb4914b 100644
+--- a/crates/horizon-client/src/game/interface/kirana_spatial.rs
++++ b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+@@ -1,82 +1,154 @@
+-//! Kirana's 3D GUI (as the Spatial GUI mod): when the inventory or a container opens, the camera
+-//! swings out to third person over the player's shoulder and the screen floats beside the player
+-//! as a panel turned toward the camera, in perspective, leaning a little toward the cursor. It all
+-//! swings back when the screen closes.
++//! Kirana's 3D GUI: a Rust port of the geometry of Spatial GUI by tastytrash
++//! (https://github.com/tastytrash/Spatial-GUI, MIT License; see THIRD_PARTY_NOTICES).
+ //!
+-//! The screens keep laying out and hit testing flat: their quads are carried onto the panel
+-//! afterwards (`HudBatch::project_since`), and the pointer is carried back from the panel to the
+-//! flat layout (`kirana_spatial_cursor`), so slots, clicks, the item on the cursor and tooltips
+-//! all line up with what is seen. `kirana.txt` `gui3d:false` turns it off.
++//! When the inventory or a container opens, the camera swings to a fixed spot behind and to the
++//! right of the player, looking a little down, and the screen becomes a plane standing in the
++//! world in front of the player (`CameraMixin.calculateCameraTransform`,
++//! `RenderUtil.applyScreenTransform` and the config defaults there: camera 1.7 back, 1.2 aside,
++//! 1.5 up, 10 degrees down; screen 2.5 ahead of that camera, 0.6 aside, 0.4 down, turned 160
++//! degrees, 3.5 blocks tall). With no room behind the player the camera stays at the eyes and the
++//! plane floats 1.5 ahead (Spatial GUI's first-person mode). The mouse moves the camera a little
++//! (its parallax).
++//!
++//! Spatial GUI draws the screen into a texture and that texture on a world quad; here the screen's
++//! own quads are carried onto the plane through the frame's camera (`HudBatch::project_since`,
++//! after cutting big quads small), and the pointer is carried back by a ray from the camera to the
++//! plane (Spatial GUI's `MouseHandlerUtil`), so the screens lay out and hit test as they always do.
++//! `kirana.txt` `gui3d:false` turns it off.
+ 
+ use super::Game;
++use glam::DVec3;
+ use horizon_client::hud::HudBatch;
+ use mod_api::CameraType;
+ use std::time::Instant;
+ 
+-/// Where the panel floats, ahead of the player (its centre, as a fraction of the screen), its size,
+-/// and how far it is turned toward the player (degrees about the vertical).
+-const PLACE: [f32; 2] = [0.57, 0.44];
+-const SIZE: f32 = 0.95;
+-const TURN: f32 = 16.0;
+-/// The lean toward the cursor at the panel's edge (degrees).
+-const LEAN: f32 = 6.0;
+-/// The camera over the shoulder: the share of the third-person distance it stands back, and how
+-/// far it steps aside (blocks; to the player's right, so the player stands left of the panel).
+-const BACK: f32 = 1.0;
+-const ASIDE: f64 = 1.3;
+-/// How far the camera looks down over the shoulder (degrees), so the player shows to the feet.
+-const LOOK_DOWN: f32 = 12.0;
++/// Third person: the camera from the player's feet (back, aside to the right, up) and its pitch.
++const CAMERA_BACK: f64 = 1.7;
++const CAMERA_ASIDE: f64 = 1.2;
++const CAMERA_UP: f64 = 1.5;
++const CAMERA_PITCH: f32 = 10.0;
++/// Third person: the screen from that camera (ahead, aside to the right, up), its turn and height.
++const SCREEN_AHEAD: f64 = 2.5;
++const SCREEN_ASIDE: f64 = 0.6;
++const SCREEN_UP: f64 = -0.4;
++const SCREEN_TURN: f64 = 160.0;
++const SCREEN_SIZE: f64 = 3.5;
++/// First person (no room behind): the screen ahead of the eyes, facing them, and its height.
++const EYE_AHEAD: f64 = 1.5;
++const EYE_SIZE: f64 = 1.8;
++const EYE_PITCH_CLAMP: f32 = 30.0;
++/// The parallax: how far the camera turns as the pointer goes to the screen's edge (degrees),
++/// third person then first.
++const PARALLAX_YAW: [f32; 2] = [9.0, 36.0];
++const PARALLAX_PITCH: [f32; 2] = [5.4, 21.6];
++/// The room behind the eyes the third-person camera needs (blocks).
++const ROOM: f64 = 2.3;
+ /// How fast the swing goes (per second, an exponential approach).
+ const RATE: f32 = 9.0;
+ 
+-/// The panel's pose: the flat layout's centre, where it goes, its scale and its turn (radians).
++/// A camera: position, yaw and pitch in degrees (Minecraft's), vertical field of view.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Eye {
++    pub(super) at: DVec3,
++    pub(super) yaw: f32,
++    pub(super) pitch: f32,
++    pub(super) fov: f32,
++}
++
++/// Minecraft's look direction and the screen's right and up for a yaw and pitch (degrees).
++fn axes(yaw: f32, pitch: f32) -> (DVec3, DVec3, DVec3) {
++    let (y, p) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
++    let forward = DVec3::new(-y.sin() * p.cos(), -p.sin(), y.cos() * p.cos());
++    let right = DVec3::new(-y.cos(), 0.0, -y.sin());
++    let up = right.cross(forward);
++    (forward, right, up)
++}
++
++/// The screen's plane in the world: its centre, right and up (unit), and its height in blocks.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Plane {
++    centre: DVec3,
++    right: DVec3,
++    up: DVec3,
++    size: f64,
++}
++
++/// Carrying the flat screen (GUI pixels, `w` x `h`) onto the plane and through the camera.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ struct Pose {
+-    centre: [f32; 2],
+-    place: [f32; 2],
+-    scale: f32,
+-    yaw: f32,
+-    focal: f32,
++    plane: Plane,
++    eye: Eye,
++    w: f32,
++    h: f32,
+ }
+ 
+ impl Pose {
+-    /// A point of the flat layout to where it is drawn.
++    fn tangents(&self) -> (f64, f64) {
++        let v = (f64::from(self.eye.fov).to_radians() * 0.5).tan();
++        (v * f64::from(self.w / self.h.max(1.0)), v)
++    }
++    /// A point of the flat screen to where the camera sees it on the plane.
+     fn forward(&self, p: [f32; 2]) -> [f32; 2] {
+-        let (u, v) = (p[0] - self.centre[0], p[1] - self.centre[1]);
+-        let (x, z) = (u * self.yaw.cos(), u * self.yaw.sin());
+-        let k = self.focal / (self.focal + z).max(self.focal * 0.2);
+-        [self.place[0] + self.scale * x * k, self.place[1] + self.scale * v * k]
++        let aspect = f64::from(self.w / self.h.max(1.0));
++        let u = (f64::from(p[0] / self.w) - 0.5) * aspect * self.plane.size;
++        let v = (0.5 - f64::from(p[1] / self.h)) * self.plane.size;
++        let world = self.plane.centre + self.plane.right * u + self.plane.up * v;
++        let (f, r, up) = axes(self.eye.yaw, self.eye.pitch);
++        let d = world - self.eye.at;
++        let z = d.dot(f).max(0.05);
++        let (th, tv) = self.tangents();
++        let (nx, ny) = (d.dot(r) / (z * th), d.dot(up) / (z * tv));
++        [((nx + 1.0) * 0.5 * f64::from(self.w)) as f32, ((1.0 - ny) * 0.5 * f64::from(self.h)) as f32]
+     }
+-    /// A point on the screen back to the flat layout (the inverse of `forward`).
+-    fn back(&self, s: [f32; 2]) -> [f32; 2] {
+-        let (a, b) = ((s[0] - self.place[0]) / self.scale, (s[1] - self.place[1]) / self.scale);
+-        let (c, n, f) = (self.yaw.cos(), self.yaw.sin(), self.focal);
+-        let d = f * c - a * n;
+-        let u = if d.abs() < 1e-3 { 0.0 } else { a * f / d };
+-        let v = b * (f + u * n) / f;
+-        [self.centre[0] + u, self.centre[1] + v]
++    /// A point on the window back onto the flat screen: the ray from the camera through it, met
++    /// with the plane.
++    fn back(&self, s: [f32; 2]) -> Option<[f32; 2]> {
++        let (f, r, up) = axes(self.eye.yaw, self.eye.pitch);
++        let (th, tv) = self.tangents();
++        let nx = f64::from(s[0] / self.w) * 2.0 - 1.0;
++        let ny = 1.0 - f64::from(s[1] / self.h) * 2.0;
++        let dir = f + r * (nx * th) + up * (ny * tv);
++        let normal = self.plane.right.cross(self.plane.up);
++        let denom = dir.dot(normal);
++        if denom.abs() < 1e-9 {
++            return None;
++        }
++        let t = (self.plane.centre - self.eye.at).dot(normal) / denom;
++        if t <= 0.0 {
++            return None;
++        }
++        let hit = self.eye.at + dir * t - self.plane.centre;
++        let aspect = f64::from(self.w / self.h.max(1.0));
++        let (u, v) = (hit.dot(self.plane.right), hit.dot(self.plane.up));
++        Some([
++            ((u / (aspect * self.plane.size) + 0.5) * f64::from(self.w)) as f32,
++            ((0.5 - v / self.plane.size) * f64::from(self.h)) as f32,
++        ])
+     }
+ }
+ 
+ #[derive(Default)]
+ pub(super) struct Spatial {
+-    /// How far into the swing (0 flat and first person, 1 out over the shoulder), and when it moved.
++    /// How far into the swing (0 the usual view, 1 the screen's), and when it moved.
+     pub(super) out: f32,
+     at: Option<Instant>,
+     /// The camera before the swing, put back when it ends.
+     saved_camera: Option<CameraType>,
+-    /// The lean drawn (degrees), easing toward the cursor's.
+-    lean: f32,
+-    /// The pointer where the window has it, while the screens see it carried onto the panel.
++    /// Whether there is room behind the player (measured as the screen opens; None until then).
++    pub(super) roomy: Option<bool>,
++    /// The yaw the screen is anchored at (the player's as it opened).
++    anchor_yaw: Option<f32>,
++    /// The parallax drawn (degrees), easing toward the pointer's.
++    parallax: [f32; 2],
++    parallax_at: Option<Instant>,
++    /// The camera the screen stands in front of (its fixed spot), and this frame's camera.
++    screen_eye: Option<Eye>,
++    pub(super) frame_eye: Option<Eye>,
++    /// The pointer where the window has it, while the screens see it carried onto the flat layout.
+     raw: Option<(f32, f32)>,
+-    /// The pose the last frame drew with.
++    /// The pose the last frame drew with, and the GUI's size.
+     pose: Option<Pose>,
+-    /// The side the camera stepped to (1 right, -1 left where the right had no room): the panel
+-    /// floats on the other side of the player.
+-    pub(super) side: f32,
+-    /// Whether there is room behind the player for the camera, measured as the screen opens
+-    /// (None until then): without it the camera stays first person and only the panel floats.
+-    pub(super) roomy: Option<bool>,
++    gui: [f32; 2],
+ }
+ 
+ fn smooth(t: f32) -> f32 {
+@@ -84,6 +156,18 @@ fn smooth(t: f32) -> f32 {
+     t * t * (3.0 - 2.0 * t)
+ }
+ 
++/// What the camera does this frame while a screen floats (`kirana_spatial_camera`).
++pub(super) struct SpatialCamera {
++    /// The swing, eased 0..1.
++    pub(super) e: f32,
++    /// Third person over the shoulder (else at the eyes).
++    pub(super) roomy: bool,
++    /// The swing starts from the eyes (first person before), else from the usual camera.
++    pub(super) from_eyes: bool,
++    pub(super) anchor_yaw: f32,
++    pub(super) parallax: [f32; 2],
++}
++
+ impl Game<'_> {
+     /// A screen that floats: the inventory or a container, in Kirana mode with `gui3d` on.
+     pub(super) fn kirana_spatial_wanted(&self) -> bool {
+@@ -94,9 +178,8 @@ impl Game<'_> {
+     }
+ 
+     /// Each frame before the camera is placed: moves the swing on, switches to third person while
+-    /// it is out and back after. Returns the share of the camera distance to use, how far to step
+-    /// aside and how far to look down.
+-    pub(super) fn kirana_spatial_camera(&mut self) -> (f32, f64, f32) {
++    /// it is out (and back after), and says where the camera goes.
++    pub(super) fn kirana_spatial_camera(&mut self, player_yaw: f32) -> Option<SpatialCamera> {
+         let wanted = self.kirana_spatial_wanted();
+         let now = Instant::now();
+         let s = &mut self.kirana_spatial;
+@@ -110,36 +193,77 @@ impl Game<'_> {
+         if wanted && s.saved_camera.is_none() {
+             s.saved_camera = Some(self.camera_type);
+             s.roomy = None;
+-        }
+-        // out over the shoulder once the room behind is known to be enough (camera_view measures it)
+-        if wanted && s.roomy == Some(true) && self.camera_type != CameraType::ThirdPersonBack {
+-            self.apply_camera_type(CameraType::ThirdPersonBack);
++            s.anchor_yaw = Some(player_yaw);
++            s.parallax = [0.0, 0.0];
+         }
+         let s = &mut self.kirana_spatial;
+         if !wanted && s.out == 0.0 {
+-            if let Some(before) = s.saved_camera.take()
++            let before = s.saved_camera.take();
++            let raw = s.raw.take();
++            s.pose = None;
++            s.roomy = None;
++            s.anchor_yaw = None;
++            s.screen_eye = None;
++            if let Some(before) = before
+                 && self.camera_type != before
+             {
+                 self.apply_camera_type(before);
+             }
+-            let s = &mut self.kirana_spatial;
+-            if let Some(raw) = s.raw.take() {
++            if let Some(raw) = raw {
+                 self.cursor = raw;
+             }
+-            self.kirana_spatial.pose = None;
+-            self.kirana_spatial.roomy = None;
+-            return (1.0, 0.0, 0.0);
++            return None;
+         }
+-        let Some(before) = s.saved_camera else {
+-            return (1.0, 0.0, 0.0);
++        let before = s.saved_camera?;
++        let roomy = s.roomy?;
++        // the parallax follows the pointer as the window has it
++        let [w, h] = s.gui;
++        let raw = s.raw.unwrap_or(self.cursor);
++        let k = usize::from(!roomy);
++        let goal = if w > 0.0 && h > 0.0 && wanted {
++            let (nx, ny) = (((raw.0 / w) * 2.0 - 1.0).clamp(-1.0, 1.0), ((raw.1 / h) * 2.0 - 1.0).clamp(-1.0, 1.0));
++            [nx * PARALLAX_YAW[k], ny * PARALLAX_PITCH[k]]
++        } else {
++            [0.0, 0.0]
++        };
++        let pdt = s.parallax_at.map_or(0.016, |t| now.duration_since(t).as_secs_f32()).min(0.1);
++        s.parallax_at = Some(now);
++        let a = 1.0 - (-pdt / 0.25).exp();
++        s.parallax = [s.parallax[0] + (goal[0] - s.parallax[0]) * a, s.parallax[1] + (goal[1] - s.parallax[1]) * a];
++        let out = SpatialCamera {
++            e: smooth(s.out),
++            roomy,
++            from_eyes: before.is_first_person(),
++            anchor_yaw: s.anchor_yaw.unwrap_or(player_yaw),
++            parallax: s.parallax,
+         };
+-        if s.roomy != Some(true) {
+-            return (1.0, 0.0, 0.0);
++        // the body shows over the shoulder
++        if roomy && wanted && self.camera_type != CameraType::ThirdPersonBack {
++            self.apply_camera_type(CameraType::ThirdPersonBack);
+         }
+-        let e = smooth(s.out);
+-        // from the eye (first person) or the usual distance (already behind), out to the shoulder
+-        let from = if before == CameraType::ThirdPersonBack { 1.0 } else { 0.02 };
+-        (from + (BACK - from) * e, ASIDE * f64::from(e), LOOK_DOWN * e)
++        Some(out)
++    }
++
++    /// Where the third-person camera stands for the screen (before what is in the way), from
++    /// the player's feet and the anchored yaw (`CameraMixin.calculateCameraTransform`).
++    pub(super) fn kirana_spatial_camera_spot(feet: DVec3, yaw: f32) -> DVec3 {
++        let y = f64::from(yaw).to_radians();
++        feet + DVec3::new(y.sin() * CAMERA_BACK - y.cos() * CAMERA_ASIDE, CAMERA_UP, -y.cos() * CAMERA_BACK - y.sin() * CAMERA_ASIDE)
++    }
++
++    /// Whether `room` blocks behind the eyes are enough for the third-person camera.
++    pub(super) fn kirana_spatial_room(room: f64) -> bool {
++        room >= ROOM
++    }
++
++    /// The screen camera's pitch: fixed over the shoulder, the player's (clamped) at the eyes.
++    pub(super) fn kirana_spatial_pitch(roomy: bool, player_pitch: f32) -> f32 {
++        if roomy { CAMERA_PITCH } else { player_pitch.clamp(-EYE_PITCH_CLAMP, EYE_PITCH_CLAMP) }
++    }
++
++    /// The camera the screen stands in front of (its spot, the anchored yaw and pitch).
++    pub(super) fn kirana_spatial_set_screen_eye(&mut self, eye: Eye) {
++        self.kirana_spatial.screen_eye = Some(eye);
+     }
+ 
+     /// A screen floats and the room behind the player is not measured yet.
+@@ -148,102 +272,80 @@ impl Game<'_> {
+     }
+ 
+     /// The window moved the pointer (to `self.cursor`): while a screen floats, the screens see it
+-    /// carried back from the panel onto their flat layout.
++    /// carried back from the plane onto their flat layout.
+     pub(super) fn kirana_spatial_cursor(&mut self) {
+         let Some(pose) = self.kirana_spatial.pose else {
+             return;
+         };
+         let raw = self.cursor;
+         self.kirana_spatial.raw = Some(raw);
+-        let p = pose.back([raw.0, raw.1]);
+-        self.cursor = (p[0], p[1]);
++        if let Some(p) = pose.back([raw.0, raw.1]) {
++            self.cursor = (p[0], p[1]);
++        }
+     }
+ 
+-    /// A click from the control socket at a screen point: where it lands on the flat layout.
++    /// A click from the control socket at a window point: where it lands on the flat layout.
+     pub(super) fn kirana_spatial_point(&self, x: f32, y: f32) -> (f32, f32) {
+-        match self.kirana_spatial.pose {
+-            Some(pose) => {
+-                let p = pose.back([x, y]);
+-                (p[0], p[1])
+-            }
++        match self.kirana_spatial.pose.and_then(|pose| pose.back([x, y])) {
++            Some(p) => (p[0], p[1]),
+             None => (x, y),
+         }
+     }
+ 
+-    /// Called after a floating screen drew its quads (from vertex `from`): lays them on the panel.
++    /// Called after a floating screen drew its quads (from vertex `from`): stands them on the plane.
+     pub(super) fn kirana_spatial(&mut self, batch: &mut HudBatch, from: usize) {
+-        if !self.kirana_spatial_wanted() && self.kirana_spatial.out == 0.0 {
++        let (w, h) = (batch.width, batch.height);
++        self.kirana_spatial.gui = [w, h];
++        let (Some(screen), Some(eye)) = (self.kirana_spatial.screen_eye, self.kirana_spatial.frame_eye) else {
++            return;
++        };
++        if self.kirana_spatial.out == 0.0 {
+             return;
+         }
+-        let (w, h) = (batch.width, batch.height);
+-        let quad_box = |quad: &[horizon_client::hud::HudVertex]| {
++        let roomy = self.kirana_spatial.roomy == Some(true);
++        let e = smooth(self.kirana_spatial.out);
++        // the darkening over the whole screen fades as the world comes into view
++        let full = |quad: &[horizon_client::hud::HudVertex]| {
+             let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+             for v in quad {
+                 a = [a[0].min(v.pos[0]), a[1].min(v.pos[1])];
+                 b = [b[0].max(v.pos[0]), b[1].max(v.pos[1])];
+             }
+-            (a, b)
++            b[0] - a[0] >= w * 0.9 && b[1] - a[1] >= h * 0.9
+         };
+-        let full = |(a, b): ([f32; 2], [f32; 2])| b[0] - a[0] >= w * 0.9 && b[1] - a[1] >= h * 0.9;
+-        // the panel: what was drawn, without the darkening over the whole screen
+-        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+-        for quad in batch.vertices[from..].chunks(6) {
+-            let bx = quad_box(quad);
+-            if full(bx) {
+-                continue;
+-            }
+-            lo = [lo[0].min(bx.0[0]), lo[1].min(bx.0[1])];
+-            hi = [hi[0].max(bx.1[0]), hi[1].max(bx.1[1])];
+-        }
+-        if lo[0] >= hi[0] || lo[1] >= hi[1] {
+-            return;
+-        }
+-        let e = smooth(self.kirana_spatial.out);
+-        // the darkening fades as the world comes into view beside the panel
+         let mut start = from;
+         let end = batch.vertices.len();
+-        while start + 6 <= end && full(quad_box(&batch.vertices[start..start + 6])) {
++        while start + 6 <= end && full(&batch.vertices[start..start + 6]) {
+             for v in &mut batch.vertices[start..start + 6] {
+-                let a = ((v.color >> 24) as f32 * (1.0 - 0.8 * e)) as u32;
++                let a = ((v.color >> 24) as f32 * (1.0 - 0.85 * e)) as u32;
+                 v.color = (v.color & 0x00ff_ffff) | (a << 24);
+             }
+             start += 6;
+         }
+-        let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+-        let half = ((hi[0] - lo[0]) / 2.0).max(1.0);
+-        let side = if self.kirana_spatial.side < 0.0 { -1.0 } else { 1.0 };
+-        // no room for the camera behind: the panel floats where it is, turned a little
+-        let roomy = self.kirana_spatial.roomy == Some(true);
+-        let place_x = if !roomy { 0.5 } else if side < 0.0 { 1.0 - PLACE[0] } else { PLACE[0] };
+-        let place_y = if roomy { PLACE[1] } else { 0.5 };
+-        let target = [place_x * w, place_y * h];
+-        let target = if roomy { target } else { centre };
+-        let place = [centre[0] + (target[0] - centre[0]) * e, centre[1] + (target[1] - centre[1]) * e];
+-        let turn = if roomy { TURN * side } else { TURN * 0.5 };
+-        // the lean follows the pointer as the window has it
+-        let raw = self.kirana_spatial.raw.unwrap_or(self.cursor);
+-        let lean_target = ((raw.0 - place[0]) / (half * SIZE)).clamp(-1.0, 1.0) * LEAN;
+-        let s = &mut self.kirana_spatial;
+-        s.lean += (lean_target - s.lean) * 0.15;
+-        let pose = Pose {
+-            centre,
+-            place,
+-            scale: if roomy { 1.0 + (SIZE - 1.0) * e } else { 1.0 },
+-            yaw: ((turn + s.lean) * e).to_radians(),
+-            focal: h * 1.7,
++        // the plane: RenderUtil.applyScreenTransform from the camera the screen was placed from
++        let y = f64::from(screen.yaw).to_radians();
++        let plane = if roomy {
++            let centre = screen.at
++                + DVec3::new(-y.sin() * SCREEN_AHEAD - y.cos() * SCREEN_ASIDE, SCREEN_UP, y.cos() * SCREEN_AHEAD - y.sin() * SCREEN_ASIDE);
++            let a = (SCREEN_TURN - f64::from(screen.yaw)).to_radians();
++            Plane { centre, right: DVec3::new(a.cos(), 0.0, -a.sin()), up: DVec3::Y, size: SCREEN_SIZE }
++        } else {
++            let (look, right, up) = axes(screen.yaw, screen.pitch);
++            Plane { centre: screen.at + look * EYE_AHEAD, right, up, size: EYE_SIZE }
+         };
+-        s.pose = Some(pose);
+-        // big quads cut small first, so the panel bends as one plane
++        let pose = Pose { plane, eye, w, h };
++        self.kirana_spatial.pose = Some(pose);
++        // big quads cut small first, so the plane bends them as one
+         batch.subdivide_since(start, 12.0);
+-        batch.project_since(start, |p| pose.forward(p));
++        batch.project_since(start, |p| {
++            let q = pose.forward(p);
++            [p[0] + (q[0] - p[0]) * e, p[1] + (q[1] - p[1]) * e]
++        });
+         // the pointer for the next frame, with this pose
+-        if let Some(raw) = s.raw {
+-            let p = pose.back([raw.0, raw.1]);
+-            self.cursor = (p[0], p[1]);
+-        } else {
+-            self.kirana_spatial.raw = Some(self.cursor);
+-            let p = pose.back([self.cursor.0, self.cursor.1]);
+-            self.cursor = (p[0], p[1]);
++        let raw = *self.kirana_spatial.raw.get_or_insert(self.cursor);
++        match pose.back([raw.0, raw.1]).filter(|_| e > 0.5) {
++            Some(p) => self.cursor = (p[0], p[1]),
++            None => self.cursor = raw,
+         }
+     }
+ }
+@@ -253,23 +355,33 @@ mod tests {
+     use super::*;
+ 
+     fn pose() -> Pose {
+-        Pose { centre: [200.0, 120.0], place: [300.0, 140.0], scale: 0.9, yaw: 0.4, focal: 600.0 }
++        let eye = Eye { at: DVec3::new(0.0, 65.5, 0.0), yaw: 30.0, pitch: 10.0, fov: 70.0 };
++        let y = f64::from(eye.yaw).to_radians();
++        let centre = eye.at + DVec3::new(-y.sin() * SCREEN_AHEAD - y.cos() * SCREEN_ASIDE, SCREEN_UP, y.cos() * SCREEN_AHEAD - y.sin() * SCREEN_ASIDE);
++        let a = (SCREEN_TURN - f64::from(eye.yaw)).to_radians();
++        Pose { plane: Plane { centre, right: DVec3::new(a.cos(), 0.0, -a.sin()), up: DVec3::Y, size: SCREEN_SIZE }, eye, w: 640.0, h: 400.0 }
+     }
+ 
+     #[test]
+     fn a_point_comes_back_where_it_was() {
+         let p = pose();
+-        for q in [[120.0, 40.0], [280.0, 200.0], [200.0, 120.0], [150.0, 190.0]] {
+-            let r = p.back(p.forward(q));
+-            assert!((r[0] - q[0]).abs() < 1e-2 && (r[1] - q[1]).abs() < 1e-2, "{q:?} -> {r:?}");
++        for q in [[320.0, 200.0], [200.0, 120.0], [450.0, 300.0]] {
++            let r = p.back(p.forward(q)).expect("on the plane");
++            assert!((r[0] - q[0]).abs() < 0.05 && (r[1] - q[1]).abs() < 0.05, "{q:?} -> {r:?}");
+         }
+     }
+ 
+     #[test]
+-    fn the_far_side_is_smaller() {
+-        // turned about the vertical: the right half goes back, so it is drawn narrower than the left
+-        let p = pose();
+-        let (l, c, r) = (p.forward([120.0, 120.0]), p.forward([200.0, 120.0]), p.forward([280.0, 120.0]));
+-        assert!(r[0] - c[0] < c[0] - l[0]);
++    fn the_axes_are_minecraft_s() {
++        // yaw 0 looks south (+z), its right is west (-x)
++        let (f, r, u) = axes(0.0, 0.0);
++        assert!((f - DVec3::Z).length() < 1e-9 && (r + DVec3::X).length() < 1e-9 && (u - DVec3::Y).length() < 1e-9);
++    }
++
++    #[test]
++    fn the_camera_stands_behind_and_to_the_right() {
++        // facing south: behind is north (-z), the right is west (-x)
++        let c = Game::kirana_spatial_camera_spot(DVec3::ZERO, 0.0);
++        assert!(c.z < -1.0 && c.x < -1.0 && (c.y - CAMERA_UP).abs() < 1e-9);
+     }
+ }
+diff --git a/crates/horizon-client/src/game/interface/perspective.rs b/crates/horizon-client/src/game/interface/perspective.rs
+index 61593418..1355d759 100644
+--- a/crates/horizon-client/src/game/interface/perspective.rs
++++ b/crates/horizon-client/src/game/interface/perspective.rs
+@@ -369,10 +369,10 @@ impl Game<'_> {
+                 )
+             }
+         };
+-        // Kirana's 3D GUI: out over the shoulder while a screen floats (kirana_spatial)
+-        let (spatial_pull, aside, look_down) = self.kirana_spatial_camera();
++        // Kirana's 3D GUI: the screen's camera while a screen floats (kirana_spatial)
++        let spatial = self.kirana_spatial_camera(entity.y_rot);
+         let mut view = self.view;
+-        let pull = self.hooks_camera_distance(partial) * spatial_pull;
++        let pull = self.hooks_camera_distance(partial);
+         let kind = self.camera_type;
+ 
+         let context = CollisionContext::for_entity(
+@@ -409,7 +409,7 @@ impl Game<'_> {
+                     let (x, y, z) = (h.hit.location.x - eye[0], h.hit.location.y - eye[1], h.hit.location.z - eye[2]);
+                     (x * x + y * y + z * z).sqrt()
+                 });
+-            self.kirana_spatial.roomy = Some(room >= 2.3);
++            self.kirana_spatial.roomy = Some(Self::kirana_spatial_room(room));
+         }
+         view.align_with_entity_distance(
+             &entity,
+@@ -433,34 +433,43 @@ impl Game<'_> {
+                 (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
+             },
+         );
+-        if aside > 0.0 {
+-            // over the shoulder: a step to the side with room (right first), and up over the head
+-            // when there is little room behind; each stopped short of what is in the way
+-            let yaw = f64::from(view.y_rot).to_radians();
+-            let mut free = |a: [f64; 3], d: [f64; 3]| -> f64 {
+-                let b = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
+-                clip_world(&mut rays, Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]), RayBlockMode::Visual, RayFluidMode::None, 4096)
++        if let Some(sp) = spatial {
++            // Spatial GUI's camera: a fixed spot behind and to the right of the feet (stopped short
++            // of what is in the way), or the eyes; turned by the pointer's parallax; eased from the
++            // usual camera
++            let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
++            let t = f64::from(partial);
++            let feet = glam::DVec3::new(
++                lerp(entity.previous[0], entity.position[0], t),
++                lerp(entity.previous[1], entity.position[1], t),
++                lerp(entity.previous[2], entity.position[2], t),
++            );
++            let eye = feet + glam::DVec3::new(0.0, f64::from(entity.eye_height), 0.0);
++            let spot = if sp.roomy {
++                let want = Self::kirana_spatial_camera_spot(feet, sp.anchor_yaw);
++                let hit = clip_world(&mut rays, Vec3::new(eye.x, eye.y, eye.z), Vec3::new(want.x, want.y, want.z), RayBlockMode::Visual, RayFluidMode::None, 4096)
+                     .ok()
+-                    .filter(|h| !h.miss)
+-                    .map_or(1.0, |h| {
+-                        let (x, y, z) = (h.hit.location.x - a[0], h.hit.location.y - a[1], h.hit.location.z - a[2]);
+-                        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+-                        ((x * x + y * y + z * z).sqrt() / len - 0.15).max(0.0)
+-                    })
++                    .filter(|h| !h.miss);
++                match hit {
++                    Some(h) => {
++                        let at = glam::DVec3::new(h.hit.location.x, h.hit.location.y, h.hit.location.z);
++                        eye + (at - eye) * 0.85
++                    }
++                    None => want,
++                }
++            } else {
++                eye
+             };
+-            let from = view.position;
+-            let step = |side: f64| [-yaw.cos() * aside * side, -0.15 * aside, -yaw.sin() * aside * side];
+-            let (right, left) = (free(from, step(1.0)), free(from, step(-1.0)));
+-            let (side, room) = if right >= 0.8 || right >= left { (1.0, right) } else { (-1.0, left) };
+-            let d = step(side);
+-            let mut pos = [from[0] + d[0] * room, from[1] + d[1] * room, from[2] + d[2] * room];
+-            // little room behind (a wall pulled the camera in): rise over the head and look down more
+-            let behind = free(pos, [yaw.sin() * 1.5, 0.0, -yaw.cos() * 1.5]);
+-            let lift = if behind < 0.6 { free(pos, [0.0, 1.4, 0.0]) * 1.4 * (0.6 - behind) / 0.6 } else { 0.0 };
+-            pos[1] += lift;
+-            view.position = pos;
+-            view.x_rot = (view.x_rot + look_down + lift as f32 * 14.0).clamp(-90.0, 90.0);
+-            self.kirana_spatial.side = side as f32;
++            let pitch = Self::kirana_spatial_pitch(sp.roomy, entity.x_rot);
++            self.kirana_spatial_set_screen_eye(super::kirana_spatial::Eye { at: spot, yaw: sp.anchor_yaw, pitch, fov: 70.0 });
++            let e = f64::from(sp.e);
++            let from = if sp.from_eyes { eye } else { glam::DVec3::from_array(view.position) };
++            let at = from + (spot - from) * e;
++            view.position = at.to_array();
++            let (yaw_to, pitch_to) = (sp.anchor_yaw + sp.parallax[0], (pitch + sp.parallax[1]).clamp(-90.0, 90.0));
++            let turn = ((yaw_to - view.y_rot + 540.0).rem_euclid(360.0)) - 180.0;
++            view.y_rot += turn * sp.e;
++            view.x_rot += (pitch_to - view.x_rot) * sp.e;
+         }
+         let mut detached = None;
+         self.native_camera_detached(&mut detached);
