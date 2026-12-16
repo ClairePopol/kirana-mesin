@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:52:16 +0700
+Subject: [PATCH] Turning Xaero minimap read turned on the GPU (no redraw per
+ turn), cinematic zoom bars while zooming (zoomSinematik)
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 110 ++++++++++++++++++
+ .../src/game/interface/extras.rs              |  31 ++++-
+ .../horizon-client/src/game/interface/hud.rs  |   3 +
+ .../src/game/interface/kirana_hud.rs          |  29 +++++
+ 4 files changed, 172 insertions(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index a5993ea8..b8ead01d 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -405,6 +405,8 @@ pub struct Minimap {
+     xaero_cache: FxHashMap<(i32, i32), Box<[[u8; 3]; 256]>>,
+     /// When the Xaero-style map was last composed (at most 60 times a second).
+     last_xaero: Option<Instant>,
++    /// The turning Xaero-style map's image: its centre, the zoom and light it was made for.
++    xaero_at: Option<(f64, f64, f32, f32)>,
+ }
+ 
+ /// A block's texture seen from above and from the side, each 8 x 8 texels of RGB, and the top's
+@@ -528,6 +530,9 @@ impl Minimap {
+     }
+     /// Recompose the image if the view or the tiles changed; true when it did.
+     pub fn compose(&mut self, view: View) -> bool {
++        if view.xaero && view.rotate && !view.round {
++            return self.compose_xaero_turning(view);
++        }
+         if !self.changed
+             && self.composed.is_some_and(|c| !view.differs(&c))
+             && !self.image.is_empty()
+@@ -689,6 +694,11 @@ const DIORAMA_BACK: [u8; 4] = [16, 14, 24, 215];
+ const DIORAMA_EVERY: Duration = Duration::from_millis(70);
+ const DIORAMA_EVERY_SMALL: Duration = Duration::from_millis(40);
+ const XAERO_EVERY: Duration = Duration::from_millis(16);
++/// The turning Xaero-style map is made facing north over twice the ground it shows: turning only
++/// turns where the image is read (on the GPU), walking only slides it, and it is made again after
++/// a long walk or when the terrain changed (at most 4 times a second).
++const XAERO_SPAN: f64 = 2.0;
++const XAERO_TERRAIN_EVERY: Duration = Duration::from_millis(250);
+ 
+ /// `rgba` with its colour times `f`.
+ fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
+@@ -985,6 +995,106 @@ impl Minimap {
+     /// the like in their biome's tint, flowers in theirs), lighter where the land rises toward the
+     /// north-west and darker where it falls, a little darker the lower it lies, water clear over
+     /// shallows and deep blue over depth, all dimmed by night.
++    fn compose_xaero_turning(&mut self, view: View) -> bool {
++        let shown = f64::from(view.blocks_per_pixel) * FLAT_SIZE;
++        // how far the player may walk before the shown square would leave the image
++        let room = shown * (XAERO_SPAN - std::f64::consts::SQRT_2) / 2.0 * 0.8;
++        let fresh = self.image.is_empty()
++            || self.side != SIZE
++            || !self.composed.is_some_and(|c| c.xaero && c.rotate)
++            || self.xaero_at.is_none_or(|(x, z, bpp, light)| {
++                bpp != view.blocks_per_pixel
++                    || (light - view.light).abs() > 0.02
++                    || (view.x - x).abs() > room
++                    || (view.z - z).abs() > room
++                    || (self.changed && self.last_xaero.is_none_or(|t| t.elapsed() >= XAERO_TERRAIN_EVERY))
++            });
++        if !fresh {
++            return false;
++        }
++        self.changed = false;
++        self.composed = Some(view);
++        self.last_xaero = Some(Instant::now());
++        self.side = SIZE;
++        self.image.resize(SIZE * SIZE * 4, 0);
++        let texel = shown * XAERO_SPAN / SIZE as f64;
++        // the centre on the texel grid, so a remade image lines up with the last one
++        let (cx, cz) = ((view.x / texel).round() * texel, (view.z / texel).round() * texel);
++        self.xaero_at = Some((cx, cz, view.blocks_per_pixel, view.light));
++        self.compose_xaero_north(view, cx, cz, texel);
++        true
++    }
++
++    /// The turning Xaero-style map's shown square on its image, as fractions of the image's side
++    /// (0..1): the screen's top left, top right, bottom right and bottom left corners.
++    pub fn xaero_corners(&self, view: &View) -> Option<[[f32; 2]; 4]> {
++        let (cx, cz, _, _) = self.xaero_at?;
++        let shown = f64::from(view.blocks_per_pixel) * FLAT_SIZE;
++        let width = shown * XAERO_SPAN;
++        let (r, f) = view.axes();
++        let h = shown / 2.0;
++        Some([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(sx, sy): (f64, f64)| {
++            let wx = view.x + h * (sx * r[0] - sy * f[0]);
++            let wz = view.z + h * (sx * r[1] - sy * f[1]);
++            [((wx - cx) / width + 0.5) as f32, ((wz - cz) / width + 0.5) as f32]
++        }))
++    }
++
++    /// The image facing north, centred on (`cx`, `cz`), `texel` blocks a texel: row by row, one
++    /// tile lookup per chunk crossed.
++    fn compose_xaero_north(&mut self, view: View, cx: f64, cz: f64, texel: f64) {
++        let side = self.side;
++        let light = view.light.clamp(0.25, 1.0);
++        let center_h = {
++            let (x, z) = (view.x.floor() as i32, view.z.floor() as i32);
++            self.tiles.get(&(x >> 4, z >> 4)).map_or(64, |t| t.height[((z & 15) * 16 + (x & 15)) as usize])
++        };
++        let shade_at = |h: i16| (1.0 + f32::from(h - center_h) * 0.004).clamp(0.82, 1.08) * light;
++        let (x0, z0) = (cx - side as f64 / 2.0 * texel, cz - side as f64 / 2.0 * texel);
++        let (x1, z1) = (x0 + side as f64 * texel, z0 + side as f64 * texel);
++        let mut missing: Vec<(u32, [i32; 3])> = Vec::new();
++        for kz in (z0.floor() as i32 >> 4)..=(z1.floor() as i32 >> 4) {
++            for kx in (x0.floor() as i32 >> 4)..=(x1.floor() as i32 >> 4) {
++                let key = (kx, kz);
++                if self.tiles.contains_key(&key) && !self.xaero_cache.contains_key(&key) {
++                    let baked = bake_xaero(&self.tiles, &self.textures, &self.tile_tints, key, &mut missing);
++                    self.xaero_cache.insert(key, baked);
++                }
++            }
++        }
++        let (tiles, cache, image) = (&self.tiles, &self.xaero_cache, &mut self.image);
++        let columns: Vec<i32> = (0..side).map(|i| (x0 + (i as f64 + 0.5) * texel).floor() as i32).collect();
++        for j in 0..side {
++            let z = (z0 + (j as f64 + 0.5) * texel).floor() as i32;
++            let (kz, row) = (z >> 4, (z & 15) * 16);
++            let mut last = (i32::MIN, None);
++            for (i, &x) in columns.iter().enumerate() {
++                let kx = x >> 4;
++                if last.0 != kx {
++                    last = (kx, tiles.get(&(kx, kz)).zip(cache.get(&(kx, kz))));
++                }
++                let o = (j * side + i) * 4;
++                let Some((tile, colours)) = last.1 else {
++                    image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
++                };
++                let k = (row + (x & 15)) as usize;
++                if tile.color[k] & !WALL == 0 {
++                    image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
++                }
++                let m = shade_at(tile.height[k]);
++                let c = colours[k];
++                image[o..o + 4].copy_from_slice(&[(f32::from(c[0]) * m).min(255.0) as u8, (f32::from(c[1]) * m).min(255.0) as u8, (f32::from(c[2]) * m).min(255.0) as u8, 255]);
++            }
++        }
++        for (state, at) in missing {
++            if self.asked.insert(state) {
++                self.wanted.entry(state).or_insert(at);
++            }
++        }
++    }
++
+     fn compose_xaero(&mut self, view: View) {
+         let side = self.side;
+         let (r, f) = view.axes();
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index 3db62af5..b34994ff 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -157,7 +157,16 @@ impl Game<'_> {
+         let atlas = &self.gui.atlas;
+         let (cx, cy, half) = (mx + size / 2.0, my + size / 2.0, size / 2.0);
+         // the mobs, under the letters
+-        let k = size / self.extras.minimap.side.max(1) as f32;
++        // offset_of counts the shown square as half the sprite's texels
++        let k = size / (minimap::SIZE / 2) as f32;
++        if view.rotate && !self.kirana_hud.map.big {
++            // the frame the image no longer carries (it is read turned)
++            let f = rgba(20, 18, 24, 230);
++            batch.fill(atlas, mx - 1.0, my - 1.0, size + 2.0, 2.0, f);
++            batch.fill(atlas, mx - 1.0, my + size - 1.0, size + 2.0, 2.0, f);
++            batch.fill(atlas, mx - 1.0, my - 1.0, 2.0, size + 2.0, f);
++            batch.fill(atlas, mx + size - 1.0, my - 1.0, 2.0, size + 2.0, f);
++        }
+         let eye_y = self.player.as_ref().map_or(64.0, |p| p.position.y);
+         for m in self.mobs.iter().filter(|m| !m.removed) {
+             let (dx, dz) = (m.position.x - view.x, m.position.z - view.z);
+@@ -367,6 +376,26 @@ impl Game<'_> {
+                 let k = map_size / self.extras.minimap.side.max(1) as f32;
+                 (ox * k, oy * k)
+             });
++            // the turning Xaero-style map: its north-facing image read turned (no redraw for a turn)
++            if view.xaero
++                && view.rotate
++                && !self.kirana_hud.map.big
++                && let Some(uv) = self.extras.minimap.xaero_corners(&view)
++            {
++                let (mx, my) = corners.place(map_corner, map_size, map_size);
++                let s = map_size;
++                let (du, dv) = (image.u1 - image.u0, image.v1 - image.v0);
++                batch.quad([[mx, my], [mx + s, my], [mx + s, my + s], [mx, my + s]], uv.map(|[a, b]| [image.u0 + a * du, image.v0 + b * dv]), u32::MAX);
++                if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
++                    // the sprite's arrow points down its texture: flipped, it points ahead (up)
++                    let (ax, ay, h) = (mx + s / 2.0, my + s / 2.0, 4.0);
++                    batch.quad([[ax + h, ay - h], [ax - h, ay - h], [ax - h, ay + h], [ax + h, ay + h]], [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]], u32::MAX);
++                }
++                self.draw_xaero_extras(batch, &view, (mx, my, s));
++                self.draw_pvp_hud(batch, &mut corners);
++                self.native_render_gui_post(batch, &mut corners);
++                return;
++            }
+             let look = extras_hud::MinimapLook {
+                 arrow_off,
+                 corner: map_corner,
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 256752eb..2ed87809 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -237,6 +237,9 @@ impl Game<'_> {
+         let mut guide_from = 0;
+         let mut draws = std::mem::take(&mut self.hud_draws);
+         let mut glyph_scratch = std::mem::take(&mut self.hud_glyph_scratch);
++        if self.screen == Screen::Playing {
++            self.draw_kirana_zoom_bars(batch);
++        }
+         if show_hud {
+             self.draw_spyglass(batch);
+             guide_from = batch.vertices.len();
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index bfce6409..3ae41019 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -232,6 +232,9 @@ pub(super) struct KiranaHud {
+     /// Where each moved layer drew this frame, after its move, `[x, y, w, h]` (the editor's
+     /// frames), and how it was moved: (from, to, scale) for mapping clicks into it.
+     pub(super) drawn: Vec<(String, [f32; 4], ([f32; 2], [f32; 2], f32))>,
++    /// The cinematic zoom's bars, 0 (gone) to 1 (in), and when they last moved.
++    bars: f32,
++    bars_at: Option<std::time::Instant>,
+ }
+ 
+ impl KiranaHud {
+@@ -727,6 +730,32 @@ impl Game<'_> {
+         self.kirana_hud.drawn.push((id.to_owned(), moved, (from, to, s)));
+     }
+ 
++    /// Kirana's cinematic zoom: while the zoom key is held, black bars slide in over the top and
++    /// bottom of the picture (to 2.39:1, a film's frame) and slide away when it is let go.
++    /// Under the HUD, and shown with F1 too. `kirana.txt` `zoomSinematik:false` turns them off.
++    pub(super) fn draw_kirana_zoom_bars(&mut self, batch: &mut HudBatch) {
++        if !horizon_client::level_loading::kirana_mode() {
++            return;
++        }
++        let want = self.kirana_zoom_held() && feature_on("zoomSinematik");
++        let now = std::time::Instant::now();
++        let dt = self.kirana_hud.bars_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.1);
++        self.kirana_hud.bars_at = Some(now);
++        let target = if want { 1.0 } else { 0.0 };
++        let b = &mut self.kirana_hud.bars;
++        *b += (target - *b) * (1.0 - (-dt * 8.0).exp());
++        if *b < 0.002 {
++            *b = 0.0;
++            return;
++        }
++        let e = *b * *b * (3.0 - 2.0 * *b);
++        let (w, h) = (batch.width, batch.height);
++        let bar = (((h - w / 2.39) / 2.0).max(h * 0.1) * e).round();
++        let black = horizon_client::hud::rgba(0, 0, 0, 255);
++        batch.fill(&self.gui.atlas, 0.0, 0.0, w, bar, black);
++        batch.fill(&self.gui.atlas, 0.0, h - bar, w, bar, black);
++    }
++
+     /// A Kirana layer (the music): drawn at its own place, then moved as the vanilla ones are.
+     pub(super) fn kirana_layer(&mut self, id: &str, batch: &mut HudBatch, draw: impl FnOnce(&mut Self, &mut HudBatch)) {
+         let start = batch.vertices.len();
