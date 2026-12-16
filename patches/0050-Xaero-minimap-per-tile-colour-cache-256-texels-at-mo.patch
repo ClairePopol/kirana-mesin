@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:49:49 +0700
+Subject: [PATCH] Xaero minimap: per-tile colour cache, 256 texels, at most 60
+ composes a second (no CPU spike when turning)
+
+---
+ crates/horizon-client-render/src/minimap.rs | 201 +++++++++++++-------
+ 1 file changed, 136 insertions(+), 65 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 6ca794e7..a5993ea8 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -400,6 +400,11 @@ pub struct Minimap {
+     tile_tints: FxHashMap<(i32, i32), TileTints>,
+     tints_wanted: Vec<(i32, i32)>,
+     tints_asked: std::collections::HashSet<(i32, i32)>,
++    /// The Xaero-style map's colour of every column of a tile (slopes in, depth and light not),
++    /// worked out once per tile and kept until the tile, its neighbours or the looks change.
++    xaero_cache: FxHashMap<(i32, i32), Box<[[u8; 3]; 256]>>,
++    /// When the Xaero-style map was last composed (at most 60 times a second).
++    last_xaero: Option<Instant>,
+ }
+ 
+ /// A block's texture seen from above and from the side, each 8 x 8 texels of RGB, and the top's
+@@ -470,6 +475,8 @@ impl Minimap {
+                 && (k.1 - center.1).abs() <= radius + 2
+                 && world.chunks.contains_key(k)
+         });
++        let tiles = &self.tiles;
++        self.xaero_cache.retain(|k, _| tiles.contains_key(k));
+         let mut scanned = 0;
+         for ring in 0..=radius {
+             for (dx, dz) in ring_offsets(ring) {
+@@ -491,6 +498,10 @@ impl Minimap {
+                     t.color != tile.color || t.height != tile.height || t.depth != tile.depth || t.below != tile.below
+                 }) {
+                     self.changed = true;
++                    // its colours, and those of the tiles south and east (their slopes look at it)
++                    for k in [key, (key.0 + 1, key.1), (key.0, key.1 + 1)] {
++                        self.xaero_cache.remove(&k);
++                    }
+                 }
+                 // block states the map has not seen are asked for, when the column's blocks are new or changed
+                 if self.tiles.get(&key).is_none_or(|t| t.below != tile.below) {
+@@ -529,9 +540,16 @@ impl Minimap {
+         {
+             return false;
+         }
++        if view.xaero
++            && self.composed.is_some_and(|c| c.xaero)
++            && self.last_xaero.is_some_and(|t| t.elapsed() < XAERO_EVERY)
++        {
++            return false;
++        }
+         self.changed = false;
+         self.composed = Some(view);
+-        let side = if view.round { SIZE / 2 } else { SIZE };
++        // the small square map shows at most a few hundred pixels: half the texels are plenty
++        let side = if view.round || view.xaero { SIZE / 2 } else { SIZE };
+         self.side = side;
+         self.image.resize(side * side * 4, 0);
+         if view.diorama {
+@@ -540,6 +558,7 @@ impl Minimap {
+             return true;
+         }
+         if view.xaero {
++            self.last_xaero = Some(Instant::now());
+             self.compose_xaero(view);
+             return true;
+         }
+@@ -613,6 +632,7 @@ impl Minimap {
+         for (state, patch) in items {
+             self.textures.insert(state, patch);
+         }
++        self.xaero_cache.clear();
+         self.changed = true;
+     }
+     /// Chunks whose biome colours are not known yet (at most `max`).
+@@ -623,6 +643,7 @@ impl Minimap {
+     /// Give chunks their biome colours.
+     pub fn set_tile_tints(&mut self, items: Vec<((i32, i32), TileTints)>) {
+         for (key, tints) in items {
++            self.xaero_cache.remove(&key);
+             self.tile_tints.insert(key, tints);
+         }
+         self.changed = true;
+@@ -635,6 +656,7 @@ impl Minimap {
+         self.textures.clear();
+         self.asked.clear();
+         self.wanted.clear();
++        self.xaero_cache.clear();
+         self.changed = true;
+     }
+     /// Where a point of the world is on the image, in texels from its centre (x right, y down): the
+@@ -647,7 +669,7 @@ impl Minimap {
+             let (a, b) = ((right / f64::from(cell)) as f32, (ahead / f64::from(cell)) as f32);
+             return ((a - b) * s, -(a + b) * s * 0.5 - (y - f32::from(self.ground_h)) * hs);
+         }
+-        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / (if view.round { SIZE / 2 } else { SIZE }) as f64;
++        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / (if view.round || view.xaero { SIZE / 2 } else { SIZE }) as f64;
+         ((right / bpp) as f32, (-ahead / bpp) as f32)
+     }
+     pub fn tile_count(&self) -> usize {
+@@ -666,6 +688,7 @@ const DIORAMA_BACK: [u8; 4] = [16, 14, 24, 215];
+ /// dragged, the small one always on the screen).
+ const DIORAMA_EVERY: Duration = Duration::from_millis(70);
+ const DIORAMA_EVERY_SMALL: Duration = Duration::from_millis(40);
++const XAERO_EVERY: Duration = Duration::from_millis(16);
+ 
+ /// `rgba` with its colour times `f`.
+ fn shaded(rgba: [u8; 4], f: f32) -> [u8; 4] {
+@@ -968,89 +991,63 @@ impl Minimap {
+         let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / side as f64;
+         let half = side as f64 / 2.0;
+         let light = view.light.clamp(0.25, 1.0);
+-        let mut missing: Vec<(u32, [i32; 3])> = Vec::new();
+         let center_h = {
+             let (x, z) = (view.x.floor() as i32, view.z.floor() as i32);
+             self.tiles.get(&(x >> 4, z >> 4)).map_or(64, |t| t.height[((z & 15) * 16 + (x & 15)) as usize])
+         };
+-        let tiles = &self.tiles;
+-        let textures = &self.textures;
+-        let tints_of = &self.tile_tints;
+-        let mut cache: Option<((i32, i32), &Tile)> = None;
++        // the depth shade and the light per height step from the player's, worked out once
++        let shade_at = |h: i16| (1.0 + f32::from(h - center_h) * 0.004).clamp(0.82, 1.08) * light;
++        let mut missing: Vec<(u32, [i32; 3])> = Vec::new();
++        // the tiles the turned square covers get their colours first (once each, kept after)
++        let corners = [(-half, -half), (half, -half), (-half, half), (half, half)].map(|(u, v)| (view.x + bpp * (u * r[0] - v * f[0]), view.z + bpp * (u * r[1] - v * f[1])));
++        let (x0, x1) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
++        let (z0, z1) = corners.iter().fold((f64::MAX, f64::MIN), |(a, b), c| (a.min(c.1), b.max(c.1)));
++        for kz in (z0.floor() as i32 >> 4)..=(z1.floor() as i32 >> 4) {
++            for kx in (x0.floor() as i32 >> 4)..=(x1.floor() as i32 >> 4) {
++                let key = (kx, kz);
++                if self.tiles.contains_key(&key) && !self.xaero_cache.contains_key(&key) {
++                    let baked = bake_xaero(&self.tiles, &self.textures, &self.tile_tints, key, &mut missing);
++                    self.xaero_cache.insert(key, baked);
++                }
++            }
++        }
++        let (tiles, cache, image) = (&self.tiles, &self.xaero_cache, &mut self.image);
++        let mut last: Option<((i32, i32), Option<(&[[u8; 3]; 256], &Tile)>)> = None;
+         for j in 0..side {
+             for i in 0..side {
+                 let o = (j * side + i) * 4;
+                 if i < 2 || j < 2 || i >= side - 2 || j >= side - 2 {
+-                    self.image[o..o + 4].copy_from_slice(&BORDER);
++                    image[o..o + 4].copy_from_slice(&BORDER);
+                     continue;
+                 }
+                 let (u, v) = (i as f64 + 0.5 - half, j as f64 + 0.5 - half);
+                 let wx = view.x + bpp * (u * r[0] - v * f[0]);
+                 let wz = view.z + bpp * (u * r[1] - v * f[1]);
+                 let (x, z) = (wx.floor() as i32, wz.floor() as i32);
+-                let Some((t, k)) = xaero_column(tiles, &mut cache, x, z) else {
+-                    self.image[o..o + 4].copy_from_slice(&UNKNOWN);
+-                    continue;
+-                };
+-                let color = t.color[k];
+-                if color & !WALL == 0 {
+-                    self.image[o..o + 4].copy_from_slice(&UNKNOWN);
+-                    continue;
+-                }
+-                let h = t.height[k];
+-                let tint = tints_of.get(&(x >> 4, z >> 4)).map_or([GRASS_DEFAULT, FOLIAGE_DEFAULT], |tt| tt[(((z & 15) >> 2) * 4 + ((x & 15) >> 2)) as usize]);
+-                // the block's colour: its texture where known, else the map item's
+-                let block = |state: u32, missing: &mut Vec<(u32, [i32; 3])>| -> Option<[u8; 3]> {
+-                    match textures.get(&state) {
+-                        Some(p) => Some(match face_tint(p.top_kind, &tint) {
+-                            Some(c) => [(u32::from(p.avg[0]) * u32::from(c[0]) / 255) as u8, (u32::from(p.avg[1]) * u32::from(c[1]) / 255) as u8, (u32::from(p.avg[2]) * u32::from(c[2]) / 255) as u8],
+-                            None => p.avg,
+-                        }),
+-                        None => {
+-                            missing.push((state, [x, i32::from(h), z]));
+-                            None
+-                        }
++                let key = (x >> 4, z >> 4);
++                let found = match last {
++                    Some((k, found)) if k == key => found,
++                    _ => {
++                        let found = tiles.get(&key).zip(cache.get(&key)).map(|(t, c)| (&**c, t));
++                        last = Some((key, found));
++                        found
+                     }
+                 };
+-                let mut rgb = if color == WATER {
+-                    // clear over shallows (the ground shows through), deep blue over depth
+-                    let d = f32::from(t.depth[k]).min(12.0);
+-                    let floor = (t.decor[k] > 0).then(|| t.ground_color[k]).unwrap_or(0);
+-                    let under = if floor != 0 { packed_rgba(floor & !WALL, 1) } else { [40, 60, 90, 255] };
+-                    let a = (0.45 + d * 0.05).min(0.95);
+-                    [0, 1, 2].map(|c| (f32::from(XAERO_WATER[c]) * a + f32::from(under[c]) * (1.0 - a)) as u8)
+-                } else {
+-                    let ground = if t.decor[k] > 0 {
+-                        // a flower shows its own colour; grass tufts and ferns show the ground under them
+-                        let plant = textures.get(&t.state[k]);
+-                        if plant.is_some_and(|p| p.top_kind == 0) { block(t.state[k], &mut missing) } else { None }
+-                    } else {
+-                        None
+-                    };
+-                    ground.or_else(|| block(t.state[k], &mut missing)).unwrap_or_else(|| {
+-                        let c = packed_rgba(color & !WALL, 2);
+-                        [c[0], c[1], c[2]]
+-                    })
++                let Some((colours, tile)) = found else {
++                    image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
+                 };
+-                if color != WATER {
+-                    // slopes: the land toward the north-west lit, away from it shaded (smooth, as Xaero's)
+-                    let mut near = |dx: i32, dz: i32| xaero_column(tiles, &mut cache, x + dx, z + dz).filter(|(t, k)| t.color[*k] & !WALL != 0).map_or(h, |(t, k)| t.height[k]);
+-                    let hn = near(0, -1);
+-                    let hw = near(-1, 0);
+-                    let slope = (f32::from(h) - (f32::from(hn) + f32::from(hw)) * 0.5).clamp(-4.0, 4.0);
+-                    let mut shade = 1.0 + slope * 0.07;
+-                    // depth: lower land a little darker than where the player stands
+-                    shade *= (1.0 + f32::from(h - center_h) * 0.004).clamp(0.82, 1.08);
+-                    rgb = rgb.map(|c| (f32::from(c) * shade).clamp(0.0, 255.0) as u8);
+-                }
+-                if color & WALL != 0 {
+-                    rgb = rgb.map(|c| (u32::from(c) * 3 / 5) as u8);
++                let k = ((z & 15) * 16 + (x & 15)) as usize;
++                if tile.color[k] & !WALL == 0 {
++                    image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
+                 }
+-                let lit = rgb.map(|c| (f32::from(c) * light) as u8);
+-                self.image[o..o + 4].copy_from_slice(&[lit[0], lit[1], lit[2], 255]);
++                let m = shade_at(tile.height[k]);
++                let c = colours[k];
++                image[o..o + 4].copy_from_slice(&[(f32::from(c[0]) * m).min(255.0) as u8, (f32::from(c[1]) * m).min(255.0) as u8, (f32::from(c[2]) * m).min(255.0) as u8, 255]);
+             }
+         }
+-        // the textures and tints still missing are asked for (the diorama's loader brings them)
++        // the textures still missing are asked for (the diorama's loader brings them)
+         for (state, at) in missing {
+             if self.asked.insert(state) {
+                 self.wanted.entry(state).or_insert(at);
+@@ -1059,6 +1056,80 @@ impl Minimap {
+     }
+ }
+ 
++/// One tile's colours on the Xaero-style map: the block's texture (biome-tinted), water by its
++/// depth, slopes against the north and west neighbours, cut walls darker. The depth shade and the
++/// light are left to the compose (they follow the player). Block states without a look yet are
++/// pushed to `missing` and drawn with their map colour meanwhile.
++fn bake_xaero(
++    tiles: &FxHashMap<(i32, i32), Tile>,
++    textures: &FxHashMap<u32, MapPatch>,
++    tints_of: &FxHashMap<(i32, i32), TileTints>,
++    key: (i32, i32),
++    missing: &mut Vec<(u32, [i32; 3])>,
++) -> Box<[[u8; 3]; 256]> {
++    let mut out = Box::new([[0u8; 3]; 256]);
++    let Some(t) = tiles.get(&key) else {
++        return out;
++    };
++    let tints = tints_of.get(&key);
++    let mut cache: Option<((i32, i32), &Tile)> = None;
++    for k in 0..256usize {
++        let color = t.color[k];
++        if color & !WALL == 0 {
++            continue;
++        }
++        let (lx, lz) = ((k % 16) as i32, (k / 16) as i32);
++        let (x, z) = (key.0 * 16 + lx, key.1 * 16 + lz);
++        let h = t.height[k];
++        let tint = tints.map_or([GRASS_DEFAULT, FOLIAGE_DEFAULT], |tt| tt[((lz >> 2) * 4 + (lx >> 2)) as usize]);
++        let mut block = |state: u32| -> Option<[u8; 3]> {
++            match textures.get(&state) {
++                Some(p) => Some(match face_tint(p.top_kind, &tint) {
++                    Some(c) => [(u32::from(p.avg[0]) * u32::from(c[0]) / 255) as u8, (u32::from(p.avg[1]) * u32::from(c[1]) / 255) as u8, (u32::from(p.avg[2]) * u32::from(c[2]) / 255) as u8],
++                    None => p.avg,
++                }),
++                None => {
++                    missing.push((state, [x, i32::from(h), z]));
++                    None
++                }
++            }
++        };
++        let mut rgb = if color == WATER {
++            // clear over shallows (the ground shows through), deep blue over depth
++            let d = f32::from(t.depth[k]).min(12.0);
++            let floor = (t.decor[k] > 0).then(|| t.ground_color[k]).unwrap_or(0);
++            let under = if floor != 0 { packed_rgba(floor & !WALL, 1) } else { [40, 60, 90, 255] };
++            let a = (0.45 + d * 0.05).min(0.95);
++            [0, 1, 2].map(|c| (f32::from(XAERO_WATER[c]) * a + f32::from(under[c]) * (1.0 - a)) as u8)
++        } else {
++            let ground = if t.decor[k] > 0 {
++                // a flower shows its own colour; grass tufts and ferns show the ground under them
++                let plant = textures.get(&t.state[k]);
++                if plant.is_some_and(|p| p.top_kind == 0) { block(t.state[k]) } else { None }
++            } else {
++                None
++            };
++            ground.or_else(|| block(t.state[k])).unwrap_or_else(|| {
++                let c = packed_rgba(color & !WALL, 2);
++                [c[0], c[1], c[2]]
++            })
++        };
++        if color != WATER {
++            // slopes: the land toward the north-west lit, away from it shaded (smooth, as Xaero's)
++            let mut near = |dx: i32, dz: i32| xaero_column(tiles, &mut cache, x + dx, z + dz).filter(|(t, k)| t.color[*k] & !WALL != 0).map_or(h, |(t, k)| t.height[k]);
++            let (hn, hw) = (near(0, -1), near(-1, 0));
++            let slope = (f32::from(h) - (f32::from(hn) + f32::from(hw)) * 0.5).clamp(-4.0, 4.0);
++            let shade = 1.0 + slope * 0.07;
++            rgb = rgb.map(|c| (f32::from(c) * shade).clamp(0.0, 255.0) as u8);
++        }
++        if color & WALL != 0 {
++            rgb = rgb.map(|c| (u32::from(c) * 3 / 5) as u8);
++        }
++        out[k] = rgb;
++    }
++    out
++}
++
+ /// Chunk offsets at Chebyshev distance `ring`.
+ fn ring_offsets(ring: i32) -> impl Iterator<Item = (i32, i32)> {
+     (-ring..=ring).flat_map(move |dz| {
