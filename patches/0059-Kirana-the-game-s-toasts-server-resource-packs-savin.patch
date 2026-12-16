@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:03:56 +0700
+Subject: [PATCH] Kirana: the game's toasts (server resource packs, saving,
+ chat warnings, recipes, advancements, the music) told by the dynamic island
+ instead of toasts in the corner
+
+---
+ .../src/game/interface/advancements/mod.rs    | 11 +++-
+ .../src/game/interface/kirana_island.rs       | 51 ++++++++++++++++++-
+ .../src/game/interface/music.rs               |  5 ++
+ .../src/game/world/server_packs.rs            | 11 ++++
+ 4 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/advancements/mod.rs b/crates/horizon-client/src/game/interface/advancements/mod.rs
+index 71669c5e..23e5f3f7 100644
+--- a/crates/horizon-client/src/game/interface/advancements/mod.rs
++++ b/crates/horizon-client/src/game/interface/advancements/mod.rs
+@@ -2897,6 +2897,11 @@ impl Game<'_> {
+     /// `RecipeToast`s: up to five stack in 32-pixel slots, the rest queue. `hidden` (F1)
+     /// keeps them timing out without drawing them.
+     pub(super) fn draw_toasts(&mut self, batch: &mut HudBatch, hidden: bool) {
++        // Kirana: the dynamic island told them as they came (add_advancement_toast)
++        if horizon_client::level_loading::kirana_mode() {
++            self.adv.toasts.clear();
++            return;
++        }
+         let multiplier = f64::from(self.settings.notification_display_time);
+         let mut sound_played = false;
+         let mut i = 0;
+@@ -2964,8 +2969,10 @@ impl Game<'_> {
+             mod_api::ToastKind::Advancement
+         };
+         if self.add_toast(kind, &mut toast.title, &mut toast.description) {
+-            if !toast.is_recipe() {
+-                let name = toast.description.as_ref().map(|d| d.plain()).unwrap_or_default();
++            let name = toast.description.as_ref().map(|d| d.plain()).unwrap_or_default();
++            if toast.is_recipe() {
++                self.kirana_island_recipe(toast.title.plain(), name);
++            } else {
+                 self.kirana_island_notice(toast.title.plain(), name);
+             }
+             self.adv.toasts.push_back(toast);
+diff --git a/crates/horizon-client/src/game/interface/kirana_island.rs b/crates/horizon-client/src/game/interface/kirana_island.rs
+index 9f70b14e..9380a038 100644
+--- a/crates/horizon-client/src/game/interface/kirana_island.rs
++++ b/crates/horizon-client/src/game/interface/kirana_island.rs
+@@ -38,6 +38,9 @@ mod glyph {
+     pub const MOON: [&str; 9] = ["...####..", "..###....", ".###.....", ".###.....", ".###.....", ".###.....", "..###....", "...####..", "........."];
+     pub const SUN: [&str; 9] = ["....#....", ".#.....#.", "...###...", "..#####..", "#.#####.#", "..#####..", "...###...", ".#.....#.", "....#...."];
+     pub const PORTAL: [&str; 9] = ["#########", "#.......#", "#.#.#.#.#", "#..#.#..#", "#.#.#.#.#", "#..#.#..#", "#.#.#.#.#", "#.......#", "#########"];
++    pub const BELL: [&str; 9] = ["....#....", "...###...", "..#####..", "..#####..", "..#####..", ".#######.", "#########", ".........", "...###..."];
++    pub const BOOK: [&str; 9] = [".........", "###...###", "#..#.#..#", "#..#.#..#", "#..#.#..#", "#..#.#..#", "#..#.#..#", "####.####", "....#...."];
++    pub const NOTE: [&str; 9] = ["....#####", "....#####", "....#...#", "....#...#", "....#...#", ".####.###", "#####.###", "#####....", ".###....."];
+ }
+ 
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+@@ -48,6 +51,10 @@ enum Kind {
+     Night,
+     Morning,
+     Dimension,
++    /// The game's own notices (a server's resource pack, saving, chat): vanilla's system toasts.
++    System,
++    Recipe,
++    Music,
+ }
+ 
+ impl Kind {
+@@ -59,6 +66,9 @@ impl Kind {
+             Kind::Night => &glyph::MOON,
+             Kind::Morning => &glyph::SUN,
+             Kind::Dimension => &glyph::PORTAL,
++            Kind::System => &glyph::BELL,
++            Kind::Recipe => &glyph::BOOK,
++            Kind::Music => &glyph::NOTE,
+         }
+     }
+     fn colour(self) -> u32 {
+@@ -69,6 +79,9 @@ impl Kind {
+             Kind::Night => 0x9a8cf0,
+             Kind::Morning => 0xf6b26b,
+             Kind::Dimension => 0xb784f5,
++            Kind::System => 0x8fc4e8,
++            Kind::Recipe => 0xd9a066,
++            Kind::Music => 0xe8708f,
+         }
+     }
+ }
+@@ -88,6 +101,11 @@ pub(super) struct Island {
+     looked: Option<Instant>,
+     /// What the last look saw: None before the first look in a world (nothing is told then).
+     seen: Option<Seen>,
++    /// Titles told lately: the same notice again within a few seconds (a download's progress, a
++    /// burst of recipes) is not told twice.
++    recent: Vec<(String, Instant)>,
++    /// The game's music the island last told.
++    music: Option<String>,
+ }
+ 
+ #[derive(Clone, PartialEq, Debug)]
+@@ -100,9 +118,19 @@ struct Seen {
+ 
+ impl Island {
+     fn push(&mut self, kind: Kind, title: impl Into<String>, sub: impl Into<String>) {
++        let (title, sub) = (title.into(), sub.into());
++        if title.trim().is_empty() {
++            return;
++        }
++        let now = Instant::now();
++        self.recent.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(8));
++        if self.recent.iter().any(|(t, _)| *t == title) {
++            return;
++        }
++        self.recent.push((title.clone(), now));
+         // a burst (many friends at once) keeps only a few
+-        if self.queue.len() < 4 {
+-            self.queue.push_back(Notice { kind, title: title.into(), sub: sub.into() });
++        if self.queue.len() < 6 {
++            self.queue.push_back(Notice { kind, title, sub });
+         }
+     }
+ 
+@@ -181,6 +209,25 @@ impl Game<'_> {
+         }
+     }
+ 
++    /// One of the game's own notices (vanilla's system toasts: a server's resource pack, saving,
++    /// chat), told by the island instead of a toast in the corner.
++    pub(super) fn kirana_island_system(&mut self, title: String, message: String) {
++        self.kirana_island.push(Kind::System, title, message);
++    }
++
++    /// A recipe unlocked (vanilla's recipe toast).
++    pub(super) fn kirana_island_recipe(&mut self, title: String, message: String) {
++        self.kirana_island.push(Kind::Recipe, title, message);
++    }
++
++    /// The game's music began a song (vanilla's now-playing toast).
++    pub(super) fn kirana_island_music(&mut self, song: String) {
++        if self.kirana_island.music.as_deref() != Some(song.as_str()) {
++            self.kirana_island.music = Some(song.clone());
++            self.kirana_island.push(Kind::Music, song, "Musik Minecraft");
++        }
++    }
++
+     /// Twice a second: what the island watches, compared with the last look.
+     fn kirana_island_watch(&mut self) {
+         let now = Instant::now();
+diff --git a/crates/horizon-client/src/game/interface/music.rs b/crates/horizon-client/src/game/interface/music.rs
+index 41a3f5c4..91638435 100644
+--- a/crates/horizon-client/src/game/interface/music.rs
++++ b/crates/horizon-client/src/game/interface/music.rs
+@@ -146,6 +146,11 @@ impl Game<'_> {
+         let Some(song) = song else {
+             return;
+         };
++        // Kirana: the dynamic island tells the song, the corner keeps no toast
++        if horizon_client::level_loading::kirana_mode() {
++            self.kirana_island_music(song.plain());
++            return;
++        }
+         if self.screen == super::Screen::Paused {
+             if self.pause_menu && self.final_music_volume() > 0.0 {
+                 self.music_notes.tick();
+diff --git a/crates/horizon-client/src/game/world/server_packs.rs b/crates/horizon-client/src/game/world/server_packs.rs
+index 0e855c10..63f2ba45 100644
+--- a/crates/horizon-client/src/game/world/server_packs.rs
++++ b/crates/horizon-client/src/game/world/server_packs.rs
+@@ -693,6 +693,9 @@ impl Game<'_> {
+         self.add_chunk_io_toasts();
+         self.add_insecure_chat_toast();
+         let mut used = self.toast_slots_used();
++        // Kirana: the dynamic island tells these instead of toasts in the corner
++        let kirana = horizon_client::level_loading::kirana_mode();
++        let mut told: Vec<(String, String)> = Vec::new();
+         let packs = &mut self.server_packs;
+         for slot_toast in packs
+             .notifiers
+@@ -705,6 +708,11 @@ impl Game<'_> {
+             let Some(toast) = slot_toast else {
+                 continue;
+             };
++            if kirana {
++                told.push((toast.title.plain(), toast.message.as_ref().map(|m| m.plain()).unwrap_or_default()));
++                *slot_toast = None;
++                continue;
++            }
+             if toast.slot.is_none() {
+                 let Some(slot) = (0..Self::TOAST_SLOTS).find(|s| used & (1 << s) == 0) else {
+                     continue;
+@@ -726,6 +734,9 @@ impl Game<'_> {
+                 toast.draw(&self.gui.atlas, batch, 32.0 * slot as f32);
+             }
+         }
++        for (title, message) in told {
++            self.kirana_island_system(title, message);
++        }
+         self.draw_split_hud(batch, hidden);
+     }
+     /// A left click on the prompt: its answer when it hit a button.
