@@ -1,0 +1,521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:59:08 +0700
+Subject: [PATCH] Kirana 3D GUI: third person over the shoulder while a screen
+ floats, the panel beside the player turned toward the camera, the pointer
+ carried back onto the flat layout; big quads cut small before the perspective
+
+---
+ crates/horizon-client-render/src/hud.rs       |  81 +++++
+ crates/horizon-client/src/game.rs             |   1 +
+ .../src/game/interface/kirana_spatial.rs      | 291 ++++++++++++------
+ .../src/game/interface/perspective.rs         |  27 +-
+ .../src/game/runtime/station_control.rs       |   2 +-
+ 5 files changed, 310 insertions(+), 92 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
+index b9dab488..dc9fdb46 100644
+--- a/crates/horizon-client-render/src/hud.rs
++++ b/crates/horizon-client-render/src/hud.rs
+@@ -3036,6 +3036,87 @@ impl HudBatch {
+             }
+         }
+     }
++    /// Cuts the quads drawn since `start` that are larger than `cell` GUI pixels into a grid of
++    /// smaller ones (positions, texture coordinates and colours interpolated), so a perspective
++    /// projection afterwards (`project_since`) bends them as a plane: a big quad's two triangles
++    /// would show a seam along the diagonal. Run ranges after `start` follow the new indices.
++    pub fn subdivide_since(&mut self, start: usize, cell: f32) {
++        let old = std::mem::take(&mut self.vertices);
++        let mut out = Vec::with_capacity(old.len() + 1024);
++        out.extend_from_slice(&old[..start]);
++        // the new index of every old index from `start` (and of the end)
++        let mut moved = vec![0u32; old.len() - start + 1];
++        let same = |a: &HudVertex, b: &HudVertex| a.pos == b.pos && a.uv == b.uv;
++        let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
++        let mix = |a: u32, b: u32, t: f32| {
++            let ch = |x: u32, k: u32| ((x >> k) & 0xff) as f32;
++            [0u32, 8, 16, 24].iter().fold(0u32, |acc, &k| acc | (((ch(a, k) + (ch(b, k) - ch(a, k)) * t).round() as u32) << k))
++        };
++        let mut i = start;
++        while i < old.len() {
++            moved[i - start] = out.len() as u32;
++            let quad = i + 6 <= old.len() && same(&old[i], &old[i + 3]) && same(&old[i + 2], &old[i + 4]);
++            if !quad {
++                // a lone triangle (an item model's): kept as it is
++                let n = 3.min(old.len() - i);
++                out.extend_from_slice(&old[i..i + n]);
++                for k in 1..n {
++                    moved[i + k - start] = moved[i - start] + k as u32;
++                }
++                i += n;
++                continue;
++            }
++            let c = [old[i], old[i + 1], old[i + 2], old[i + 5]];
++            let (lo, hi) = c.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), v| {
++                ([lo[0].min(v.pos[0]), lo[1].min(v.pos[1])], [hi[0].max(v.pos[0]), hi[1].max(v.pos[1])])
++            });
++            let (nx, ny) = (((hi[0] - lo[0]) / cell).ceil().max(1.0) as usize, ((hi[1] - lo[1]) / cell).ceil().max(1.0) as usize);
++            if nx * ny <= 1 || nx * ny > 4096 {
++                out.extend_from_slice(&old[i..i + 6]);
++                for k in 1..6 {
++                    moved[i + k - start] = moved[i - start] + k as u32;
++                }
++                i += 6;
++                continue;
++            }
++            // a point of the quad at (s, t): c0 to c1 is s, c0 to c3 is t
++            let at = |s: f32, t: f32| {
++                let (a, b) = (&c[0], &c[1]);
++                let (d, e) = (&c[3], &c[2]);
++                let mut v = *a;
++                v.pos = lerp(lerp(a.pos, b.pos, s), lerp(d.pos, e.pos, s), t);
++                v.uv = lerp(lerp(a.uv, b.uv, s), lerp(d.uv, e.uv, s), t);
++                v.glint_uv = lerp(lerp(a.glint_uv, b.glint_uv, s), lerp(d.glint_uv, e.glint_uv, s), t);
++                v.color = mix(mix(a.color, b.color, s), mix(d.color, e.color, s), t);
++                v
++            };
++            // which corner runs along x decides the grid's counts
++            let along_x = (c[1].pos[0] - c[0].pos[0]).abs() >= (c[1].pos[1] - c[0].pos[1]).abs();
++            let (ns, nt) = if along_x { (nx, ny) } else { (ny, nx) };
++            for tj in 0..nt {
++                for si in 0..ns {
++                    let (s0, s1) = (si as f32 / ns as f32, (si + 1) as f32 / ns as f32);
++                    let (t0, t1) = (tj as f32 / nt as f32, (tj + 1) as f32 / nt as f32);
++                    let (p0, p1, p2, p3) = (at(s0, t0), at(s1, t0), at(s1, t1), at(s0, t1));
++                    out.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
++                }
++            }
++            for k in 1..6 {
++                moved[i + k - start] = out.len() as u32;
++            }
++            i += 6;
++        }
++        moved[old.len() - start] = out.len() as u32;
++        let start32 = start as u32;
++        for (range, _) in &mut self.blends {
++            if range.end <= start32 {
++                continue;
++            }
++            let remap = |x: u32| if x < start32 { x } else { moved[(x - start32) as usize] };
++            *range = remap(range.start)..remap(range.end);
++        }
++        self.vertices = out;
++    }
+     /// Moves every vertex drawn since `start` through `map` (Kirana's 3D GUI: a perspective
+     /// projection of a tilted plane). The clips of the runs drawn since become the boxes their
+     /// mapped corners span (a tilted clip has no rectangle).
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 763beece..12e8f1c6 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -10168,6 +10168,7 @@ impl Game<'_> {
+                         let b = Self::gui_metrics(dim, self.settings.gui_scale_inputs());
+                         let previous = self.cursor;
+                         self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
++                        self.kirana_spatial_cursor();
+                         self.kirana_map_drag(previous);
+                         let editor_active = self.active_editor_overlay().is_some();
+                         if !editor_active && self.studio_mouse_dragged(b.width) {
+diff --git a/crates/horizon-client/src/game/interface/kirana_spatial.rs b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+index b8efe69b..6a160920 100644
+--- a/crates/horizon-client/src/game/interface/kirana_spatial.rs
++++ b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+@@ -1,116 +1,223 @@
+-//! Kirana's 3D GUI (as the Spatial GUI mod): the inventory and every container screen float as a
+-//! plane in perspective, tilting gently toward the cursor, and swing in as they open.
++//! Kirana's 3D GUI (as the Spatial GUI mod): when the inventory or a container opens, the camera
++//! swings out to third person over the player's shoulder and the screen floats beside the player
++//! as a panel turned toward the camera, in perspective, leaning a little toward the cursor. It all
++//! swings back when the screen closes.
+ //!
+-//! The plane turns about the point under the cursor, so that point stays where it is drawn: the
+-//! slot the player points at, clicks and the item on the cursor keep their places without the
+-//! screens' own hit testing knowing anything. The darkening over the whole screen stays flat.
+-//! `kirana.txt` `gui3d:false` turns it off.
++//! The screens keep laying out and hit testing flat: their quads are carried onto the panel
++//! afterwards (`HudBatch::project_since`), and the pointer is carried back from the panel to the
++//! flat layout (`kirana_spatial_cursor`), so slots, clicks, the item on the cursor and tooltips
++//! all line up with what is seen. `kirana.txt` `gui3d:false` turns it off.
+ 
+ use super::Game;
+ use horizon_client::hud::HudBatch;
++use mod_api::CameraType;
+ use std::time::Instant;
+ 
+-/// The most the plane turns at the panel's edge, in degrees (sideways, up and down).
+-const YAW: f32 = 13.0;
+-const PITCH: f32 = 9.0;
+-/// The swing a screen opens with, and how long it takes (seconds).
+-const OPEN_YAW: f32 = 24.0;
+-const OPEN_SECONDS: f32 = 0.32;
++/// Where the panel floats (its centre, as a fraction of the screen), its size, and how far it is
++/// turned toward the camera (degrees about the vertical).
++const PLACE: [f32; 2] = [0.65, 0.5];
++const SIZE: f32 = 1.05;
++const TURN: f32 = 22.0;
++/// The lean toward the cursor at the panel's edge (degrees).
++const LEAN: f32 = 6.0;
++/// The camera over the shoulder: the share of the third-person distance it stands back, and how
++/// far it steps aside (blocks; to the player's right, so the player stands left of the panel).
++const BACK: f32 = 0.8;
++const ASIDE: f64 = 1.15;
++/// How fast the swing goes (per second, an exponential approach).
++const RATE: f32 = 9.0;
++
++/// The panel's pose: the flat layout's centre, where it goes, its scale and its turn (radians).
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Pose {
++    centre: [f32; 2],
++    place: [f32; 2],
++    scale: f32,
++    yaw: f32,
++    focal: f32,
++}
++
++impl Pose {
++    /// A point of the flat layout to where it is drawn.
++    fn forward(&self, p: [f32; 2]) -> [f32; 2] {
++        let (u, v) = (p[0] - self.centre[0], p[1] - self.centre[1]);
++        let (x, z) = (u * self.yaw.cos(), u * self.yaw.sin());
++        let k = self.focal / (self.focal + z).max(self.focal * 0.2);
++        [self.place[0] + self.scale * x * k, self.place[1] + self.scale * v * k]
++    }
++    /// A point on the screen back to the flat layout (the inverse of `forward`).
++    fn back(&self, s: [f32; 2]) -> [f32; 2] {
++        let (a, b) = ((s[0] - self.place[0]) / self.scale, (s[1] - self.place[1]) / self.scale);
++        let (c, n, f) = (self.yaw.cos(), self.yaw.sin(), self.focal);
++        let d = f * c - a * n;
++        let u = if d.abs() < 1e-3 { 0.0 } else { a * f / d };
++        let v = b * (f + u * n) / f;
++        [self.centre[0] + u, self.centre[1] + v]
++    }
++}
+ 
+ #[derive(Default)]
+ pub(super) struct Spatial {
+-    /// The tilt drawn (yaw, pitch in degrees), easing toward the cursor's.
+-    tilt: [f32; 2],
++    /// How far into the swing (0 flat and first person, 1 out over the shoulder), and when it moved.
++    pub(super) out: f32,
+     at: Option<Instant>,
+-    /// When the screen opened (its swing), None while no screen is drawn.
+-    opened: Option<Instant>,
+-    /// The last frame a screen was drawn: a gap means it closed.
+-    drawn: Option<Instant>,
++    /// The camera before the swing, put back when it ends.
++    saved_camera: Option<CameraType>,
++    /// The lean drawn (degrees), easing toward the cursor's.
++    lean: f32,
++    /// The pointer where the window has it, while the screens see it carried onto the panel.
++    raw: Option<(f32, f32)>,
++    /// The pose the last frame drew with.
++    pose: Option<Pose>,
+ }
+ 
+-/// Where `p` lands when the plane turns by `yaw` and `pitch` (radians) about `pivot` and is seen
+-/// in perspective from `focal` GUI pixels away.
+-fn project(p: [f32; 2], pivot: [f32; 2], yaw: f32, pitch: f32, focal: f32) -> [f32; 2] {
+-    let (dx, dy) = (p[0] - pivot[0], p[1] - pivot[1]);
+-    // the side away from the cursor goes back, the cursor's side comes forward
+-    let x = dx * yaw.cos();
+-    let y = dy * pitch.cos();
+-    let z = -dx * yaw.sin() - dy * pitch.sin();
+-    let k = focal / (focal + z).max(focal * 0.2);
+-    [pivot[0] + x * k, pivot[1] + y * k]
++fn smooth(t: f32) -> f32 {
++    let t = t.clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
+ }
+ 
+ impl Game<'_> {
+-    /// Called after a container screen drew its quads (from vertex `from`): lays them on the plane.
+-    pub(super) fn kirana_spatial(&mut self, batch: &mut HudBatch, from: usize) {
+-        if !horizon_client::level_loading::kirana_mode() || !super::kirana_hud::feature_on("gui3d") {
+-            return;
+-        }
++    /// A screen that floats: the inventory or a container, in Kirana mode with `gui3d` on.
++    pub(super) fn kirana_spatial_wanted(&self) -> bool {
++        horizon_client::level_loading::kirana_mode()
++            && matches!(self.screen, super::Screen::Inventory | super::Screen::Creative)
++            && self.player.is_some()
++            && super::kirana_hud::feature_on("gui3d")
++    }
++
++    /// Each frame before the camera is placed: moves the swing on, switches to third person while
++    /// it is out and back after. Returns the share of the camera distance to use and how far to
++    /// step aside.
++    pub(super) fn kirana_spatial_camera(&mut self) -> (f32, f64) {
++        let wanted = self.kirana_spatial_wanted();
+         let now = Instant::now();
+         let s = &mut self.kirana_spatial;
+-        // a screen not drawn last frame (or a while ago) opens again: it swings in
+-        if s.drawn.is_none_or(|t| now.duration_since(t).as_secs_f32() > 0.2) {
+-            s.opened = Some(now);
+-            s.tilt = [0.0, 0.0];
+-            s.at = None;
++        let dt = s.at.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.1);
++        s.at = Some(now);
++        let target = if wanted { 1.0 } else { 0.0 };
++        s.out += (target - s.out) * (1.0 - (-dt * RATE).exp());
++        if !wanted && s.out < 0.01 {
++            s.out = 0.0;
++        }
++        if wanted && s.saved_camera.is_none() {
++            s.saved_camera = Some(self.camera_type);
++            if self.camera_type != CameraType::ThirdPersonBack {
++                self.apply_camera_type(CameraType::ThirdPersonBack);
++            }
++        }
++        let s = &mut self.kirana_spatial;
++        if !wanted && s.out == 0.0 {
++            if let Some(before) = s.saved_camera.take()
++                && self.camera_type != before
++            {
++                self.apply_camera_type(before);
++            }
++            let s = &mut self.kirana_spatial;
++            if let Some(raw) = s.raw.take() {
++                self.cursor = raw;
++            }
++            self.kirana_spatial.pose = None;
++            return (1.0, 0.0);
++        }
++        let Some(before) = s.saved_camera else {
++            return (1.0, 0.0);
++        };
++        let e = smooth(s.out);
++        // from the eye (first person) or the usual distance (already behind), out to the shoulder
++        let from = if before == CameraType::ThirdPersonBack { 1.0 } else { 0.02 };
++        (from + (BACK - from) * e, ASIDE * f64::from(e))
++    }
++
++    /// The window moved the pointer (to `self.cursor`): while a screen floats, the screens see it
++    /// carried back from the panel onto their flat layout.
++    pub(super) fn kirana_spatial_cursor(&mut self) {
++        let Some(pose) = self.kirana_spatial.pose else {
++            return;
++        };
++        let raw = self.cursor;
++        self.kirana_spatial.raw = Some(raw);
++        let p = pose.back([raw.0, raw.1]);
++        self.cursor = (p[0], p[1]);
++    }
++
++    /// A click from the control socket at a screen point: where it lands on the flat layout.
++    pub(super) fn kirana_spatial_point(&self, x: f32, y: f32) -> (f32, f32) {
++        match self.kirana_spatial.pose {
++            Some(pose) => {
++                let p = pose.back([x, y]);
++                (p[0], p[1])
++            }
++            None => (x, y),
++        }
++    }
++
++    /// Called after a floating screen drew its quads (from vertex `from`): lays them on the panel.
++    pub(super) fn kirana_spatial(&mut self, batch: &mut HudBatch, from: usize) {
++        if !self.kirana_spatial_wanted() && self.kirana_spatial.out == 0.0 {
++            return;
+         }
+-        s.drawn = Some(now);
+         let (w, h) = (batch.width, batch.height);
+-        // the panel: what was drawn, without the darkening over the whole screen
+-        let mut lo = [f32::MAX; 2];
+-        let mut hi = [f32::MIN; 2];
+-        let verts = &batch.vertices[from..];
+-        for quad in verts.chunks(6) {
++        let quad_box = |quad: &[horizon_client::hud::HudVertex]| {
+             let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+             for v in quad {
+                 a = [a[0].min(v.pos[0]), a[1].min(v.pos[1])];
+                 b = [b[0].max(v.pos[0]), b[1].max(v.pos[1])];
+             }
+-            if b[0] - a[0] >= w * 0.9 && b[1] - a[1] >= h * 0.9 {
++            (a, b)
++        };
++        let full = |(a, b): ([f32; 2], [f32; 2])| b[0] - a[0] >= w * 0.9 && b[1] - a[1] >= h * 0.9;
++        // the panel: what was drawn, without the darkening over the whole screen
++        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
++        for quad in batch.vertices[from..].chunks(6) {
++            let bx = quad_box(quad);
++            if full(bx) {
+                 continue;
+             }
+-            lo = [lo[0].min(a[0]), lo[1].min(a[1])];
+-            hi = [hi[0].max(b[0]), hi[1].max(b[1])];
++            lo = [lo[0].min(bx.0[0]), lo[1].min(bx.0[1])];
++            hi = [hi[0].max(bx.1[0]), hi[1].max(bx.1[1])];
+         }
+         if lo[0] >= hi[0] || lo[1] >= hi[1] {
+             return;
+         }
+-        let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+-        let half = [((hi[0] - lo[0]) / 2.0).max(1.0), ((hi[1] - lo[1]) / 2.0).max(1.0)];
+-        let cursor = [self.cursor.0, self.cursor.1];
+-        let target = [
+-            ((cursor[0] - centre[0]) / half[0]).clamp(-1.0, 1.0) * YAW,
+-            ((cursor[1] - centre[1]) / half[1]).clamp(-1.0, 1.0) * PITCH,
+-        ];
+-        let dt = s.at.map_or(1.0, |t| now.duration_since(t).as_secs_f32()).min(0.1);
+-        s.at = Some(now);
+-        let ease = if dt >= 0.1 { 1.0 } else { 1.0 - (-dt * 7.0).exp() };
+-        s.tilt = [s.tilt[0] + (target[0] - s.tilt[0]) * ease, s.tilt[1] + (target[1] - s.tilt[1]) * ease];
+-        // the swing in: from turned away to the tilt, easing out
+-        let open = s.opened.map_or(1.0, |t| (now.duration_since(t).as_secs_f32() / OPEN_SECONDS).min(1.0));
+-        let swing = (1.0 - open).powi(3) * OPEN_YAW;
+-        let (yaw, pitch) = ((s.tilt[0] + swing).to_radians(), s.tilt[1].to_radians());
+-        let focal = h * 1.8;
+-        // the darkening stays flat: only quads smaller than the screen go on the plane
++        let e = smooth(self.kirana_spatial.out);
++        // the darkening fades as the world comes into view beside the panel
+         let mut start = from;
+         let end = batch.vertices.len();
+-        while start < end {
+-            let stop = (start + 6).min(end);
+-            let quad = &batch.vertices[start..stop];
+-            let full = {
+-                let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+-                for v in quad {
+-                    a = [a[0].min(v.pos[0]), a[1].min(v.pos[1])];
+-                    b = [b[0].max(v.pos[0]), b[1].max(v.pos[1])];
+-                }
+-                b[0] - a[0] >= w * 0.9 && b[1] - a[1] >= h * 0.9
+-            };
+-            if !full {
+-                break;
++        while start + 6 <= end && full(quad_box(&batch.vertices[start..start + 6])) {
++            for v in &mut batch.vertices[start..start + 6] {
++                let a = ((v.color >> 24) as f32 * (1.0 - 0.8 * e)) as u32;
++                v.color = (v.color & 0x00ff_ffff) | (a << 24);
+             }
+-            start = stop;
++            start += 6;
++        }
++        let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
++        let half = ((hi[0] - lo[0]) / 2.0).max(1.0);
++        let place = [centre[0] + (PLACE[0] * w - centre[0]) * e, centre[1] + (PLACE[1] * h - centre[1]) * e];
++        // the lean follows the pointer as the window has it
++        let raw = self.kirana_spatial.raw.unwrap_or(self.cursor);
++        let lean_target = ((raw.0 - place[0]) / (half * SIZE)).clamp(-1.0, 1.0) * LEAN;
++        let s = &mut self.kirana_spatial;
++        s.lean += (lean_target - s.lean) * 0.15;
++        let pose = Pose {
++            centre,
++            place,
++            scale: 1.0 + (SIZE - 1.0) * e,
++            yaw: ((TURN + s.lean) * e).to_radians(),
++            focal: h * 1.7,
++        };
++        s.pose = Some(pose);
++        // big quads cut small first, so the panel bends as one plane
++        batch.subdivide_since(start, 12.0);
++        batch.project_since(start, |p| pose.forward(p));
++        // the pointer for the next frame, with this pose
++        if let Some(raw) = s.raw {
++            let p = pose.back([raw.0, raw.1]);
++            self.cursor = (p[0], p[1]);
++        } else {
++            self.kirana_spatial.raw = Some(self.cursor);
++            let p = pose.back([self.cursor.0, self.cursor.1]);
++            self.cursor = (p[0], p[1]);
+         }
+-        batch.project_since(start, |p| project(p, cursor, yaw, pitch, focal));
+     }
+ }
+ 
+@@ -118,20 +225,24 @@ impl Game<'_> {
+ mod tests {
+     use super::*;
+ 
++    fn pose() -> Pose {
++        Pose { centre: [200.0, 120.0], place: [300.0, 140.0], scale: 0.9, yaw: 0.4, focal: 600.0 }
++    }
++
+     #[test]
+-    fn the_point_under_the_cursor_stays() {
+-        let pivot = [120.0, 80.0];
+-        let q = project(pivot, pivot, 0.2, -0.1, 400.0);
+-        assert!((q[0] - pivot[0]).abs() < 1e-4 && (q[1] - pivot[1]).abs() < 1e-4);
++    fn a_point_comes_back_where_it_was() {
++        let p = pose();
++        for q in [[120.0, 40.0], [280.0, 200.0], [200.0, 120.0], [150.0, 190.0]] {
++            let r = p.back(p.forward(q));
++            assert!((r[0] - q[0]).abs() < 1e-2 && (r[1] - q[1]).abs() < 1e-2, "{q:?} -> {r:?}");
++        }
+     }
+ 
+     #[test]
+-    fn the_side_away_from_the_cursor_goes_back() {
+-        // cursor on the right, turned toward it: the left edge comes nearer the cursor (smaller)
+-        let pivot = [200.0, 100.0];
+-        let left = project([0.0, 100.0], pivot, 0.2, 0.0, 400.0);
+-        assert!(left[0] > 0.0);
+-        let flat = project([0.0, 100.0], pivot, 0.0, 0.0, 400.0);
+-        assert!((flat[0] - 0.0).abs() < 1e-4);
++    fn the_far_side_is_smaller() {
++        // turned about the vertical: the right half goes back, so it is drawn narrower than the left
++        let p = pose();
++        let (l, c, r) = (p.forward([120.0, 120.0]), p.forward([200.0, 120.0]), p.forward([280.0, 120.0]));
++        assert!(r[0] - c[0] < c[0] - l[0]);
+     }
+ }
+diff --git a/crates/horizon-client/src/game/interface/perspective.rs b/crates/horizon-client/src/game/interface/perspective.rs
+index 8240be45..efc4ed15 100644
+--- a/crates/horizon-client/src/game/interface/perspective.rs
++++ b/crates/horizon-client/src/game/interface/perspective.rs
+@@ -369,8 +369,10 @@ impl Game<'_> {
+                 )
+             }
+         };
++        // Kirana's 3D GUI: out over the shoulder while a screen floats (kirana_spatial)
++        let (spatial_pull, aside) = self.kirana_spatial_camera();
+         let mut view = self.view;
+-        let pull = self.hooks_camera_distance(partial);
++        let pull = self.hooks_camera_distance(partial) * spatial_pull;
+         let kind = self.camera_type;
+ 
+         let context = CollisionContext::for_entity(
+@@ -417,6 +419,29 @@ impl Game<'_> {
+                 (!hit.miss).then_some([hit.hit.location.x, hit.hit.location.y, hit.hit.location.z])
+             },
+         );
++        if aside > 0.0 {
++            // a step to the player's right, stopped short of what is in the way
++            let yaw = f64::from(view.y_rot).to_radians();
++            let from = view.position;
++            let to = [from[0] - yaw.cos() * aside, from[1] + 0.2 * aside, from[2] - yaw.sin() * aside];
++            let hit = clip_world(
++                &mut rays,
++                Vec3::new(from[0], from[1], from[2]),
++                Vec3::new(to[0], to[1], to[2]),
++                RayBlockMode::Visual,
++                RayFluidMode::None,
++                4096,
++            )
++            .ok()
++            .filter(|h| !h.miss);
++            view.position = match hit {
++                Some(h) => {
++                    let at = [h.hit.location.x, h.hit.location.y, h.hit.location.z];
++                    [from[0] + (at[0] - from[0]) * 0.7, from[1] + (at[1] - from[1]) * 0.7, from[2] + (at[2] - from[2]) * 0.7]
++                }
++                None => to,
++            };
++        }
+         let mut detached = None;
+         self.native_camera_detached(&mut detached);
+         if let Some(detached) = detached {
+diff --git a/crates/horizon-client/src/game/runtime/station_control.rs b/crates/horizon-client/src/game/runtime/station_control.rs
+index 485eb129..13d1909c 100644
+--- a/crates/horizon-client/src/game/runtime/station_control.rs
++++ b/crates/horizon-client/src/game/runtime/station_control.rs
+@@ -46,7 +46,7 @@ impl Game<'_> {
+     fn click_at(&mut self, x: f32, y: f32, right: bool, shift: bool) {
+         use winit::keyboard::KeyCode;
+         let saved = self.cursor;
+-        self.cursor = (x, y);
++        self.cursor = self.kirana_spatial_point(x, y);
+         let held = shift.then(|| {
+             horizon_client_input::modifiers::hold(
+                 &mut self.modifiers,
