@@ -1,0 +1,1572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:41:17 +0700
+Subject: [PATCH] Kirana Diorama minimap: Rust translation of Diorama's surface
+ tile baker (oblique camera, sun and shadows, sky occlusion, corner shade,
+ clear water, outlines), baked on a thread of its own; the default map (N for
+ the Xaero-style one); MIT notice
+
+---
+ THIRD_PARTY_NOTICES.md                        |   27 +
+ .../horizon-client-render/src/diorama_bake.rs | 1069 +++++++++++++++++
+ crates/horizon-client-render/src/lib.rs       |    1 +
+ crates/horizon-client-render/src/minimap.rs   |  229 +++-
+ .../src/game/interface/extras.rs              |   85 +-
+ .../src/game/interface/kirana_hud.rs          |    2 +-
+ .../src/game/modding/native_block_sprites.rs  |   11 +-
+ 7 files changed, 1419 insertions(+), 5 deletions(-)
+ create mode 100644 crates/horizon-client-render/src/diorama_bake.rs
+
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 3148e46e..c5c56947 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -481,3 +481,30 @@ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPO
+ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+ OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++## Diorama (Kirana's Diorama minimap)
++
++`crates/horizon-client-render/src/diorama_bake.rs` translates the surface tile baker of Diorama by
++Dara Adedeji (https://github.com/SunkenInTime/minecraft-orthogonal-map).
++
++MIT License
++
++Copyright (c) 2026 Dara Adedeji
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/crates/horizon-client-render/src/diorama_bake.rs b/crates/horizon-client-render/src/diorama_bake.rs
+new file mode 100644
+index 00000000..4750af03
+--- /dev/null
++++ b/crates/horizon-client-render/src/diorama_bake.rs
+@@ -0,0 +1,1069 @@
++//! The Diorama map: a Rust translation of the surface tile baker of Diorama by Dara Adedeji
++//! (https://github.com/SunkenInTime/minecraft-orthogonal-map, MIT License; the notice is in
++//! THIRD_PARTY_NOTICES.md). Translated from `Projection`, `MapStyle`, `bake/Lighting`,
++//! `bake/Looks` (`classify`, `shapeIndex`, `work`, `flatColours`), `bake/BlockLooks`
++//! (the see-through rule), `bake/VoxelReader` (`state`, `solid`) and `bake/TileBaker`
++//! (`bakePixels`, `trace`, `albedo`, `shade`, `mixWater`, `skyAt`, `blocked`, `meetsShape`,
++//! `enterShape`, the corner occlusion and `abgr`), for the sky view of a dimension without a roof.
++//!
++//! Every texture pixel fires rays along an oblique camera that looks north and down at the style's
++//! pitch; a ray walks the blocks in its column until it meets something solid, which is lit by the
++//! sun (a second ray toward it for shadows), the sky it sees, the shade where blocks meet, and
++//! partial colour from plants, glass and water on the way down. Pixels next to a much nearer
++//! surface get an outline. Caves, the Nether's lifted roof, overlays, saved tiles and the GPU baker
++//! are left out.
++//!
++//! Map space is measured in blocks: `u = x` (east is right), `v = z * sin - y * cos` (south is
++//! down, higher blocks move up the screen). A tile is `TILE_UNITS` map units square.
++
++use crate::{
++    blocks::{BlockFacts, Fluid, MAP_COLORS},
++    chunk::{Chunk, Section, index},
++    fast_hash::FxHashMap,
++    minimap::{MapPatch, TileTints},
++};
++use std::sync::Arc;
++
++/// Map units per tile edge (`Projection.TILE_UNITS`).
++pub const TILE_UNITS: i32 = 128;
++/// Texture pixels per map unit: Diorama's is 4; the minimap shows a tile at a fraction of that.
++pub const PIXELS_PER_UNIT: i32 = 2;
++pub const TILE_PIXELS: usize = (TILE_UNITS * PIXELS_PER_UNIT) as usize;
++
++/// How the map looks (`MapStyle`): the default style, Diorama's `DEFAULT`.
++#[derive(Clone, Copy, Debug)]
++pub struct Style {
++    pub pitch_degrees: f64,
++    pub saturation: f32,
++    pub exposure: f32,
++    pub sun_tint: [f32; 3],
++    pub shadow_tint: [f32; 3],
++    pub outline: f32,
++    pub block_variation: f32,
++    pub clear_water: bool,
++    pub sky_occlusion: f32,
++    pub sun_elevation: f64,
++    pub ambient: f32,
++    pub sun_strength: f32,
++    pub height_shade: f32,
++    pub corner_occlusion: f32,
++}
++
++/// `MapStyle.DEFAULT`: `FLAT` (BASELINE with outlines) made to read in depth.
++pub const DEFAULT: Style = Style {
++    pitch_degrees: 50.0,
++    saturation: 1.35,
++    exposure: 1.16,
++    sun_tint: [1.14, 1.0, 0.8],
++    shadow_tint: [0.74, 0.86, 1.18],
++    outline: 0.38,
++    block_variation: 0.0,
++    clear_water: true,
++    sky_occlusion: 0.85,
++    sun_elevation: 38.0,
++    ambient: 0.34,
++    sun_strength: 0.62,
++    height_shade: 0.22,
++    corner_occlusion: 1.5,
++};
++
++impl Style {
++    pub fn sin(&self) -> f64 {
++        self.pitch_degrees.to_radians().sin()
++    }
++    pub fn cos(&self) -> f64 {
++        self.pitch_degrees.to_radians().cos()
++    }
++    /// The map row of a place in the world (`Projection.v`).
++    pub fn v(&self, y: f64, z: f64) -> f64 {
++        z * self.sin() - y * self.cos()
++    }
++}
++
++// Block kinds (`Looks`).
++pub const AIR: u8 = 0;
++pub const SOLID: u8 = 1;
++pub const WATER: u8 = 2;
++pub const LAVA: u8 = 3;
++pub const GLASS: u8 = 4;
++pub const PLANT: u8 = 5;
++// Tint kinds.
++const TINT_NONE: u8 = 0;
++const TINT_GRASS: u8 = 1;
++const TINT_FOLIAGE: u8 = 2;
++
++/// What each block state looks like on the map (`Looks`): its kind, colours, tint, glow and shape.
++#[derive(Clone, Default)]
++pub struct Looks {
++    pub kind: Vec<u8>,
++    tint: Vec<u8>,
++    emission: Vec<u8>,
++    top: Vec<u32>,
++    top_tinted: Vec<u32>,
++    top_tint_weight: Vec<f32>,
++    side: Vec<u32>,
++    side_tinted: Vec<u32>,
++    side_tint_weight: Vec<f32>,
++    constant_tint: Vec<i32>,
++    shape: Vec<u16>,
++    wet_shape: Vec<i32>,
++    /// Boxes per shape, six numbers each (min x y z, max x y z); shape 0 is a full cube.
++    shapes: Vec<Vec<f32>>,
++}
++
++/// A shape with more boxes than this counts as its bounding box.
++const MAX_BOXES: usize = 16;
++
++/// `FaceColor.pack` of an 8-bit colour.
++fn pack(c: [u8; 3]) -> u32 {
++    (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2])
++}
++
++fn average(texels: &[[u8; 3]; 64]) -> [u8; 3] {
++    let mut s = [0u32; 3];
++    for t in texels {
++        for c in 0..3 {
++            s[c] += u32::from(t[c]);
++        }
++    }
++    s.map(|v| (v / 64) as u8)
++}
++
++impl Looks {
++    /// The looks of every state: the game's rules from `facts`, the colours from the block's
++    /// textures where `patches` has them (`BlockLooks.modelColours`), else its colour on
++    /// Minecraft's own maps (`flatColours`).
++    pub fn build(facts: &BlockFacts, patches: &FxHashMap<u32, MapPatch>) -> Self {
++        let n = facts.states.len();
++        let mut l = Looks {
++            kind: vec![AIR; n],
++            tint: vec![TINT_NONE; n],
++            emission: vec![0; n],
++            top: vec![0; n],
++            top_tinted: vec![0; n],
++            top_tint_weight: vec![0.0; n],
++            side: vec![0; n],
++            side_tinted: vec![0; n],
++            side_tint_weight: vec![0.0; n],
++            constant_tint: vec![-1; n],
++            shape: vec![0; n],
++            wet_shape: vec![-1; n],
++            shapes: vec![Vec::new()],
++        };
++        let mut shape_ids: FxHashMap<Vec<u32>, u16> = FxHashMap::default();
++        // the plain water block, which a waterlogged block's water draws as
++        let water = facts
++            .states
++            .iter()
++            .position(|f| f.fluid == Fluid::Water && f.fluid_level == 0 && &*f.name == "minecraft:water")
++            .or_else(|| facts.states.iter().position(|f| f.fluid == Fluid::Water && !f.waterlogged));
++        for (id, f) in facts.states.iter().enumerate() {
++            // classify
++            let air = facts.is_air(horizon_world::registry::BlockStateId(id as u32));
++            let invisible = matches!(f.render_shape, crate::blocks::RenderShape::Invisible) && f.fluid == Fluid::None;
++            if air || invisible {
++                continue;
++            }
++            let name = &*f.name;
++            let leaves = name.contains("leaves");
++            // no collision: things one walks through (flowers, grass, torches, fluids)
++            let no_collision = !leaves && !f.full_collision && ((f.hardness == 0.0 && !f.can_occlude && !f.solid_render) || f.replaceable);
++            let mut kind = if matches!(f.fluid, Fluid::Water | Fluid::Lava) && no_collision {
++                if f.fluid == Fluid::Lava { LAVA } else { WATER }
++            } else if no_collision {
++                if name.ends_with("snow") { SOLID } else { PLANT }
++            } else {
++                SOLID
++            };
++            l.emission[id] = f.emission;
++            if kind == SOLID {
++                l.shape[id] = shape_index(&f.outline, &mut l.shapes, &mut shape_ids);
++            }
++            // colours
++            match patches.get(&(id as u32)) {
++                Some(p) => {
++                    let (top, side) = (p.avg, average(&p.side));
++                    if p.top_kind > 0 {
++                        l.top_tinted[id] = pack(top);
++                        l.top_tint_weight[id] = 1.0;
++                        l.tint[id] = if p.top_kind == 1 { TINT_GRASS } else { TINT_FOLIAGE };
++                    } else {
++                        l.top[id] = pack(top);
++                    }
++                    if p.side_kind > 0 {
++                        l.side_tinted[id] = pack(side);
++                        l.side_tint_weight[id] = 1.0;
++                        if l.tint[id] == TINT_NONE {
++                            l.tint[id] = if p.side_kind == 1 { TINT_GRASS } else { TINT_FOLIAGE };
++                        }
++                    } else {
++                        l.side[id] = pack(side);
++                    }
++                    // a see-through texture (glass, ice; not leaves)
++                    if kind == SOLID && !leaves && p.coverage < 0.55 {
++                        kind = GLASS;
++                    }
++                }
++                None => {
++                    // flatColours: the map item's colour, or nothing where maps see through
++                    let mc = f.map_color as usize;
++                    if mc == 0 || mc >= MAP_COLORS.len() {
++                        l.shape[id] = 0;
++                        continue;
++                    }
++                    let c = MAP_COLORS[mc];
++                    l.top[id] = c & 0xFF_FFFF;
++                    l.side[id] = c & 0xFF_FFFF;
++                }
++            }
++            if l.shape[id] != 0 && f.waterlogged && f.fluid == Fluid::Water {
++                if let Some(w) = water.filter(|w| *w != id) {
++                    l.wet_shape[id] = w as i32;
++                }
++            }
++            l.kind[id] = kind;
++        }
++        l
++    }
++    #[inline]
++    fn kind_of(&self, id: i32) -> u8 {
++        self.kind.get(id as usize).copied().unwrap_or(AIR)
++    }
++}
++
++/// `Looks.shapeIndex`: the state's outline as boxes clamped to its cell; 0 for a full cube or none.
++fn shape_index(outline: &[[f64; 6]], shapes: &mut Vec<Vec<f32>>, ids: &mut FxHashMap<Vec<u32>, u16>) -> u16 {
++    if outline.is_empty() {
++        return 0;
++    }
++    let boxes: Vec<[f64; 6]> = if outline.len() > MAX_BOXES {
++        let mut b = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
++        for o in outline {
++            for a in 0..3 {
++                b[a] = f64::min(b[a], o[a]);
++                b[a + 3] = f64::max(b[a + 3], o[a + 3]);
++            }
++        }
++        vec![b]
++    } else {
++        outline.to_vec()
++    };
++    let mut flat = Vec::with_capacity(boxes.len() * 6);
++    let mut full = false;
++    for b in boxes {
++        let b = b.map(|v| v.clamp(0.0, 1.0) as f32);
++        if b[0] >= b[3] || b[1] >= b[4] || b[2] >= b[5] {
++            continue;
++        }
++        full |= b == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
++        flat.extend_from_slice(&b);
++    }
++    if full || flat.is_empty() {
++        return 0;
++    }
++    let key: Vec<u32> = flat.iter().map(|v| v.to_bits()).collect();
++    if let Some(&i) = ids.get(&key) {
++        return i;
++    }
++    let i = shapes.len() as u16;
++    shapes.push(flat);
++    ids.insert(key, i);
++    i
++}
++
++/// One chunk as a bake reads it: its sections (shared, unchanged while held), the top of what
++/// stands in it, and the biome's grass and foliage colours.
++pub struct Snap {
++    min_y: i32,
++    sections: Vec<Arc<Section>>,
++    /// One above the highest section with anything in it.
++    top: i32,
++    tints: Option<TileTints>,
++}
++
++impl Snap {
++    pub fn of(chunk: &Chunk, tints: Option<TileTints>) -> Self {
++        let min_y = chunk.min_y();
++        let top = chunk
++            .sections
++            .iter()
++            .rposition(|s| !s.blocks.is_uniform(0))
++            .map_or(min_y, |i| min_y + (i as i32 + 1) * 16);
++        Self { min_y, sections: chunk.sections.clone(), top, tints }
++    }
++}
++
++/// The chunks a bake may read (`ChunkSource`).
++#[derive(Clone, Default)]
++pub struct Source {
++    pub chunks: FxHashMap<(i32, i32), Arc<Snap>>,
++    pub min_y: i32,
++    pub max_y: i32,
++}
++
++const UNKNOWN: i32 = -1;
++
++/// Linear light from sRGB, and back (TileBaker's tables).
++struct Tables {
++    to_linear: [f32; 256],
++    to_srgb: Vec<u8>,
++}
++
++fn tables() -> &'static Tables {
++    static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
++    T.get_or_init(|| {
++        let mut to_linear = [0f32; 256];
++        for (i, v) in to_linear.iter_mut().enumerate() {
++            let c = i as f64 / 255.0;
++            *v = (if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }) as f32;
++        }
++        let to_srgb = (0..4096)
++            .map(|i| {
++                let v = f64::from(i) / 4095.0;
++                let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
++                (s.clamp(0.0, 1.0) * 255.0).round() as u8
++            })
++            .collect();
++        Tables { to_linear, to_srgb }
++    })
++}
++
++/// Rotated-grid sample offsets inside a pixel, and the one-sample fast mode.
++const SAMPLES: [[f64; 2]; 4] = [[0.375, 0.125], [0.875, 0.375], [0.125, 0.625], [0.625, 0.875]];
++const FAST_SAMPLES: [[f64; 2]; 1] = [[0.5, 0.5]];
++// The sun is in the west, slightly south, so shadows fall to the east.
++const SUN_AZIMUTH_X: f64 = -0.878;
++const SUN_AZIMUTH_Z: f64 = 0.479;
++const SUN_JITTER: [[f64; 3]; 4] = [[0.03, 0.0, -0.02], [-0.02, 0.0, 0.03], [0.02, 0.0, 0.02], [-0.03, 0.0, -0.03]];
++const SKY_REACH: i32 = 12;
++const AO_LEVELS: [f32; 4] = [0.6, 0.74, 0.87, 1.0];
++/// Faces that aren't up read darker, the way Minecraft shades its own block sides.
++const SIDE: f32 = 0.82;
++const OUTLINE_WATER_FADE: f32 = 6.0;
++const OUTLINE_DEPTH: f32 = 1.5;
++const SHADOW_STEPS: i32 = 96;
++const SHADOW_DISTANCE: f64 = 40.0;
++const MIN_SUN_ELEVATION: f64 = 25.0;
++const MAX_SUN_ELEVATION: f64 = 60.0;
++
++fn shadow_reach() -> (i32, i32) {
++    let x = (SHADOW_DISTANCE * MIN_SUN_ELEVATION.to_radians().cos() * -SUN_AZIMUTH_X).ceil() as i32 + 1;
++    let z = (SHADOW_DISTANCE * MIN_SUN_ELEVATION.to_radians().cos() * SUN_AZIMUTH_Z).ceil() as i32 + 1;
++    let _ = MAX_SUN_ELEVATION;
++    (x, z)
++}
++
++/// Directions for sky occlusion: two rings round the sky and one straight up, weighted by how
++/// much light each part of the sky sends onto flat ground.
++fn sky_rays() -> &'static ([[f64; 3]; 13], [f64; 13]) {
++    static R: std::sync::OnceLock<([[f64; 3]; 13], [f64; 13])> = std::sync::OnceLock::new();
++    R.get_or_init(|| {
++        let ring = 6;
++        let mut rays = [[0.0; 3]; 13];
++        let mut weights = [0.0; 13];
++        let elevations = [25f64.to_radians(), 55f64.to_radians()];
++        for r in 0..2 {
++            for i in 0..ring {
++                let azimuth = (i as f64 + r as f64 * 0.5) * 2.0 * std::f64::consts::PI / ring as f64;
++                let e = elevations[r];
++                rays[r * ring + i] = [e.cos() * azimuth.cos(), e.sin(), e.cos() * azimuth.sin()];
++                weights[r * ring + i] = e.sin();
++            }
++        }
++        rays[12] = [0.0, 1.0, 0.0];
++        weights[12] = 1.5;
++        (rays, weights)
++    })
++}
++
++fn luminance(r: f32, g: f32, b: f32) -> f32 {
++    0.2126 * r + 0.7152 * g + 0.0722 * b
++}
++
++fn bilinear(a: f32, b: f32, c: f32, d: f32, fx: f64, fy: f64) -> f32 {
++    let top = a as f64 + (b - a) as f64 * fx;
++    let bottom = c as f64 + (d - c) as f64 * fx;
++    (top + (bottom - top) * fy) as f32
++}
++
++fn corner(side1: bool, side2: bool, diagonal: bool) -> f32 {
++    if side1 && side2 {
++        return AO_LEVELS[0];
++    }
++    AO_LEVELS[3 - usize::from(side1) - usize::from(side2) - usize::from(diagonal)]
++}
++
++/// -1..1, fixed per block position.
++fn block_noise(x: i32, y: i32, z: i32) -> f32 {
++    let mut h = x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ z.wrapping_mul(83_492_791);
++    h ^= ((h as u32) >> 13) as i32;
++    h = h.wrapping_mul(0x5bd1_e995);
++    h ^= ((h as u32) >> 15) as i32;
++    ((h & 0xFFFF) as f32 / 32767.5) - 1.0
++}
++
++/// A tile: `TILE_UNITS` map units square, at (`tu`, `tv`) in tiles.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct TileKey {
++    pub tu: i32,
++    pub tv: i32,
++}
++
++impl TileKey {
++    pub fn min_u(self) -> f64 {
++        f64::from(self.tu * TILE_UNITS)
++    }
++    pub fn min_v(self) -> f64 {
++        f64::from(self.tv * TILE_UNITS)
++    }
++    /// The chunks a bake of this tile can read: camera rays from the top down, shadow rays to the
++    /// east and north, corner occlusion around (`localTop`'s range, widened by the sky reach).
++    pub fn chunks(self, style: &Style, min_y: i32, max_y: i32) -> impl Iterator<Item = (i32, i32)> {
++        let (sin, cos) = (style.sin(), style.cos());
++        let (rx, rz) = shadow_reach();
++        let (min_u, min_v) = (self.min_u(), self.min_v());
++        let x0 = ((min_u.floor() as i32) - 1 - SKY_REACH).div_euclid(16);
++        let x1 = ((min_u + f64::from(TILE_UNITS)).ceil() as i32 + rx + 1 + SKY_REACH).div_euclid(16);
++        let z0 = (((min_v + f64::from(min_y) * cos) / sin).floor() as i32 - 1 - SKY_REACH).div_euclid(16);
++        let z1 = ((((min_v + f64::from(TILE_UNITS)) + f64::from(max_y) * cos) / sin).ceil() as i32 + rz + 1 + SKY_REACH).div_euclid(16);
++        (x0 - 1..=x1).flat_map(move |cx| (z0..=z1 + 1).map(move |cz| (cx, cz)))
++    }
++}
++
++/// Ray traces one tile through the block data (`TileBaker`).
++struct Baker<'a> {
++    key: TileKey,
++    looks: &'a Looks,
++    source: &'a Source,
++    style: Style,
++    sin: f64,
++    cos: f64,
++    inv_sin: f64,
++    inv_cos: f64,
++    sun: [f64; 3],
++    start_y: i32,
++    limit_y: i32,
++    ray_top: i32,
++    depth_origin: f64,
++    sky_at_corner: FxHashMap<(i32, i32, i32), f32>,
++    last: Option<((i32, i32), &'a Snap)>,
++    // the last trace, in linear light
++    out: [f32; 3],
++    out_depth: f32,
++    out_water: f32,
++    albedo: [f32; 3],
++    shape_t: f64,
++    shape_top: bool,
++}
++
++impl<'a> Baker<'a> {
++    fn new(key: TileKey, source: &'a Source, looks: &'a Looks, style: Style) -> Self {
++        let (sin, cos) = (style.sin(), style.cos());
++        let elevation = style.sun_elevation.to_radians();
++        let sun = [elevation.cos() * SUN_AZIMUTH_X, elevation.sin(), elevation.cos() * SUN_AZIMUTH_Z];
++        // localTop: one above the tallest thing any ray of this tile can touch
++        let top = key
++            .chunks(&style, source.min_y, source.max_y)
++            .filter_map(|c| source.chunks.get(&c).map(|s| s.top))
++            .max()
++            .unwrap_or(source.min_y)
++            .min(source.max_y);
++        let start_y = top;
++        let origin_z = (key.min_v() + f64::from(start_y) * cos) / sin;
++        Self {
++            key,
++            looks,
++            source,
++            style,
++            sin,
++            cos,
++            inv_sin: 1.0 / sin,
++            inv_cos: 1.0 / cos,
++            sun,
++            start_y,
++            limit_y: source.min_y,
++            ray_top: top,
++            depth_origin: -(sin * f64::from(start_y) + cos * origin_z),
++            sky_at_corner: FxHashMap::default(),
++            last: None,
++            out: [0.0; 3],
++            out_depth: 0.0,
++            out_water: 0.0,
++            albedo: [0.0; 3],
++            shape_t: 0.0,
++            shape_top: false,
++        }
++    }
++
++    #[inline]
++    fn snap(&mut self, x: i32, z: i32) -> Option<&'a Snap> {
++        let key = (x >> 4, z >> 4);
++        if let Some((k, s)) = self.last
++            && k == key
++        {
++            return Some(s);
++        }
++        let s: &'a Snap = self.source.chunks.get(&key)?;
++        self.last = Some((key, s));
++        Some(s)
++    }
++
++    /// Block state id at the position, air outside the world, or `UNKNOWN` (`VoxelReader.state`).
++    fn state(&mut self, x: i32, y: i32, z: i32) -> i32 {
++        if y < self.source.min_y || y >= self.source.max_y {
++            return 0;
++        }
++        let Some(s) = self.snap(x, z) else { return UNKNOWN };
++        let i = ((y - s.min_y) >> 4) as usize;
++        match s.sections.get(i) {
++            Some(sec) => sec.get(index(x & 15, y & 15, z & 15)) as i32,
++            None => 0,
++        }
++    }
++
++    /// 1 for a solid block, 2 for a solid one smaller than a cube, 0 for none, or `UNKNOWN`.
++    fn solid(&mut self, x: i32, y: i32, z: i32) -> i32 {
++        if y < self.source.min_y || y >= self.source.max_y {
++            return 0;
++        }
++        let id = self.state(x, y, z);
++        if id == UNKNOWN {
++            return UNKNOWN;
++        }
++        if self.looks.kind_of(id) != SOLID {
++            return 0;
++        }
++        if self.looks.shape[id as usize] != 0 { 2 } else { 1 }
++    }
++
++    /// One above the highest thing in these chunks (`solidTop`).
++    fn solid_top(&self, cx0: i32, cz0: i32, cx1: i32, cz1: i32) -> i32 {
++        let mut top = i32::MIN;
++        for cx in cx0..=cx1 {
++            for cz in cz0..=cz1 {
++                if let Some(s) = self.source.chunks.get(&(cx, cz)) {
++                    top = top.max(s.top);
++                }
++            }
++        }
++        top
++    }
++
++    /// The tile's pixels, ABGR (`bakePixels` with an outline border).
++    fn bake(&mut self, fast: bool) -> Vec<u32> {
++        let size = TILE_PIXELS;
++        let mut out = vec![0u32; size * size];
++        if self.start_y <= self.limit_y {
++            return out;
++        }
++        let border = if self.style.outline > 0.0 { 1 } else { 0 };
++        let (w, h) = (size + 2 * border, size + 2 * border);
++        let mut pixels = vec![0u32; w * h];
++        let mut depth = vec![f32::NAN; w * h];
++        let mut water = vec![0f32; w * h];
++        let (min_u, min_v) = (self.key.min_u(), self.key.min_v());
++        let units_per_pixel = 1.0 / f64::from(PIXELS_PER_UNIT);
++        let samples: &[[f64; 2]] = if fast { &FAST_SAMPLES } else { &SAMPLES };
++        for y in 0..h {
++            for x in 0..w {
++                let (mut r, mut g, mut b, mut d, mut wd, mut known) = (0f32, 0f32, 0f32, 0f32, 0f32, 0usize);
++                for (s, off) in samples.iter().enumerate() {
++                    let u = min_u + (x as f64 - border as f64 + off[0]) * units_per_pixel;
++                    let v = min_v + (y as f64 - border as f64 + off[1]) * units_per_pixel;
++                    self.out_water = 0.0;
++                    if self.trace(u, v, s) {
++                        r += self.out[0];
++                        g += self.out[1];
++                        b += self.out[2];
++                        d += self.out_depth;
++                        wd += self.out_water;
++                        known += 1;
++                    }
++                }
++                if known > 0 {
++                    let k = known as f32;
++                    pixels[y * w + x] = self.abgr(r / k, g / k, b / k, (known * 255 / samples.len()) as u32);
++                    depth[y * w + x] = d / k;
++                    water[y * w + x] = wd / k;
++                }
++            }
++        }
++        if border == 0 {
++            return pixels;
++        }
++        let near = |n: f32, here: f32| here - n > OUTLINE_DEPTH;
++        for y in 0..size {
++            for x in 0..size {
++                let i = (y + 1) * w + x + 1;
++                let mut pixel = pixels[i];
++                let here = depth[i];
++                if pixel != 0 && (near(depth[i - 1], here) || near(depth[i + 1], here) || near(depth[i - w], here) || near(depth[i + w], here)) {
++                    // the seafloor's outlines show through shallow water and fade out deeper down
++                    let outline = (-water[i] / OUTLINE_WATER_FADE).exp();
++                    pixel = darken(pixel, 1.0 - self.style.outline * outline);
++                }
++                out[y * size + x] = pixel;
++            }
++        }
++        out
++    }
++
++    /// Linear light graded by the style, as an sRGB ABGR pixel.
++    fn abgr(&self, r: f32, g: f32, b: f32, alpha: u32) -> u32 {
++        let t = tables();
++        let l = luminance(r, g, b);
++        let grade = |c: f32| (l + (c - l) * self.style.saturation) * self.style.exposure;
++        let s = |c: f32| u32::from(t.to_srgb[((c * 4095.0) as i32).clamp(0, 4095) as usize]);
++        (alpha << 24) | (s(grade(b)) << 16) | (s(grade(g)) << 8) | s(grade(r))
++    }
++
++    /// Traces one ray; false when it ran into a chunk the map has no data for.
++    fn trace(&mut self, u: f64, v: f64, sample: usize) -> bool {
++        let (sin, cos) = (self.sin, self.cos);
++        let x = u.floor() as i32;
++        let fx = u - f64::from(x);
++        let top = self.start_y;
++        let y0 = f64::from(top);
++        let z0 = (v + y0 * cos) / sin;
++        let mut by = top - 1;
++        let mut bz = z0.floor() as i32;
++        let mut t_max_y = (y0 - f64::from(by)) / sin;
++        let mut t_max_z = (z0 - f64::from(bz)) / cos;
++        let (t_delta_y, t_delta_z) = (1.0 / sin, 1.0 / cos);
++        let mut t = 0.0;
++        let mut entered_top = true;
++        // colour picked up from plants and glass on the way down, applied to the surface below
++        let (mut over, mut through) = ([0f32; 3], 1f32);
++        // water the ray passed through
++        let (mut water_id, mut water_t, mut water_by, mut water_bz) = (-1i32, 0.0, 0, 0);
++        while by >= self.limit_y {
++            let mut id = self.state(x, by, bz);
++            if id == UNKNOWN {
++                return false;
++            }
++            if id as usize >= self.looks.kind.len() {
++                id = 0;
++            }
++            let mut kind = self.looks.kind_of(id);
++            let shape = if kind == SOLID || kind == GLASS { self.looks.shape[id as usize] } else { 0 };
++            let partial = shape != 0;
++            if partial {
++                let t_in = t;
++                let hit = self.enter_shape(shape, fx, y0, z0, by, bz, t, t_max_y.min(t_max_z), entered_top);
++                let wet = self.looks.wet_shape[id as usize];
++                if wet >= 0 && water_id < 0 && (!hit || self.shape_t > t_in) {
++                    water_id = wet;
++                    water_t = t_in;
++                    water_by = by;
++                    water_bz = bz;
++                }
++                if hit {
++                    t = self.shape_t;
++                    entered_top = self.shape_top;
++                } else {
++                    kind = AIR;
++                }
++            }
++            match kind {
++                SOLID | LAVA => {
++                    let hit_y = y0 - t * sin;
++                    let hit_z = z0 - t * cos;
++                    self.out_depth = (-(sin * hit_y + cos * hit_z) - self.depth_origin) as f32;
++                    self.shade(id, x, by, bz, fx, hit_y, hit_z, entered_top, partial, sample);
++                    if through < 1.0 {
++                        // the overlay tints the albedo; mixed in after lighting
++                        let light = luminance(self.out[0], self.out[1], self.out[2]) / luminance(self.albedo[0], self.albedo[1], self.albedo[2]).max(0.05);
++                        for c in 0..3 {
++                            self.out[c] = self.out[c] * through + over[c] * light;
++                        }
++                    }
++                    if water_id >= 0 {
++                        self.mix_water(water_id, x, water_by, water_bz, u, y0, z0, water_t, t, sample);
++                    }
++                    return true;
++                }
++                WATER => {
++                    if water_id < 0 {
++                        water_id = id;
++                        water_t = t;
++                        water_by = by;
++                        water_bz = bz;
++                    }
++                }
++                PLANT | GLASS => {
++                    let w = if kind == PLANT { 0.4 } else { 0.25 };
++                    self.set_albedo(id, x, bz, true);
++                    for c in 0..3 {
++                        over[c] += through * w * self.albedo[c];
++                    }
++                    through *= 1.0 - w;
++                }
++                _ => {}
++            }
++            if t_max_y < t_max_z {
++                by -= 1;
++                t = t_max_y;
++                t_max_y += t_delta_y;
++                entered_top = true;
++            } else {
++                bz -= 1;
++                t = t_max_z;
++                t_max_z += t_delta_z;
++                entered_top = false;
++            }
++        }
++        self.out_depth = (-(sin * (y0 - t * sin) + cos * (z0 - t * cos)) - self.depth_origin) as f32;
++        if water_id >= 0 {
++            self.out = [0.0; 3];
++            self.mix_water(water_id, x, water_by, water_bz, u, y0, z0, water_t, water_t + 64.0, sample);
++        } else {
++            self.out = [0.01, 0.01, 0.015];
++        }
++        true
++    }
++
++    /// The block's linear colour for its top or front face at this column (`albedo`).
++    fn set_albedo(&mut self, id: i32, x: i32, z: i32, top: bool) {
++        let t = tables();
++        let l = self.looks;
++        let i = id as usize;
++        let (base, tinted, w) = if top { (l.top[i], l.top_tinted[i], l.top_tint_weight[i]) } else { (l.side[i], l.side_tinted[i], l.side_tint_weight[i]) };
++        let tint = self.tint(id, x, z);
++        let bw = 1.0 - w;
++        let ch = |c: u32, s: u32| t.to_linear[((c >> s) & 0xFF) as usize];
++        for (k, s) in [16u32, 8, 0].into_iter().enumerate() {
++            self.albedo[k] = ch(base, s) * bw + ch(tinted, s) * ch(tint, s) * w;
++        }
++    }
++
++    fn tint(&mut self, id: i32, x: i32, z: i32) -> u32 {
++        let kind = self.looks.tint[id as usize];
++        if kind == TINT_NONE {
++            let c = self.looks.constant_tint[id as usize];
++            return if c < 0 { 0xFF_FFFF } else { c as u32 };
++        }
++        let Some(s) = self.snap(x, z) else { return 0xFF_FFFF };
++        let Some(t) = s.tints.as_ref() else {
++            return if kind == TINT_GRASS { 0x79C05A } else { 0x59AE30 };
++        };
++        let c = t[(((z & 15) >> 2) * 4 + ((x & 15) >> 2)) as usize][usize::from(kind != TINT_GRASS)];
++        pack(c)
++    }
++
++    fn shade(&mut self, id: i32, x: i32, by: i32, bz: i32, fx: f64, hit_y: f64, hit_z: f64, top: bool, partial: bool, sample: usize) {
++        self.set_albedo(id, x, bz, top);
++        let variation = self.style.block_variation;
++        if variation > 0.0 {
++            let nudge = 1.0 + variation * block_noise(x, by, bz);
++            self.albedo = self.albedo.map(|c| c * nudge);
++        }
++        let ao = if top {
++            self.ao_top(x, by + 1, bz, fx, hit_z - f64::from(bz))
++        } else {
++            self.ao_south(x, by, bz + 1, fx, hit_y - f64::from(by))
++        };
++        let emission = f32::from(self.looks.emission[id as usize]) / 15.0;
++        if self.looks.kind_of(id) == LAVA {
++            let crust = 1.0 + 0.3 * block_noise(x, by, bz);
++            self.albedo[0] *= crust;
++            self.albedo[1] *= crust * crust;
++            self.albedo[2] *= crust;
++        }
++        let j = SUN_JITTER[sample];
++        let (sx, sy, sz) = (self.sun[0] + j[0], self.sun[1] + j[1], self.sun[2] + j[2]);
++        // relative to a top face, so tops stay as bright whatever the sun's height
++        let lambert = if top { 1.0 } else { sz.max(0.0) / sy };
++        let shadowed = lambert > 0.0
++            && self.in_shadow(
++                f64::from(x) + fx,
++                if top { (if partial { hit_y } else { f64::from(by + 1) }) + 1e-4 } else { hit_y },
++                if top { hit_z } else { (if partial { hit_z } else { f64::from(bz + 1) }) + 1e-4 },
++                sx,
++                sy,
++                sz,
++            );
++        let sky = if self.style.sky_occlusion > 0.0 {
++            if top { self.sky_top(x, by + 1, bz, fx, hit_z - f64::from(bz)) } else { self.sky_south(x, by, bz + 1, fx, hit_y - f64::from(by)) }
++        } else {
++            1.0
++        };
++        let light = self.surface(lambert, shadowed, ao, sky, emission, if top { 1.0 } else { SIDE }, hit_y);
++        for c in 0..3 {
++            self.out[c] = self.albedo[c] * light[c];
++        }
++    }
++
++    /// `Lighting.surface`: the light falling on a surface, in linear light.
++    fn surface(&self, lambert: f64, shadowed: bool, ao: f32, sky: f32, emission: f32, facing: f32, y: f64) -> [f32; 3] {
++        let s = &self.style;
++        let ao_sun = (1.0 - s.corner_occlusion * (1.0 - ao)).max(0.0);
++        let ao_sky = ao.min(ao_sun);
++        let direct = if lambert > 0.0 && !shadowed { (f64::from(s.sun_strength) * lambert) as f32 * ao_sun } else { 0.0 };
++        let mut ambient = s.ambient * ao_sky;
++        if s.sky_occlusion > 0.0 {
++            ambient *= 1.0 - s.sky_occlusion * (1.0 - (0.15 + 0.85 * sky));
++        }
++        let mut c = [0f32; 3];
++        for k in 0..3 {
++            c[k] = ambient * s.shadow_tint[k] + direct * s.sun_tint[k];
++        }
++        if s.height_shade != 0.0 {
++            let above = ((y - 64.0) / 64.0).clamp(-1.0, 1.0) as f32;
++            let f = 1.0 + s.height_shade * above;
++            c = c.map(|v| v * f);
++        }
++        if emission > 0.0 {
++            let glow = 0.35 + emission * 0.85;
++            c = c.map(|v| v.max(glow));
++        }
++        c.map(|v| v * facing)
++    }
++
++    fn mix_water(&mut self, water_id: i32, x: i32, by: i32, bz: i32, u: f64, y0: f64, z0: f64, t_entry: f64, t_hit: f64, sample: usize) {
++        self.set_albedo(water_id, x, bz, true);
++        let [wr, wg, wb] = self.albedo;
++        let sy = self.sun[1] + SUN_JITTER[sample][1];
++        let (ox, oy, oz) = (u, y0 - t_entry * self.sin + 1e-4, z0 - t_entry * self.cos);
++        let shadow = self.in_shadow(ox, oy, oz, self.sun[0], sy, self.sun[2]);
++        let s = self.style;
++        let mut ambient = s.ambient;
++        if s.sky_occlusion > 0.0 {
++            let sky = self.sky_top(x, by + 1, bz, u - f64::from(x), oz - f64::from(bz));
++            ambient *= 1.0 - s.sky_occlusion * (1.0 - (0.15 + 0.85 * sky));
++        }
++        let mut light = ambient + if shadow { 0.0 } else { s.sun_strength };
++        if s.height_shade != 0.0 {
++            light *= 1.0 + s.height_shade * ((f64::from(by + 1) - 64.0) / 64.0).clamp(-1.0, 1.0) as f32;
++        }
++        let depth = (t_hit - t_entry).max(0.0);
++        self.out_water = depth as f32;
++        if s.clear_water {
++            // light through water loses the colours the water doesn't have: red goes first
++            let peak = wr.max(wg).max(wb).max(1e-4);
++            let tr = (-depth * (0.45 * f64::from(1.0 - wr / peak) + 0.16)).exp() as f32;
++            let tg = (-depth * (0.45 * f64::from(1.0 - wg / peak) + 0.16)).exp() as f32;
++            let tb = (-depth * (0.45 * f64::from(1.0 - wb / peak) + 0.16)).exp() as f32;
++            let deep = light * (0.3 + 0.7 * (-depth / 18.0).exp()) as f32;
++            let l = luminance(wr, wg, wb);
++            let deep_c = [wr, wg, wb].map(|c| (l + (c - l) * 1.2).max(0.0) * deep);
++            let tt = [tr, tg, tb];
++            for k in 0..3 {
++                self.out[k] = self.out[k] * tt[k] + deep_c[k] * (1.0 - tt[k]);
++            }
++            return;
++        }
++        let a = (1.0 - (-0.2 * depth).exp()).clamp(0.5, 0.94) as f32;
++        let w = [wr, wg, wb];
++        for k in 0..3 {
++            self.out[k] = self.out[k] * (1.0 - a) + w[k] * light * a;
++        }
++    }
++
++    fn in_shadow(&mut self, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64) -> bool {
++        self.blocked(ox, oy, oz, dx, dy, dz, SHADOW_DISTANCE, SHADOW_STEPS, true)
++    }
++
++    fn sky_top(&mut self, x: i32, y: i32, z: i32, fx: f64, fz: f64) -> f32 {
++        let (a, b, c, d) = (self.sky_at(x, y, z), self.sky_at(x + 1, y, z), self.sky_at(x, y, z + 1), self.sky_at(x + 1, y, z + 1));
++        bilinear(a, b, c, d, fx, fz)
++    }
++
++    fn sky_south(&mut self, x: i32, y: i32, z: i32, fx: f64, fy: f64) -> f32 {
++        let (a, b, c, d) = (self.sky_at(x, y + 1, z), self.sky_at(x + 1, y + 1, z), self.sky_at(x, y, z), self.sky_at(x + 1, y, z));
++        bilinear(a, b, c, d, fx, 1.0 - fy)
++    }
++
++    /// Share of the sky seen from a block corner, 0..1, from a few short rays upward.
++    fn sky_at(&mut self, x: i32, y: i32, z: i32) -> f32 {
++        if let Some(&v) = self.sky_at_corner.get(&(x, y, z)) {
++            return v;
++        }
++        let (rays, weights) = sky_rays();
++        let (mut open, mut total) = (0.0, 0.0);
++        for (d, w) in rays.iter().zip(weights) {
++            if !self.blocked(f64::from(x) + d[0] * 1e-3, f64::from(y) + d[1] * 1e-3, f64::from(z) + d[2] * 1e-3, d[0], d[1], d[2], f64::from(SKY_REACH), SKY_REACH * 3, false) {
++                open += w;
++            }
++            total += w;
++        }
++        let sky = (open / total) as f32;
++        self.sky_at_corner.insert((x, y, z), sky);
++        sky
++    }
++
++    /// Walks from a point along a direction for up to `distance` blocks; true if a solid block is
++    /// in the way. Without `shapes`, a block smaller than a cube blocks the way like a cube.
++    fn blocked(&mut self, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, distance: f64, steps: i32, shapes: bool) -> bool {
++        let (ix, iy, iz) = (1.0 / dx, 1.0 / dy, 1.0 / dz);
++        let (mut cx, mut cy, mut cz) = (ox.floor() as i32, oy.floor() as i32, oz.floor() as i32);
++        let start = if cy < self.ray_top { self.solid(cx, cy, cz) } else { 0 };
++        if start == 1 || start == 2 && (!shapes || self.meets_shape(cx, cy, cz, [ox, oy, oz], [dx, dy, dz], [ix, iy, iz])) {
++            return true;
++        }
++        let mut top = self.ray_top;
++        if dy > 0.0 {
++            // a ray that only climbs can't be blocked once it is above every solid block it can reach
++            let (ex, ez) = (ox + dx * distance, oz + dz * distance);
++            top = top.min(self.solid_top(
++                ((ox.min(ex)).floor() as i32 - 1) >> 4,
++                ((oz.min(ez)).floor() as i32 - 1) >> 4,
++                ((ox.max(ex)).floor() as i32 + 1) >> 4,
++                ((oz.max(ez)).floor() as i32 + 1) >> 4,
++            ));
++        }
++        let (sx, sy, sz) = (if dx > 0.0 { 1 } else { -1 }, if dy > 0.0 { 1 } else { -1 }, if dz > 0.0 { 1 } else { -1 });
++        let delta = |d: f64, i: f64| if d == 0.0 { f64::MAX } else { i.abs() };
++        let (tdx, tdy, tdz) = (delta(dx, ix), delta(dy, iy), delta(dz, iz));
++        let first = |d: f64, o: f64, c: i32, td: f64| if d == 0.0 { f64::MAX } else if d > 0.0 { (f64::from(c) + 1.0 - o) * td } else { (o - f64::from(c)) * td };
++        let (mut tmx, mut tmy, mut tmz) = (first(dx, ox, cx, tdx), first(dy, oy, cy, tdy), first(dz, oz, cz, tdz));
++        for _ in 0..steps {
++            if tmx.min(tmy).min(tmz) > distance {
++                return false;
++            }
++            if tmx < tmy && tmx < tmz {
++                cx += sx;
++                tmx += tdx;
++            } else if tmy < tmz {
++                cy += sy;
++                tmy += tdy;
++            } else {
++                cz += sz;
++                tmz += tdz;
++            }
++            if cy >= top {
++                return false;
++            }
++            let solid = self.solid(cx, cy, cz);
++            if solid == UNKNOWN {
++                return false;
++            }
++            if solid == 1 || solid == 2 && (!shapes || self.meets_shape(cx, cy, cz, [ox, oy, oz], [dx, dy, dz], [ix, iy, iz])) {
++                return true;
++            }
++        }
++        false
++    }
++
++    /// Whether a ray meets the solid block in this cell: always for a full cube, and for a smaller
++    /// block only if it crosses one of its boxes.
++    fn meets_shape(&mut self, cx: i32, cy: i32, cz: i32, o: [f64; 3], d: [f64; 3], inv: [f64; 3]) -> bool {
++        let id = self.state(cx, cy, cz);
++        let shape = if id < 0 { 0 } else { self.looks.shape[id as usize] };
++        if shape == 0 {
++            return true;
++        }
++        let boxes = &self.looks.shapes[shape as usize];
++        let p = [o[0] - f64::from(cx), o[1] - f64::from(cy), o[2] - f64::from(cz)];
++        for b in boxes.chunks_exact(6) {
++            let (mut near, mut far) = (0.0f64, f64::MAX);
++            for axis in 0..3 {
++                if near > far {
++                    break;
++                }
++                let (min, max) = (f64::from(b[axis]), f64::from(b[3 + axis]));
++                if d[axis] == 0.0 {
++                    if p[axis] < min || p[axis] > max {
++                        far = -1.0;
++                    }
++                } else {
++                    let t0 = (min - p[axis]) * inv[axis];
++                    let t1 = (max - p[axis]) * inv[axis];
++                    near = near.max(t0.min(t1));
++                    far = far.min(t0.max(t1));
++                }
++            }
++            if near <= far {
++                return true;
++            }
++        }
++        false
++    }
++
++    /// Whether a camera ray crossing cell (`by`, `bz`) between `t_in` and `t_out` meets one of a
++    /// block's boxes, and where first.
++    #[allow(clippy::too_many_arguments)]
++    fn enter_shape(&mut self, shape: u16, fx: f64, y0: f64, z0: f64, by: i32, bz: i32, t_in: f64, t_out: f64, in_top: bool) -> bool {
++        let mut best = f64::MAX;
++        let boxes = &self.looks.shapes[shape as usize];
++        for b in boxes.chunks_exact(6) {
++            let b = b.iter().map(|v| f64::from(*v)).collect::<Vec<f64>>();
++            if fx < b[0] || fx >= b[3] {
++                continue;
++            }
++            let t_top = (y0 - f64::from(by) - b[4]) * self.inv_sin;
++            let t_south = (z0 - f64::from(bz) - b[5]) * self.inv_cos;
++            let enter = t_in.max(t_top.max(t_south));
++            let exit = t_out.min(((y0 - f64::from(by) - b[1]) * self.inv_sin).min((z0 - f64::from(bz) - b[2]) * self.inv_cos));
++            if enter < exit && enter < best {
++                best = enter;
++                // a box flush with the cell's side is met where the ray came into the cell
++                self.shape_top = if enter == t_in { in_top } else { t_top >= t_south };
++            }
++        }
++        self.shape_t = best;
++        best != f64::MAX
++    }
++
++    fn occludes(&mut self, x: i32, y: i32, z: i32) -> bool {
++        self.solid(x, y, z) > 0
++    }
++
++    /// Smooth corner occlusion on a top face, from the eight blocks around the cell above it.
++    fn ao_top(&mut self, x: i32, y: i32, z: i32, fx: f64, fz: f64) -> f32 {
++        let (n, s, w, e) = (self.occludes(x, y, z - 1), self.occludes(x, y, z + 1), self.occludes(x - 1, y, z), self.occludes(x + 1, y, z));
++        let nw = corner(w, n, self.occludes(x - 1, y, z - 1));
++        let ne = corner(e, n, self.occludes(x + 1, y, z - 1));
++        let sw = corner(w, s, self.occludes(x - 1, y, z + 1));
++        let se = corner(e, s, self.occludes(x + 1, y, z + 1));
++        bilinear(nw, ne, sw, se, fx, fz)
++    }
++
++    /// The same for a south face; `z` is the open layer in front of it, `fy` runs bottom to top.
++    fn ao_south(&mut self, x: i32, y: i32, z: i32, fx: f64, fy: f64) -> f32 {
++        let (up, down, w, e) = (self.occludes(x, y + 1, z), self.occludes(x, y - 1, z), self.occludes(x - 1, y, z), self.occludes(x + 1, y, z));
++        let tw = corner(w, up, self.occludes(x - 1, y + 1, z));
++        let te = corner(e, up, self.occludes(x + 1, y + 1, z));
++        let bw = corner(w, down, self.occludes(x - 1, y - 1, z));
++        let be = corner(e, down, self.occludes(x + 1, y - 1, z));
++        bilinear(tw, te, bw, be, fx, 1.0 - fy)
++    }
++}
++
++fn darken(abgr: u32, keep: f32) -> u32 {
++    let ch = |s: u32| ((((abgr >> s) & 0xFF) as f32 * keep).round() as u32).min(255) << s;
++    (abgr & 0xFF00_0000) | ch(16) | ch(8) | ch(0)
++}
++
++/// Bakes one tile: `TILE_PIXELS` square, ABGR (alpha 0 where the map has no data).
++pub fn bake(key: TileKey, source: &Source, looks: &Looks, style: Style, fast: bool) -> Vec<u32> {
++    Baker::new(key, source, looks, style).bake(fast)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn corners_darken_as_blocks_close_in() {
++        assert_eq!(corner(false, false, false), 1.0);
++        assert_eq!(corner(true, false, false), 0.87);
++        assert_eq!(corner(true, true, false), 0.6);
++        assert_eq!(corner(false, true, true), 0.74);
++    }
++
++    #[test]
++    fn srgb_round_trips_through_linear() {
++        let t = tables();
++        for v in [0u8, 17, 128, 200, 255] {
++            let back = t.to_srgb[(t.to_linear[v as usize] * 4095.0) as usize];
++            assert!((i32::from(back) - i32::from(v)).abs() <= 2, "{v} -> {back}");
++        }
++    }
++
++    #[test]
++    fn a_tile_with_no_chunks_is_empty() {
++        let src = Source { chunks: FxHashMap::default(), min_y: -64, max_y: 320 };
++        let pixels = bake(TileKey { tu: 0, tv: 0 }, &src, &Looks::default(), DEFAULT, true);
++        assert!(pixels.iter().all(|p| *p == 0));
++    }
++}
+diff --git a/crates/horizon-client-render/src/lib.rs b/crates/horizon-client-render/src/lib.rs
+index 2f5e86c5..8949e6f1 100644
+--- a/crates/horizon-client-render/src/lib.rs
++++ b/crates/horizon-client-render/src/lib.rs
+@@ -83,6 +83,7 @@ pub mod menu_blur;
+ pub mod menu_style;
+ pub mod mesher;
+ pub mod minimap;
++pub mod diorama_bake;
+ pub mod mipmap;
+ pub mod mod_animations;
+ pub mod mod_block_state_models;
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index b8ead01d..8464a808 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -12,6 +12,7 @@ use crate::{
+     fast_hash::FxHashMap,
+     world::World,
+ };
++use std::sync::{Arc, mpsc};
+ use std::time::{Duration, Instant};
+ 
+ /// The image's side in texels.
+@@ -407,8 +408,48 @@ pub struct Minimap {
+     last_xaero: Option<Instant>,
+     /// The turning Xaero-style map's image: its centre, the zoom and light it was made for.
+     xaero_at: Option<(f64, f64, f32, f32)>,
++    /// The Diorama map (`diorama_bake`): its tiles, baked on a thread of their own.
++    dio: Dio,
+ }
+ 
++/// The Diorama map's state: the block looks, the baked tiles, the one tile being baked, and
++/// the image composed from them (its centre in map units and its width).
++#[derive(Default)]
++struct Dio {
++    looks: Option<Arc<crate::diorama_bake::Looks>>,
++    looks_textures: usize,
++    looks_at: Option<Instant>,
++    tiles: FxHashMap<crate::diorama_bake::TileKey, DioTile>,
++    pending: Option<crate::diorama_bake::TileKey>,
++    jobs: Option<mpsc::Sender<DioJob>>,
++    done: Option<mpsc::Receiver<(crate::diorama_bake::TileKey, Vec<u32>, usize)>>,
++    at: Option<(f64, f64, f64)>,
++    composed_at: Option<Instant>,
++    checked_at: Option<Instant>,
++    dirty: bool,
++}
++
++struct DioTile {
++    pixels: Vec<u32>,
++    /// The chunks it was baked with, and when.
++    chunks: usize,
++    at: Instant,
++    /// Asked to be baked again (new block looks, or more chunks around it now).
++    stale: bool,
++}
++
++struct DioJob {
++    key: crate::diorama_bake::TileKey,
++    source: crate::diorama_bake::Source,
++    looks: Arc<crate::diorama_bake::Looks>,
++    chunks: usize,
++}
++
++/// A tile is baked again after this long (blocks change).
++const DIO_REBAKE: Duration = Duration::from_secs(20);
++/// The image is composed again at most this often while tiles arrive.
++const DIO_COMPOSE_EVERY: Duration = Duration::from_millis(250);
++
+ /// A block's texture seen from above and from the side, each 8 x 8 texels of RGB, and the top's
+ /// average.
+ #[derive(Clone)]
+@@ -419,6 +460,9 @@ pub struct MapPatch {
+     /// What colours each face: 0 nothing (the texels are final), 1 the biome's grass, 2 its foliage.
+     pub top_kind: u8,
+     pub side_kind: u8,
++    /// The share of the top texture's pixels that are drawn (Diorama counts a solid block whose
++    /// texture covers less than 0.55 as see-through glass).
++    pub coverage: f32,
+ }
+ /// The colour the biome gives grass and foliage, per 4 x 4 blocks of a chunk (16 squares, row by row).
+ pub type TileTints = [[[u8; 3]; 2]; 16];
+@@ -433,9 +477,13 @@ impl MapPatch {
+                 *s += u32::from(*c);
+             }
+         }
+-        Self { top, side, avg: [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8], top_kind: 0, side_kind: 0 }
++        Self { top, side, avg: [(sum[0] / 64) as u8, (sum[1] / 64) as u8, (sum[2] / 64) as u8], top_kind: 0, side_kind: 0, coverage: 1.0 }
+     }
+     /// The same, with faces the biome still colours.
++    pub fn with_coverage(mut self, coverage: f32) -> Self {
++        self.coverage = coverage;
++        self
++    }
+     pub fn with_kinds(mut self, top_kind: u8, side_kind: u8) -> Self {
+         self.top_kind = top_kind;
+         self.side_kind = side_kind;
+@@ -1240,6 +1288,185 @@ fn bake_xaero(
+     out
+ }
+ 
++impl Minimap {
++    /// The Diorama map: takes the tiles the thread baked, asks for the next one, and composes the
++    /// image around the player (at height `y`) when it changed. True when it did.
++    pub fn dio_update(&mut self, world: &World, facts: &BlockFacts, view: View, y: f64) -> bool {
++        use crate::diorama_bake::{DEFAULT, Looks, Snap, Source, TILE_UNITS, TileKey};
++        let style = DEFAULT;
++        let now = Instant::now();
++        // the thread: one tile at a time, the main thread never waits on it
++        if self.dio.jobs.is_none() {
++            let (jobs, rx) = mpsc::channel::<DioJob>();
++            let (tx, done) = mpsc::channel();
++            let spawned = std::thread::Builder::new().name("kirana-diorama".into()).spawn(move || {
++                while let Ok(job) = rx.recv() {
++                    let pixels = crate::diorama_bake::bake(job.key, &job.source, &job.looks, DEFAULT, true);
++                    if tx.send((job.key, pixels, job.chunks)).is_err() {
++                        break;
++                    }
++                }
++            });
++            if spawned.is_ok() {
++                self.dio.jobs = Some(jobs);
++                self.dio.done = Some(done);
++            }
++        }
++        if let Some(done) = &self.dio.done {
++            while let Ok((key, pixels, chunks)) = done.try_recv() {
++                self.dio.tiles.insert(key, DioTile { pixels, chunks, at: now, stale: false });
++                self.dio.pending = None;
++                self.dio.dirty = true;
++            }
++        }
++        // the block looks, again when more textures came (at most every 2 seconds)
++        if self.dio.looks.is_none()
++            || (self.textures.len() != self.dio.looks_textures && self.dio.looks_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)))
++        {
++            self.dio.looks = Some(Arc::new(Looks::build(facts, &self.textures)));
++            self.dio.looks_textures = self.textures.len();
++            self.dio.looks_at = Some(now);
++            for t in self.dio.tiles.values_mut() {
++                t.stale = true;
++            }
++        }
++        let (cu, cv) = (view.x, style.v(y, view.z));
++        let shown = f64::from(view.blocks_per_pixel) * FLAT_SIZE;
++        let reach = shown * 0.75 + 8.0;
++        let units = f64::from(TILE_UNITS);
++        let (u0, u1) = (((cu - reach) / units).floor() as i32, ((cu + reach) / units).floor() as i32);
++        let (v0, v1) = (((cv - reach) / units).floor() as i32, ((cv + reach) / units).floor() as i32);
++        let mut needed: Vec<TileKey> = (u0..=u1).flat_map(|tu| (v0..=v1).map(move |tv| TileKey { tu, tv })).collect();
++        let centre = |k: &TileKey| (f64::from(k.tu) + 0.5, f64::from(k.tv) + 0.5);
++        needed.sort_by(|a, b| {
++            let d = |k: &TileKey| {
++                let (a, b) = centre(k);
++                (a - cu / units).powi(2) + (b - cv / units).powi(2)
++            };
++            d(a).total_cmp(&d(b))
++        });
++        let (min_y, max_y) = (world.shape.min_y, world.shape.min_y + world.shape.height);
++        let present = |k: &TileKey| k.chunks(&style, min_y, max_y).filter(|c| world.chunks.contains_key(c)).count();
++        // more chunks around a tile than it was baked with (the world loading in): bake it again
++        if self.dio.checked_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
++            self.dio.checked_at = Some(now);
++            for k in &needed {
++                let n = present(k);
++                if let Some(t) = self.dio.tiles.get_mut(k)
++                    && n > t.chunks
++                {
++                    t.stale = true;
++                }
++            }
++        }
++        if self.dio.pending.is_none()
++            && let (Some(jobs), Some(looks)) = (&self.dio.jobs, &self.dio.looks)
++        {
++            let next = needed
++                .iter()
++                .find(|k| !self.dio.tiles.contains_key(k))
++                .or_else(|| needed.iter().find(|k| self.dio.tiles.get(k).is_some_and(|t| t.stale)))
++                .or_else(|| needed.iter().find(|k| self.dio.tiles.get(k).is_some_and(|t| t.at.elapsed() >= DIO_REBAKE)))
++                .copied();
++            if let Some(key) = next {
++                let mut source = Source { chunks: Default::default(), min_y, max_y };
++                for c in key.chunks(&style, min_y, max_y) {
++                    if let Some(chunk) = world.chunks.get(&c) {
++                        source.chunks.insert(c, Arc::new(Snap::of(chunk, self.tile_tints.get(&c).copied())));
++                    }
++                }
++                let chunks = source.chunks.len();
++                if chunks > 0 && jobs.send(DioJob { key, source, looks: looks.clone(), chunks }).is_ok() {
++                    self.dio.pending = Some(key);
++                }
++            }
++        }
++        // the image: twice the shown width around the player, so turning only turns where it is read
++        let width = shown * 2.0;
++        let room = shown * (2.0 - std::f64::consts::SQRT_2) / 2.0 * 0.8;
++        let moved = self.dio.at.is_none_or(|(u, v, w)| w != width || (u - cu).abs() > room || (v - cv).abs() > room);
++        let due = self.dio.dirty && self.dio.composed_at.is_none_or(|t| t.elapsed() >= DIO_COMPOSE_EVERY);
++        if !moved && !due && self.side == SIZE && self.composed.is_some_and(|c| c.diorama) {
++            return false;
++        }
++        self.dio.dirty = false;
++        self.dio.composed_at = Some(now);
++        self.composed = Some(view);
++        self.side = SIZE;
++        self.image.resize(SIZE * SIZE * 4, 0);
++        let texel = width / SIZE as f64;
++        let (cu, cv) = ((cu / texel).round() * texel, (cv / texel).round() * texel);
++        self.dio.at = Some((cu, cv, width));
++        let ppu = f64::from(crate::diorama_bake::PIXELS_PER_UNIT);
++        let tp = crate::diorama_bake::TILE_PIXELS as i64;
++        let (x0, y0) = (cu - width / 2.0, cv - width / 2.0);
++        for j in 0..SIZE {
++            let v = y0 + (j as f64 + 0.5) * texel;
++            let py = (v * ppu).floor() as i64;
++            let tv = py.div_euclid(tp);
++            let row = py.rem_euclid(tp) as usize;
++            let mut last: (i64, Option<&DioTile>) = (i64::MIN, None);
++            for i in 0..SIZE {
++                let u = x0 + (i as f64 + 0.5) * texel;
++                let px = (u * ppu).floor() as i64;
++                let tu = px.div_euclid(tp);
++                if last.0 != tu {
++                    last = (tu, self.dio.tiles.get(&TileKey { tu: tu as i32, tv: tv as i32 }));
++                }
++                let o = (j * SIZE + i) * 4;
++                let p = last.1.map_or(0, |t| t.pixels[row * tp as usize + px.rem_euclid(tp) as usize]);
++                if p >> 24 == 0 {
++                    self.image[o..o + 4].copy_from_slice(&UNKNOWN);
++                } else {
++                    self.image[o..o + 4].copy_from_slice(&[(p & 255) as u8, (p >> 8 & 255) as u8, (p >> 16 & 255) as u8, 255]);
++                }
++            }
++        }
++        true
++    }
++
++    /// The Diorama map's facing on the screen: the map-space directions of the screen's up and
++    /// right (unit). Turning with the player, up is the way the player looks, as it lies on the
++    /// tilted picture (`MinimapHud.turn`); else north.
++    pub fn dio_axes(view: &View) -> ([f64; 2], [f64; 2]) {
++        let sin = crate::diorama_bake::DEFAULT.sin();
++        let f = if view.rotate {
++            let y = f64::from(view.yaw).to_radians();
++            let (du, dv) = (-y.sin(), y.cos() * sin);
++            let l = (du * du + dv * dv).sqrt().max(1e-9);
++            [du / l, dv / l]
++        } else {
++            [0.0, -1.0]
++        };
++        (f, [-f[1], f[0]])
++    }
++
++    /// The shown square on the Diorama image, as fractions of its side: the screen's top left,
++    /// top right, bottom right and bottom left corners. `y` is the player's height.
++    pub fn dio_corners(&self, view: &View, y: f64) -> Option<[[f32; 2]; 4]> {
++        let (iu, iv, width) = self.dio.at?;
++        let style = crate::diorama_bake::DEFAULT;
++        let (cu, cv) = (view.x, style.v(y, view.z));
++        let h = f64::from(view.blocks_per_pixel) * FLAT_SIZE / 2.0;
++        let (f, r) = Self::dio_axes(view);
++        Some([(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(sx, sy): (f64, f64)| {
++            let u = cu + h * (sx * r[0] - sy * f[0]);
++            let v = cv + h * (sx * r[1] - sy * f[1]);
++            [((u - iu) / width + 0.5) as f32, ((v - iv) / width + 0.5) as f32]
++        }))
++    }
++
++    /// Where a point of the world is on the Diorama minimap, in screen pixels from its centre (x
++    /// right, y down), for a minimap `size` pixels wide: `d` is from the player, in blocks.
++    pub fn dio_offset(view: &View, d: [f64; 3], size: f32) -> (f32, f32) {
++        let style = crate::diorama_bake::DEFAULT;
++        let (du, dv) = (d[0], d[2] * style.sin() - d[1] * style.cos());
++        let (f, r) = Self::dio_axes(view);
++        let k = f64::from(size) / (f64::from(view.blocks_per_pixel) * FLAT_SIZE);
++        (((du * r[0] + dv * r[1]) * k) as f32, (-(du * f[0] + dv * f[1]) * k) as f32)
++    }
++}
++
+ /// Chunk offsets at Chebyshev distance `ring`.
+ fn ring_offsets(ring: i32) -> impl Iterator<Item = (i32, i32)> {
+     (-ring..=ring).flat_map(move |dz| {
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index b34994ff..f14dfc39 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -211,6 +211,55 @@ impl Game<'_> {
+             batch.text(atlas, &text, (cx - tw / 2.0).round(), ty + 2.0, rgba(255, 255, 255, 255), true);
+         }
+     }
++    /// Over the Diorama minimap: its frame, the mobs (Xaero's radar dots), N E S W on the frame
++    /// where those directions leave it (Diorama's turned compass), and the coordinates under it.
++    fn draw_dio_extras(&self, batch: &mut HudBatch, view: &View, (mx, my, size): (f32, f32, f32), eye_y: f64) {
++        use horizon_client::hud::rgba;
++        let atlas = &self.gui.atlas;
++        let (cx, cy, half) = (mx + size / 2.0, my + size / 2.0, size / 2.0);
++        let f = rgba(20, 18, 24, 230);
++        batch.fill(atlas, mx - 1.0, my - 1.0, size + 2.0, 2.0, f);
++        batch.fill(atlas, mx - 1.0, my + size - 1.0, size + 2.0, 2.0, f);
++        batch.fill(atlas, mx - 1.0, my - 1.0, 2.0, size + 2.0, f);
++        batch.fill(atlas, mx + size - 1.0, my - 1.0, 2.0, size + 2.0, f);
++        for m in self.mobs.iter().filter(|m| !m.removed) {
++            let d = [m.position.x - view.x, m.position.y - eye_y, m.position.z - view.z];
++            let dy = d[1].abs() as f32;
++            if dy > 24.0 || d[0].abs() > 200.0 || d[2].abs() > 200.0 {
++                continue;
++            }
++            let (ox, oy) = minimap::Minimap::dio_offset(view, d, size);
++            if ox.abs() > half - 4.0 || oy.abs() > half - 4.0 {
++                continue;
++            }
++            let fade = (1.0 - (dy - 8.0).max(0.0) / 16.0).clamp(0.25, 1.0);
++            let a = (255.0 * fade) as u8;
++            let colour = match m.category() {
++                "monster" => rgba(255, 70, 70, a),
++                "water_creature" | "water_ambient" | "axolotls" | "underground_water_creature" => rgba(90, 170, 255, a),
++                _ => rgba(245, 245, 245, a),
++            };
++            let (dx, dy) = ((cx + ox).round(), (cy + oy).round());
++            batch.fill(atlas, dx - 1.5, dy - 1.5, 3.0, 3.0, rgba(0, 0, 0, (150.0 * fade) as u8));
++            batch.fill(atlas, dx - 1.0, dy - 1.0, 2.0, 2.0, colour);
++        }
++        for (label, d) in [("N", [0.0, 0.0, -1.0]), ("E", [1.0, 0.0, 0.0]), ("S", [0.0, 0.0, 1.0]), ("W", [-1.0, 0.0, 0.0])] {
++            let (dx, dy) = minimap::Minimap::dio_offset(view, d, 1.0);
++            let m = dx.abs().max(dy.abs()).max(1e-6);
++            let (px, py) = (cx + dx / m * (half - 5.0), cy + dy / m * (half - 5.0));
++            let tw = HudBatch::text_width(atlas, label);
++            batch.fill(atlas, (px - tw / 2.0 - 2.0).round(), (py - 5.0).round(), tw + 4.0, 10.0, rgba(0, 0, 0, 130));
++            let colour = if label == "N" { rgba(255, 90, 90, 255) } else { rgba(255, 255, 255, 255) };
++            batch.text(atlas, label, (px - tw / 2.0).round(), (py - 4.0).round(), colour, true);
++        }
++        if let Some(p) = self.player.as_ref() {
++            let text = format!("{}, {}, {}", p.position.x.floor() as i64, p.position.y.floor() as i64, p.position.z.floor() as i64);
++            let tw = HudBatch::text_width(atlas, &text);
++            let ty = (my + size + 2.0).round();
++            batch.fill(atlas, (cx - tw / 2.0 - 3.0).round(), ty, tw + 6.0, 11.0, rgba(0, 0, 0, 110));
++            batch.text(atlas, &text, (cx - tw / 2.0).round(), ty + 2.0, rgba(255, 255, 255, 255), true);
++        }
++    }
+     /// The minimap shown: a native mod's (`native_minimap`).
+     fn minimap_wanted(&self) -> Option<mod_api::Minimap> {
+         if let Some(m) = self.native_minimap_now() {
+@@ -227,7 +276,7 @@ impl Game<'_> {
+             blocks_per_pixel: m.zoom * if m.big { 1.0 } else { 1.0 },
+             // the small map turns with the player, square (Xaero's); the diorama stays round; the big map faces north
+             rotate: !m.big,
+-            round: !m.big && m.diorama,
++            round: false,
+         })
+     }
+     /// Refresh the minimap's tiles within the frame budget, recompose its
+@@ -286,7 +335,13 @@ impl Game<'_> {
+         }
+         let scanned_in = timing_started.elapsed();
+         let compose_started = std::time::Instant::now();
+-        let composed = self.extras.minimap.compose(view);
++        // the Diorama map: tiles traced on a thread of their own (diorama_bake), composed here
++        let composed = if view.diorama {
++            let y = self.player.as_ref().map_or(64.0, |p| p.position.y);
++            self.extras.minimap.dio_update(&self.world, self.res.facts(), view, y)
++        } else {
++            self.extras.minimap.compose(view)
++        };
+         map_timing(scanned_in, composed.then(|| compose_started.elapsed()));
+         if !composed {
+             return;
+@@ -376,6 +431,32 @@ impl Game<'_> {
+                 let k = map_size / self.extras.minimap.side.max(1) as f32;
+                 (ox * k, oy * k)
+             });
++            // the Diorama map: its picture read turned (Diorama's MinimapHud turns it the same way)
++            if view.diorama
++                && let Some(y) = self.player.as_ref().map(|p| p.position.y)
++                && let Some(uv) = self.extras.minimap.dio_corners(&view, y)
++            {
++                let s = map_size;
++                let (mx, my) = if self.kirana_hud.map.big {
++                    (((batch.width - s) / 2.0).round(), ((batch.height - s) / 2.0 - 17.0).max(2.0).round())
++                } else {
++                    corners.place(map_corner, s, s)
++                };
++                let (du, dv) = (image.u1 - image.u0, image.v1 - image.v0);
++                batch.quad([[mx, my], [mx + s, my], [mx + s, my + s], [mx, my + s]], uv.map(|[a, b]| [image.u0 + a * du, image.v0 + b * dv]), u32::MAX);
++                if let Some(r) = atlas.sprites.get("map/decorations/player").copied() {
++                    // up the screen when the map turns, else the player's look on the north-up picture
++                    let a = if view.rotate { 180f32 } else { view.yaw + 360.0 };
++                    let (sa, ca) = a.to_radians().sin_cos();
++                    let (ax, ay, h) = (mx + s / 2.0, my + s / 2.0, 4.0);
++                    let p = |dx: f32, dy: f32| [ax + dx * ca - dy * sa, ay + dx * sa + dy * ca];
++                    batch.quad([p(-h, h), p(h, h), p(h, -h), p(-h, -h)], [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]], u32::MAX);
++                }
++                self.draw_dio_extras(batch, &view, (mx, my, s), y);
++                self.draw_pvp_hud(batch, &mut corners);
++                self.native_render_gui_post(batch, &mut corners);
++                return;
++            }
+             // the turning Xaero-style map: its north-facing image read turned (no redraw for a turn)
+             if view.xaero
+                 && view.rotate
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 3ae41019..12c7ae99 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -122,7 +122,7 @@ pub(super) struct MapState {
+ }
+ impl Default for MapState {
+     fn default() -> Self {
+-        Self { big: false, zoom: 1.0, diorama: false, pan: [0.0; 2], dragging: false }
++        Self { big: false, zoom: 1.0, diorama: true, pan: [0.0; 2], dragging: false }
+     }
+ }
+ 
+diff --git a/crates/horizon-client/src/game/modding/native_block_sprites.rs b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+index 623ce3fc..5fbc953f 100644
+--- a/crates/horizon-client/src/game/modding/native_block_sprites.rs
++++ b/crates/horizon-client/src/game/modding/native_block_sprites.rs
+@@ -178,6 +178,15 @@ impl Game<'_> {
+             .collect();
+         let pixels = self.sprite_pixels(&refs).unwrap_or_default();
+         // 8 x 8 texels of a sprite: opaque pixels averaged, holes (leaves) dark
++        // the share of a sprite's pixels that are drawn (Diorama's see-through rule)
++        let coverage = |i: usize| -> f32 {
++            let Some(Some(px)) = pixels.get(i) else { return 1.0 };
++            let total = px.len() / 4;
++            if total == 0 {
++                return 1.0;
++            }
++            px.chunks_exact(4).filter(|p| p[3] >= 128).count() as f32 / total as f32
++        };
+         let patch = |i: usize, tint: Option<u32>| -> Option<[[u8; 3]; 64]> {
+             let px = pixels.get(i)?.as_ref()?;
+             let side = ((px.len() / 4) as f64).sqrt() as usize;
+@@ -246,7 +255,7 @@ impl Game<'_> {
+                     }
+                 };
+                 let ((tk, tfix), (sk, sfix)) = (classify(top.1), classify(side.1));
+-                Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tfix)?, patch(side.0, sfix)?).with_kinds(tk, sk)))
++                Some((*state, horizon_client::minimap::MapPatch::new(patch(top.0, tfix)?, patch(side.0, sfix)?).with_kinds(tk, sk).with_coverage(coverage(top.0))))
+             })
+             .collect()
+     }
