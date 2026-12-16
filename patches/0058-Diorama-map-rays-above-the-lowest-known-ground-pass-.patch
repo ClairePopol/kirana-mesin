@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:48:33 +0700
+Subject: [PATCH] Diorama map: rays above the lowest known ground pass through
+ chunks not loaded yet (TileBaker.passesMissing), so a server's map fills in
+
+---
+ crates/horizon-client-render/src/diorama_bake.rs | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/horizon-client-render/src/diorama_bake.rs b/crates/horizon-client-render/src/diorama_bake.rs
+index 4750af03..9c9a56d4 100644
+--- a/crates/horizon-client-render/src/diorama_bake.rs
++++ b/crates/horizon-client-render/src/diorama_bake.rs
+@@ -444,6 +444,10 @@ struct Baker<'a> {
+     start_y: i32,
+     limit_y: i32,
+     ray_top: i32,
++    /// Rays at or above this height pass through chunks the map has no data for, as air
++    /// (`TileBaker.passesMissing`): above the lowest ground the chunks around show, a ray in the
++    /// sky over a chunk not loaded yet (a server sends only those near) goes on to the ground.
++    missing_top: i32,
+     depth_origin: f64,
+     sky_at_corner: FxHashMap<(i32, i32, i32), f32>,
+     last: Option<((i32, i32), &'a Snap)>,
+@@ -468,6 +472,12 @@ impl<'a> Baker<'a> {
+             .max()
+             .unwrap_or(source.min_y)
+             .min(source.max_y);
++        let missing_top = key
++            .chunks(&style, source.min_y, source.max_y)
++            .filter_map(|c| source.chunks.get(&c).map(|s| s.top))
++            .min()
++            .unwrap_or(source.max_y)
++            .max(source.min_y);
+         let start_y = top;
+         let origin_z = (key.min_v() + f64::from(start_y) * cos) / sin;
+         Self {
+@@ -483,6 +493,7 @@ impl<'a> Baker<'a> {
+             start_y,
+             limit_y: source.min_y,
+             ray_top: top,
++            missing_top,
+             depth_origin: -(sin * f64::from(start_y) + cos * origin_z),
+             sky_at_corner: FxHashMap::default(),
+             last: None,
+@@ -639,7 +650,10 @@ impl<'a> Baker<'a> {
+         while by >= self.limit_y {
+             let mut id = self.state(x, by, bz);
+             if id == UNKNOWN {
+-                return false;
++                if by < self.missing_top {
++                    return false;
++                }
++                id = 0;
+             }
+             if id as usize >= self.looks.kind.len() {
+                 id = 0;
