@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:07:01 +0700
+Subject: [PATCH 47/48] Minimap: Xaero-style square map (block colours, slopes,
+ water depth, light, radar, compass, coords)
+
+---
+ crates/horizon-client-render/src/minimap.rs   | 134 +++++++++++++++++-
+ crates/horizon-client/src/extras_hud.rs       |   3 +-
+ .../src/game/interface/extras.rs              |  74 +++++++++-
+ .../src/game/interface/kirana_hud.rs          |   2 +-
+ 4 files changed, 206 insertions(+), 7 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 9d8508b1..6ca794e7 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -245,6 +245,11 @@ pub struct View {
+     pub round: bool,
+     /// Kirana's diorama: the land drawn as a model on a table, seen at an angle.
+     pub diorama: bool,
++    /// Kirana's flat map in the look of Xaero's Minimap: each block's own texture colour with its
++    /// biome's tint, slopes and depth shaded smoothly, water by its depth, darker at night.
++    pub xaero: bool,
++    /// How lit the land is (1 day, about 0.4 at midnight), for the Xaero-style map.
++    pub light: f32,
+ }
+ impl View {
+     /// Whether the image for `self` would look different from `other`'s.
+@@ -259,6 +264,8 @@ impl View {
+             || self.rotate != other.rotate
+             || self.round != other.round
+             || self.diorama != other.diorama
++            || self.xaero != other.xaero
++            || (self.light - other.light).abs() > 0.02
+             || self.blocks_per_pixel != other.blocks_per_pixel
+     }
+     /// The world's right and forward directions as the map's x and up.
+@@ -532,6 +539,10 @@ impl Minimap {
+             self.compose_diorama(view);
+             return true;
+         }
++        if view.xaero {
++            self.compose_xaero(view);
++            return true;
++        }
+         let (r, f) = view.axes();
+         let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / side as f64;
+         let half = side as f64 / 2.0;
+@@ -929,6 +940,125 @@ impl Minimap {
+         }
+     }
+ }
++/// The column at (x, z) and its index in its tile, keeping the last tile looked at.
++fn xaero_column<'a>(tiles: &'a FxHashMap<(i32, i32), Tile>, cache: &mut Option<((i32, i32), &'a Tile)>, x: i32, z: i32) -> Option<(&'a Tile, usize)> {
++    let key = (x >> 4, z >> 4);
++    let tile = match *cache {
++        Some((k, t)) if k == key => t,
++        _ => {
++            let t = tiles.get(&key)?;
++            *cache = Some((key, t));
++            t
++        }
++    };
++    Some((tile, ((z & 15) * 16 + (x & 15)) as usize))
++}
++
++/// Water's colour on the Xaero-style map (vanilla's default water tint over its grey texture).
++const XAERO_WATER: [u8; 3] = [52, 92, 196];
++
++impl Minimap {
++    /// The flat map as Xaero's Minimap draws it: the top block's own texture colour (grass, leaves and
++    /// the like in their biome's tint, flowers in theirs), lighter where the land rises toward the
++    /// north-west and darker where it falls, a little darker the lower it lies, water clear over
++    /// shallows and deep blue over depth, all dimmed by night.
++    fn compose_xaero(&mut self, view: View) {
++        let side = self.side;
++        let (r, f) = view.axes();
++        let bpp = f64::from(view.blocks_per_pixel) * FLAT_SIZE / side as f64;
++        let half = side as f64 / 2.0;
++        let light = view.light.clamp(0.25, 1.0);
++        let mut missing: Vec<(u32, [i32; 3])> = Vec::new();
++        let center_h = {
++            let (x, z) = (view.x.floor() as i32, view.z.floor() as i32);
++            self.tiles.get(&(x >> 4, z >> 4)).map_or(64, |t| t.height[((z & 15) * 16 + (x & 15)) as usize])
++        };
++        let tiles = &self.tiles;
++        let textures = &self.textures;
++        let tints_of = &self.tile_tints;
++        let mut cache: Option<((i32, i32), &Tile)> = None;
++        for j in 0..side {
++            for i in 0..side {
++                let o = (j * side + i) * 4;
++                if i < 2 || j < 2 || i >= side - 2 || j >= side - 2 {
++                    self.image[o..o + 4].copy_from_slice(&BORDER);
++                    continue;
++                }
++                let (u, v) = (i as f64 + 0.5 - half, j as f64 + 0.5 - half);
++                let wx = view.x + bpp * (u * r[0] - v * f[0]);
++                let wz = view.z + bpp * (u * r[1] - v * f[1]);
++                let (x, z) = (wx.floor() as i32, wz.floor() as i32);
++                let Some((t, k)) = xaero_column(tiles, &mut cache, x, z) else {
++                    self.image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
++                };
++                let color = t.color[k];
++                if color & !WALL == 0 {
++                    self.image[o..o + 4].copy_from_slice(&UNKNOWN);
++                    continue;
++                }
++                let h = t.height[k];
++                let tint = tints_of.get(&(x >> 4, z >> 4)).map_or([GRASS_DEFAULT, FOLIAGE_DEFAULT], |tt| tt[(((z & 15) >> 2) * 4 + ((x & 15) >> 2)) as usize]);
++                // the block's colour: its texture where known, else the map item's
++                let block = |state: u32, missing: &mut Vec<(u32, [i32; 3])>| -> Option<[u8; 3]> {
++                    match textures.get(&state) {
++                        Some(p) => Some(match face_tint(p.top_kind, &tint) {
++                            Some(c) => [(u32::from(p.avg[0]) * u32::from(c[0]) / 255) as u8, (u32::from(p.avg[1]) * u32::from(c[1]) / 255) as u8, (u32::from(p.avg[2]) * u32::from(c[2]) / 255) as u8],
++                            None => p.avg,
++                        }),
++                        None => {
++                            missing.push((state, [x, i32::from(h), z]));
++                            None
++                        }
++                    }
++                };
++                let mut rgb = if color == WATER {
++                    // clear over shallows (the ground shows through), deep blue over depth
++                    let d = f32::from(t.depth[k]).min(12.0);
++                    let floor = (t.decor[k] > 0).then(|| t.ground_color[k]).unwrap_or(0);
++                    let under = if floor != 0 { packed_rgba(floor & !WALL, 1) } else { [40, 60, 90, 255] };
++                    let a = (0.45 + d * 0.05).min(0.95);
++                    [0, 1, 2].map(|c| (f32::from(XAERO_WATER[c]) * a + f32::from(under[c]) * (1.0 - a)) as u8)
++                } else {
++                    let ground = if t.decor[k] > 0 {
++                        // a flower shows its own colour; grass tufts and ferns show the ground under them
++                        let plant = textures.get(&t.state[k]);
++                        if plant.is_some_and(|p| p.top_kind == 0) { block(t.state[k], &mut missing) } else { None }
++                    } else {
++                        None
++                    };
++                    ground.or_else(|| block(t.state[k], &mut missing)).unwrap_or_else(|| {
++                        let c = packed_rgba(color & !WALL, 2);
++                        [c[0], c[1], c[2]]
++                    })
++                };
++                if color != WATER {
++                    // slopes: the land toward the north-west lit, away from it shaded (smooth, as Xaero's)
++                    let mut near = |dx: i32, dz: i32| xaero_column(tiles, &mut cache, x + dx, z + dz).filter(|(t, k)| t.color[*k] & !WALL != 0).map_or(h, |(t, k)| t.height[k]);
++                    let hn = near(0, -1);
++                    let hw = near(-1, 0);
++                    let slope = (f32::from(h) - (f32::from(hn) + f32::from(hw)) * 0.5).clamp(-4.0, 4.0);
++                    let mut shade = 1.0 + slope * 0.07;
++                    // depth: lower land a little darker than where the player stands
++                    shade *= (1.0 + f32::from(h - center_h) * 0.004).clamp(0.82, 1.08);
++                    rgb = rgb.map(|c| (f32::from(c) * shade).clamp(0.0, 255.0) as u8);
++                }
++                if color & WALL != 0 {
++                    rgb = rgb.map(|c| (u32::from(c) * 3 / 5) as u8);
++                }
++                let lit = rgb.map(|c| (f32::from(c) * light) as u8);
++                self.image[o..o + 4].copy_from_slice(&[lit[0], lit[1], lit[2], 255]);
++            }
++        }
++        // the textures and tints still missing are asked for (the diorama's loader brings them)
++        for (state, at) in missing {
++            if self.asked.insert(state) {
++                self.wanted.entry(state).or_insert(at);
++            }
++        }
++    }
++}
++
+ /// Chunk offsets at Chebyshev distance `ring`.
+ fn ring_offsets(ring: i32) -> impl Iterator<Item = (i32, i32)> {
+     (-ring..=ring).flat_map(move |dz| {
+@@ -1184,6 +1314,8 @@ mod tests {
+             blocks_per_pixel: 1.0,
+             round: false,
+             diorama: false,
++            xaero: false,
++            light: 1.0,
+         };
+         assert!(map.compose(view));
+         assert!(!map.compose(view), "the same view is not recomposed");
+@@ -1268,7 +1400,7 @@ mod diorama_tests {
+     #[test]
+     fn the_diorama_stands_the_land_up() {
+         let mut m = land();
+-        let view = View { x: 0.0, z: 0.0, yaw: 0.0, rotate: false, blocks_per_pixel: 1.0, round: false, diorama: true };
++        let view = View { x: 0.0, z: 0.0, yaw: 0.0, rotate: false, blocks_per_pixel: 1.0, round: false, diorama: true, xaero: false, light: 1.0 };
+         assert!(m.compose(view));
+         assert_eq!(m.image.len(), SIZE * SIZE * 4);
+         // the middle shows land, not the background
+diff --git a/crates/horizon-client/src/extras_hud.rs b/crates/horizon-client/src/extras_hud.rs
+index 1abc70b7..eae49194 100644
+--- a/crates/horizon-client/src/extras_hud.rs
++++ b/crates/horizon-client/src/extras_hud.rs
+@@ -31,7 +31,7 @@ pub fn draw_minimap(
+     atlas: &HudAtlas,
+     corners: &mut Corners,
+     look: &MinimapLook,
+-) {
++) -> (f32, f32) {
+     let MinimapLook {
+         corner,
+         size,
+@@ -84,6 +84,7 @@ pub fn draw_minimap(
+             true,
+         );
+     }
++    (x, y)
+ }
+ 
+ /// A box of text lines (a mod's HUD panel): `(text, 0xRRGGBB)` each.
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index e6423867..f31fd035 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -129,9 +129,70 @@ impl Game<'_> {
+             blocks_per_pixel: m.blocks_per_pixel,
+             round: m.round,
+             diorama: self.native_minimap_now().is_none() && horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.diorama && super::kirana_hud::feature_on("diorama"),
++            xaero: false,
++            light: 1.0,
+         };
++        // Kirana's flat map looks like Xaero's Minimap: its colours, slopes, water and the night's dark
++        let view = if self.kirana_map_style() && !view.diorama { View { xaero: true, light: self.kirana_map_light(), ..view } } else { view };
+         Some((m.corner, m.size, view))
+     }
++    /// Kirana's own minimap shows (not a mod's): its flat map is drawn in Xaero's look.
++    fn kirana_map_style(&self) -> bool {
++        horizon_client::level_loading::kirana_mode() && self.native_minimap_now().is_none()
++    }
++    /// How lit the land is for the Xaero-style map: full by day, about 0.4 at midnight; the Nether
++    /// and the End are always lit.
++    fn kirana_map_light(&self) -> f32 {
++        if self.world.shape.has_ceiling || self.dim != super::Dim::Overworld {
++            return 1.0;
++        }
++        let t = self.world.day_time.rem_euclid(24000) as f32;
++        let c = ((t - 6000.0) / 24000.0 * std::f32::consts::TAU).cos();
++        0.4 + 0.6 * (c * 1.6 + 0.55).clamp(0.0, 1.0)
++    }
++    /// Around the small Xaero-style map: N, E, S and W on its edges (they turn with it), the mobs
++    /// near as dots (hostile red, water blue, the rest white), and the player's coordinates below.
++    fn draw_xaero_extras(&self, batch: &mut HudBatch, view: &View, (mx, my, size): (f32, f32, f32)) {
++        use horizon_client::hud::rgba;
++        let atlas = &self.gui.atlas;
++        let (cx, cy, half) = (mx + size / 2.0, my + size / 2.0, size / 2.0);
++        // the mobs, under the letters
++        let k = size / self.extras.minimap.side.max(1) as f32;
++        for m in self.mobs.iter().filter(|m| !m.removed) {
++            let (dx, dz) = (m.position.x - view.x, m.position.z - view.z);
++            if dx.abs() > 160.0 || dz.abs() > 160.0 {
++                continue;
++            }
++            let (ox, oy) = self.extras.minimap.offset_of(view, dx, dz, m.position.y as f32);
++            let (ox, oy) = (ox * k, oy * k);
++            if ox.abs() > half - 4.0 || oy.abs() > half - 4.0 {
++                continue;
++            }
++            let colour = match m.category() {
++                "monster" => rgba(255, 70, 70, 255),
++                "water_creature" | "water_ambient" | "axolotls" | "underground_water_creature" => rgba(90, 170, 255, 255),
++                _ => rgba(245, 245, 245, 255),
++            };
++            batch.fill(atlas, (cx + ox - 2.0).round(), (cy + oy - 2.0).round(), 4.0, 4.0, rgba(0, 0, 0, 160));
++            batch.fill(atlas, (cx + ox - 1.5).round(), (cy + oy - 1.5).round(), 3.0, 3.0, colour);
++        }
++        let (nx, ny) = view.north();
++        for (label, (dx, dy)) in [("N", (nx, ny)), ("E", (-ny, nx)), ("S", (-nx, -ny)), ("W", (ny, -nx))] {
++            let m = dx.abs().max(dy.abs()).max(1e-3);
++            let (px, py) = (cx + dx / m * (half - 5.0), cy + dy / m * (half - 5.0));
++            let tw = HudBatch::text_width(atlas, label);
++            batch.fill(atlas, (px - tw / 2.0 - 2.0).round(), (py - 5.0).round(), tw + 4.0, 10.0, rgba(0, 0, 0, 130));
++            let colour = if label == "N" { rgba(255, 90, 90, 255) } else { rgba(255, 255, 255, 255) };
++            batch.text(atlas, label, (px - tw / 2.0).round(), (py - 4.0).round(), colour, true);
++        }
++        if let Some(p) = self.player.as_ref() {
++            let text = format!("{}, {}, {}", p.position.x.floor() as i64, p.position.y.floor() as i64, p.position.z.floor() as i64);
++            let tw = HudBatch::text_width(atlas, &text);
++            let ty = (my + size + 2.0).round();
++            batch.fill(atlas, (cx - tw / 2.0 - 3.0).round(), ty, tw + 6.0, 11.0, rgba(0, 0, 0, 110));
++            batch.text(atlas, &text, (cx - tw / 2.0).round(), ty + 2.0, rgba(255, 255, 255, 255), true);
++        }
++    }
+     /// The minimap shown: a native mod's (`native_minimap`).
+     fn minimap_wanted(&self) -> Option<mod_api::Minimap> {
+         if let Some(m) = self.native_minimap_now() {
+@@ -146,8 +207,9 @@ impl Game<'_> {
+             corner: if m.big { Corner::TopLeft } else { self.settings.extras.minimap_corner },
+             size: if m.big { (self.gui_size().1 - 40.0).clamp(120.0, 400.0).floor() } else { 100.0 },
+             blocks_per_pixel: m.zoom * if m.big { 1.0 } else { 1.0 },
+-            rotate: self.settings.extras.minimap_rotate,
+-            round: !m.big,
++            // the small map turns with the player, square (Xaero's); the diorama stays round; the big map faces north
++            rotate: !m.big,
++            round: !m.big && m.diorama,
+         })
+     }
+     /// Refresh the minimap's tiles within the frame budget, recompose its
+@@ -288,7 +350,8 @@ impl Game<'_> {
+             image.u1 = image.u0 + (image.u1 - image.u0) * part;
+             image.v1 = image.v0 + (image.v1 - image.v0) * part;
+             let arrow = view.arrow(view.yaw);
+-            let north = view.shows_north().then(|| view.north());
++            // the Xaero-style map writes all four letters itself (draw_xaero_extras)
++            let north = (view.shows_north() && !view.xaero).then(|| view.north());
+             // the player's arrow stands where the player is on the image (the map may be dragged)
+             let arrow_off = self.player.as_ref().map_or((0.0, 0.0), |p| {
+                 let (ox, oy) = self.extras.minimap.offset_of(&view, p.position.x - view.x, p.position.z - view.z, p.position.y as f32);
+@@ -304,7 +367,10 @@ impl Game<'_> {
+                 north,
+                 centered: horizon_client::level_loading::kirana_mode() && self.kirana_hud.map.big,
+             };
+-            extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
++            let (mx, my) = extras_hud::draw_minimap(batch, atlas, &mut corners, &look);
++            if view.xaero && !self.kirana_hud.map.big {
++                self.draw_xaero_extras(batch, &view, (mx, my, map_size));
++            }
+         }
+         self.draw_pvp_hud(batch, &mut corners);
+         self.native_render_gui_post(batch, &mut corners);
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 170464df..35304b32 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -122,7 +122,7 @@ pub(super) struct MapState {
+ }
+ impl Default for MapState {
+     fn default() -> Self {
+-        Self { big: false, zoom: 1.0, diorama: true, pan: [0.0; 2], dragging: false }
++        Self { big: false, zoom: 1.0, diorama: false, pan: [0.0; 2], dragging: false }
+     }
+ }
+ 

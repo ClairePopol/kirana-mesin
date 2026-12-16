@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 04:46:01 +0700
+Subject: [PATCH 48/48] Kirana dynamic island: notices for friends,
+ advancements, low health, night/morning, dimensions; Xaero radar dots
+ smaller, fade by height
+
+---
+ crates/horizon-client/src/game.rs             |   3 +
+ .../src/game/interface/advancements/mod.rs    |   4 +
+ .../src/game/interface/extras.rs              |  19 +-
+ .../horizon-client/src/game/interface/hud.rs  |   3 +-
+ .../src/game/interface/kirana_island.rs       | 308 ++++++++++++++++++
+ .../src/game/interface/kirana_music.rs        |  10 +-
+ .../src/game/interface/kirana_teman.rs        |   7 +
+ 7 files changed, 345 insertions(+), 9 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_island.rs
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index ab260c1d..0d49a454 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1082,6 +1082,8 @@ struct Game<'a> {
+     kirana_music: kirana_music::KiranaMusic,
+     /// Kirana's friends drawer (`kirana_teman`).
+     kirana_teman: kirana_teman::KiranaTeman,
++    /// Kirana's dynamic island notices (`kirana_island`).
++    kirana_island: kirana_island::Island,
+     lod_source_attempted: bool,
+     /// Whether the next far terrain created should arm its world-entry
+     /// first-load hold (`Lod::arm_first_load`).
+@@ -11487,6 +11489,7 @@ impl<'a> Game<'a> {
+             kirana_assistant: Default::default(),
+             kirana_music: Default::default(),
+             kirana_teman: Default::default(),
++            kirana_island: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+             far_beacons: HashMap::new(),
+diff --git a/crates/horizon-client/src/game/interface/advancements/mod.rs b/crates/horizon-client/src/game/interface/advancements/mod.rs
+index 50e0d9ef..71669c5e 100644
+--- a/crates/horizon-client/src/game/interface/advancements/mod.rs
++++ b/crates/horizon-client/src/game/interface/advancements/mod.rs
+@@ -2964,6 +2964,10 @@ impl Game<'_> {
+             mod_api::ToastKind::Advancement
+         };
+         if self.add_toast(kind, &mut toast.title, &mut toast.description) {
++            if !toast.is_recipe() {
++                let name = toast.description.as_ref().map(|d| d.plain()).unwrap_or_default();
++                self.kirana_island_notice(toast.title.plain(), name);
++            }
+             self.adv.toasts.push_back(toast);
+         }
+     }
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index f31fd035..3db62af5 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -158,6 +158,7 @@ impl Game<'_> {
+         let (cx, cy, half) = (mx + size / 2.0, my + size / 2.0, size / 2.0);
+         // the mobs, under the letters
+         let k = size / self.extras.minimap.side.max(1) as f32;
++        let eye_y = self.player.as_ref().map_or(64.0, |p| p.position.y);
+         for m in self.mobs.iter().filter(|m| !m.removed) {
+             let (dx, dz) = (m.position.x - view.x, m.position.z - view.z);
+             if dx.abs() > 160.0 || dz.abs() > 160.0 {
+@@ -168,13 +169,21 @@ impl Game<'_> {
+             if ox.abs() > half - 4.0 || oy.abs() > half - 4.0 {
+                 continue;
+             }
++            // Xaero's radar: what is far above or below fades, then is left out
++            let dy = (m.position.y - eye_y).abs() as f32;
++            if dy > 24.0 {
++                continue;
++            }
++            let fade = (1.0 - (dy - 8.0).max(0.0) / 16.0).clamp(0.25, 1.0);
++            let a = (255.0 * fade) as u8;
+             let colour = match m.category() {
+-                "monster" => rgba(255, 70, 70, 255),
+-                "water_creature" | "water_ambient" | "axolotls" | "underground_water_creature" => rgba(90, 170, 255, 255),
+-                _ => rgba(245, 245, 245, 255),
++                "monster" => rgba(255, 70, 70, a),
++                "water_creature" | "water_ambient" | "axolotls" | "underground_water_creature" => rgba(90, 170, 255, a),
++                _ => rgba(245, 245, 245, a),
+             };
+-            batch.fill(atlas, (cx + ox - 2.0).round(), (cy + oy - 2.0).round(), 4.0, 4.0, rgba(0, 0, 0, 160));
+-            batch.fill(atlas, (cx + ox - 1.5).round(), (cy + oy - 1.5).round(), 3.0, 3.0, colour);
++            let (dx, dy) = ((cx + ox).round(), (cy + oy).round());
++            batch.fill(atlas, dx - 1.5, dy - 1.5, 3.0, 3.0, rgba(0, 0, 0, (150.0 * fade) as u8));
++            batch.fill(atlas, dx - 1.0, dy - 1.0, 2.0, 2.0, colour);
+         }
+         let (nx, ny) = view.north();
+         for (label, (dx, dy)) in [("N", (nx, ny)), ("E", (-ny, nx)), ("S", (-nx, -ny)), ("W", (ny, -nx))] {
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 2947e0ff..256752eb 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -517,9 +517,10 @@ impl Game<'_> {
+                 self.draw_kirana_karakter(batch);
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
++                // the compass first: the island opens over it when no music plays
++                self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+                 self.draw_kirana_music_layers(batch);
+                 self.draw_kirana_teman(batch);
+-                self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+                 self.draw_kirana_chest_marks(batch);
+             }
+             if subtitles != Subtitles::Hidden {
+diff --git a/crates/horizon-client/src/game/interface/kirana_island.rs b/crates/horizon-client/src/game/interface/kirana_island.rs
+new file mode 100644
+index 00000000..9f70b14e
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_island.rs
+@@ -0,0 +1,308 @@
++//! Kirana's dynamic island: the pill at the top centre (the music bar, or the compass when no
++//! music plays) widens for a few seconds to tell what just happened (a friend came online,
++//! an advancement, the night falling, low health, another dimension) and then folds back,
++//! as the island on a phone does.
++//!
++//! What happened is noticed by comparing the game with what it was a moment ago (`watch`),
++//! except advancements, which are passed in as their toast is queued (`kirana_island_notice`).
++
++use super::Game;
++use super::kirana_pause::draw_icon;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{hud::HudBatch, menu_style::hud_colour};
++use horizon_gameplay::dim::Dim;
++use std::collections::VecDeque;
++use std::time::{Duration, Instant};
++
++const INK: u32 = 0x0c0b10;
++const CREAM: u32 = 0xf4ece1;
++
++/// The music bar's size (as in `kirana_music`) and the island's while it tells something, in dp.
++const BAR_W: f32 = 300.0;
++const BAR_H: f32 = 46.0;
++const IDLE_W: f32 = 120.0;
++const IDLE_H: f32 = 30.0;
++const OPEN_W: f32 = 360.0;
++const OPEN_H: f32 = 58.0;
++const TOP: f32 = 18.0;
++
++/// Seconds a notice opens over, stays, and folds back over.
++const GROW: f32 = 0.45;
++const STAY: f32 = 3.4;
++const FOLD: f32 = 0.35;
++
++mod glyph {
++    pub const FRIEND: [&str; 9] = ["...###...", "..#####..", "..#####..", "..#####..", "...###...", ".........", ".#######.", "#########", "#########"];
++    pub const TROPHY: [&str; 9] = ["#########", "#.#####.#", "#.#####.#", ".#######.", "..#####..", "...###...", "....#....", "..#####..", ".#######."];
++    pub const HEART: [&str; 9] = [".........", ".##...##.", "####.####", "#########", "#########", ".#######.", "..#####..", "...###...", "....#...."];
++    pub const MOON: [&str; 9] = ["...####..", "..###....", ".###.....", ".###.....", ".###.....", ".###.....", "..###....", "...####..", "........."];
++    pub const SUN: [&str; 9] = ["....#....", ".#.....#.", "...###...", "..#####..", "#.#####.#", "..#####..", "...###...", ".#.....#.", "....#...."];
++    pub const PORTAL: [&str; 9] = ["#########", "#.......#", "#.#.#.#.#", "#..#.#..#", "#.#.#.#.#", "#..#.#..#", "#.#.#.#.#", "#.......#", "#########"];
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Kind {
++    Friend,
++    Advancement,
++    Health,
++    Night,
++    Morning,
++    Dimension,
++}
++
++impl Kind {
++    fn glyph(self) -> &'static [&'static str; 9] {
++        match self {
++            Kind::Friend => &glyph::FRIEND,
++            Kind::Advancement => &glyph::TROPHY,
++            Kind::Health => &glyph::HEART,
++            Kind::Night => &glyph::MOON,
++            Kind::Morning => &glyph::SUN,
++            Kind::Dimension => &glyph::PORTAL,
++        }
++    }
++    fn colour(self) -> u32 {
++        match self {
++            Kind::Friend => 0x9cc59a,
++            Kind::Advancement => 0xf2c46d,
++            Kind::Health => 0xe8708f,
++            Kind::Night => 0x9a8cf0,
++            Kind::Morning => 0xf6b26b,
++            Kind::Dimension => 0xb784f5,
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++struct Notice {
++    kind: Kind,
++    title: String,
++    sub: String,
++}
++
++/// The island's notices and what the game was when it last looked.
++#[derive(Default)]
++pub(super) struct Island {
++    queue: VecDeque<Notice>,
++    shown: Option<(Notice, Instant)>,
++    looked: Option<Instant>,
++    /// What the last look saw: None before the first look in a world (nothing is told then).
++    seen: Option<Seen>,
++}
++
++#[derive(Clone, PartialEq, Debug)]
++struct Seen {
++    online: Vec<String>,
++    low_health: bool,
++    night: bool,
++    dim: Dim,
++}
++
++impl Island {
++    fn push(&mut self, kind: Kind, title: impl Into<String>, sub: impl Into<String>) {
++        // a burst (many friends at once) keeps only a few
++        if self.queue.len() < 4 {
++            self.queue.push_back(Notice { kind, title: title.into(), sub: sub.into() });
++        }
++    }
++
++    /// The notice to draw now and how far it is open (0..1, past 1 while it overshoots).
++    fn current(&mut self, now: Instant) -> Option<(Notice, f32)> {
++        if self.shown.as_ref().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > GROW + STAY + FOLD) {
++            self.shown = None;
++        }
++        if self.shown.is_none() {
++            self.shown = self.queue.pop_front().map(|n| (n, now));
++        }
++        let (notice, at) = self.shown.as_ref()?;
++        Some((notice.clone(), openness(now.duration_since(*at).as_secs_f32())))
++    }
++
++    /// What changed since the last look, as notices.
++    fn compare(&mut self, now: Seen) {
++        let Some(was) = self.seen.replace(now.clone()) else {
++            return;
++        };
++        for name in now.online.iter().filter(|n| !was.online.contains(n)) {
++            self.push(Kind::Friend, format!("{name} online"), "Tekan U untuk membuka daftar teman");
++        }
++        if now.low_health && !was.low_health {
++            self.push(Kind::Health, "Darah tinggal sedikit", "Makan, minum ramuan, atau berlindung dulu");
++        }
++        if now.dim != was.dim {
++            let (title, sub) = match now.dim {
++                Dim::Nether => ("Masuk Nether", "Panas! Jangan taruh kasur di sini"),
++                Dim::End => ("Masuk The End", "Naga Ender menunggu"),
++                Dim::Overworld => ("Kembali ke Overworld", "Selamat datang pulang"),
++                Dim::Extra(_) => ("Dimensi baru", "Dari data pack atau mod"),
++            };
++            self.push(Kind::Dimension, title, sub);
++        } else if now.night != was.night {
++            if now.night {
++                self.push(Kind::Night, "Malam tiba", "Monster mulai muncul, siapkan kasur");
++            } else {
++                self.push(Kind::Morning, "Pagi tiba", "Aman lagi untuk menjelajah");
++            }
++        }
++    }
++}
++
++/// How open a notice is `t` seconds after it began: opening with a little overshoot, held,
++/// then folding back to 0.
++fn openness(t: f32) -> f32 {
++    if t < GROW {
++        let x = t / GROW - 1.0;
++        // ease out back
++        let c = 1.4;
++        1.0 + (c + 1.0) * x * x * x + c * x * x
++    } else if t < GROW + STAY {
++        1.0
++    } else {
++        let x = ((t - GROW - STAY) / FOLD).clamp(0.0, 1.0);
++        1.0 - x * x * (3.0 - 2.0 * x)
++    }
++}
++
++fn col(rgb: u32, alpha: f32) -> u32 {
++    hud_colour(rgb, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++fn lerp(a: f32, b: f32, t: f32) -> f32 {
++    a + (b - a) * t
++}
++
++impl Game<'_> {
++    /// An advancement (not a recipe) was just made: the island tells it.
++    pub(super) fn kirana_island_notice(&mut self, label: String, name: String) {
++        if horizon_client::level_loading::kirana_mode() {
++            let title = if name.is_empty() { label.clone() } else { name };
++            let sub = if label.is_empty() || label == title { "Kemajuan baru".to_owned() } else { label };
++            self.kirana_island.push(Kind::Advancement, title, sub);
++        }
++    }
++
++    /// Twice a second: what the island watches, compared with the last look.
++    fn kirana_island_watch(&mut self) {
++        let now = Instant::now();
++        if self.kirana_island.looked.is_some_and(|at| now.duration_since(at) < Duration::from_millis(500)) {
++            return;
++        }
++        self.kirana_island.looked = Some(now);
++        let Some(player) = &self.player else {
++            self.kirana_island.seen = None;
++            return;
++        };
++        let survival = !self.creative && !self.spectator();
++        let health = player.health.health();
++        let low_health = survival && health > 0.0 && health <= 6.0;
++        let low_health = if self.kirana_island.seen.as_ref().is_some_and(|s| s.low_health) {
++            // stays low until it is clearly better, so it does not blink on and off
++            survival && health > 0.0 && health <= 9.0
++        } else {
++            low_health
++        };
++        let tod = self.world.day_time.rem_euclid(24000);
++        let night = self.dim == Dim::Overworld && !self.world.shape.has_ceiling && (12_500..23_000).contains(&tod);
++        let seen = Seen { online: self.kirana_teman.online_names(), low_health, night, dim: self.dim };
++        self.kirana_island.compare(seen);
++    }
++
++    /// The island over the music bar (or the compass), while it tells something. Drawn in the
++    /// music's layer, after it, so it moves with the bar.
++    pub(super) fn draw_kirana_island(&mut self, batch: &mut HudBatch, over_bar: bool) {
++        if !horizon_client::level_loading::kirana_mode() || self.hud_editing() {
++            return;
++        }
++        self.kirana_island_watch();
++        let Some((notice, k)) = self.kirana_island.current(Instant::now()) else {
++            return;
++        };
++        let ga = super::kirana_hud::glass_alpha();
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let (bw, bh) = if over_bar { (BAR_W, BAR_H) } else { (IDLE_W, IDLE_H) };
++        let (w, h) = (lerp(bw, OPEN_W, k), lerp(bh, OPEN_H, k.min(1.0)));
++        let (x, y) = (((ui.w - w) / 2.0).round(), TOP);
++        // with no bar under it the island grows out of nothing, and goes back into it
++        let body = if over_bar { 1.0 } else { (k * 4.0).min(1.0) };
++        let colour = notice.kind.colour();
++        let r = h / 2.0;
++        ui.rounded(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, col(colour, 0.12 * body * k.min(1.0)));
++        ui.rounded(x, y, w, h, r, col(INK, (0.9 + 0.08 * ga).min(0.98) * body));
++        ui.rounded(x, y, w, h / 2.0, r, col(0xffffff, 0.035 * body));
++        ui.border(x, y, w, h, r, col(0xffffff, 0.16 * body));
++        ui.rounded(x + r, y + 1.0, (w - 2.0 * r).max(0.0), 1.0, 0.0, col(0xffffff, 0.24 * body));
++        // the content shows once the island is mostly open
++        let a = ((k - 0.6) / 0.4).clamp(0.0, 1.0);
++        if a > 0.0 {
++            let icon = h - 16.0;
++            let (ix, iy) = (x + 8.0, y + 8.0);
++            ui.rounded(ix, iy, icon, icon, icon / 2.0, col(colour, 0.2 * a));
++            ui.border(ix, iy, icon, icon, icon / 2.0, col(colour, 0.45 * a));
++            let g = icon * 0.5;
++            draw_icon(&mut ui, notice.kind.glyph(), ix + (icon - g) / 2.0, iy + (icon - g) / 2.0, g, col(colour, a));
++            let tx = ix + icon + 12.0;
++            let room = x + w - tx - 18.0;
++            let size = ui.fit(Face::SemiBold, 13.5, &notice.title, room).max(10.5);
++            ui.text(Face::SemiBold, size, tx, y + 11.0, col(CREAM, a), &notice.title);
++            let sub_size = ui.fit(Face::Regular, 10.5, &notice.sub, room).max(8.5);
++            ui.text(Face::Regular, sub_size, tx, y + 31.0, col(CREAM, 0.62 * a), &notice.sub);
++            // how long it stays: a thin line along the foot that runs out
++            if let Some((_, at)) = &self.kirana_island.shown {
++                let t = at.elapsed().as_secs_f32();
++                let left = 1.0 - ((t - GROW) / STAY).clamp(0.0, 1.0);
++                let (lx, lw) = (x + r, w - 2.0 * r);
++                ui.rounded(lx, y + h - 4.0, lw * left, 2.0, 1.0, col(colour, 0.7 * a));
++            }
++        }
++        ui.finish();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn seen(online: &[&str], low: bool, night: bool, dim: Dim) -> Seen {
++        Seen { online: online.iter().map(|s| s.to_string()).collect(), low_health: low, night, dim }
++    }
++
++    #[test]
++    fn only_changes_after_the_first_look_are_told() {
++        let mut island = Island::default();
++        // entering a world: friends already online, night already fallen are not news
++        island.compare(seen(&["Ayu"], false, true, Dim::Overworld));
++        assert!(island.queue.is_empty());
++        island.compare(seen(&["Ayu", "Budi"], true, true, Dim::Overworld));
++        let kinds: Vec<Kind> = island.queue.iter().map(|n| n.kind).collect();
++        assert_eq!(kinds, [Kind::Friend, Kind::Health]);
++        assert_eq!(island.queue[0].title, "Budi online");
++    }
++
++    #[test]
++    fn a_portal_is_told_as_a_dimension_not_as_morning() {
++        let mut island = Island::default();
++        island.compare(seen(&[], false, true, Dim::Overworld));
++        island.compare(seen(&[], false, false, Dim::Nether));
++        let kinds: Vec<Kind> = island.queue.iter().map(|n| n.kind).collect();
++        assert_eq!(kinds, [Kind::Dimension]);
++    }
++
++    #[test]
++    fn a_notice_opens_past_full_then_folds_away() {
++        assert!(openness(0.0).abs() < 1e-4);
++        assert!((1..20).any(|i| openness(GROW * i as f32 / 20.0) > 1.0));
++        assert!((openness(GROW + 1.0) - 1.0).abs() < 1e-4);
++        assert!(openness(GROW + STAY + FOLD) < 1e-4);
++    }
++
++    #[test]
++    fn notices_come_one_after_another() {
++        let mut island = Island::default();
++        island.push(Kind::Night, "a", "");
++        island.push(Kind::Friend, "b", "");
++        let t0 = Instant::now();
++        assert_eq!(island.current(t0).map(|(n, _)| n.title), Some("a".into()));
++        let later = t0 + Duration::from_secs_f32(GROW + STAY + FOLD + 0.1);
++        assert_eq!(island.current(later).map(|(n, _)| n.title), Some("b".into()));
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 8dd371c6..1ed0820e 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -729,11 +729,15 @@ impl Game<'_> {
+         self.kirana_music.read_settings();
+         use super::kirana_hud::{JAM, LIRIK, MUSIC, STAT};
+         self.kirana_layer(JAM, batch, |g, b| g.draw_kirana_music(b, Part::Clock));
++        // the island tells what happened over the bar (or, with no bar, out of nothing)
++        let over_bar = self.kirana_music.on && self.kirana_music.song().is_some();
++        let bar = if self.kirana_music.separate { Part::Bar } else { Part::Both };
++        self.kirana_layer(MUSIC, batch, |g, b| {
++            g.draw_kirana_music(b, bar);
++            g.draw_kirana_island(b, over_bar);
++        });
+         if self.kirana_music.separate {
+-            self.kirana_layer(MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Bar));
+             self.kirana_layer(LIRIK, batch, |g, b| g.draw_kirana_music(b, Part::Lyric));
+-        } else {
+-            self.kirana_layer(MUSIC, batch, |g, b| g.draw_kirana_music(b, Part::Both));
+         }
+         self.kirana_layer(STAT, batch, |g, b| g.draw_kirana_music(b, Part::Stat));
+     }
+diff --git a/crates/horizon-client/src/game/interface/kirana_teman.rs b/crates/horizon-client/src/game/interface/kirana_teman.rs
+index 99018a7c..fdf84d21 100644
+--- a/crates/horizon-client/src/game/interface/kirana_teman.rs
++++ b/crates/horizon-client/src/game/interface/kirana_teman.rs
+@@ -132,6 +132,13 @@ impl KiranaTeman {
+         self.data["unread"].as_object().map(|m| m.values().filter_map(Value::as_u64).sum()).unwrap_or(0)
+     }
+ 
++    /// The names of the friends online now.
++    pub(super) fn online_names(&self) -> Vec<String> {
++        self.data["friends"]
++            .as_array()
++            .map(|f| f.iter().filter(|f| f["online"].as_bool() == Some(true)).filter_map(|f| f["username"].as_str().map(str::to_owned)).collect())
++            .unwrap_or_default()
++    }
+     fn online(&self) -> usize {
+         self.data["friends"].as_array().map(|f| f.iter().filter(|f| f["online"].as_bool() == Some(true)).count()).unwrap_or(0)
+     }
