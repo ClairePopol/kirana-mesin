@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 14:14:28 +0700
+Subject: [PATCH] Kirana 3D GUI: the panel ahead of the player, the camera
+ further back, lower and looking down so the player shows to the feet
+
+---
+ .../src/game/interface/kirana_spatial.rs      | 28 ++++++++++---------
+ .../src/game/interface/perspective.rs         |  5 ++--
+ 2 files changed, 18 insertions(+), 15 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_spatial.rs b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+index 6a160920..c606ebc6 100644
+--- a/crates/horizon-client/src/game/interface/kirana_spatial.rs
++++ b/crates/horizon-client/src/game/interface/kirana_spatial.rs
+@@ -13,17 +13,19 @@ use horizon_client::hud::HudBatch;
+ use mod_api::CameraType;
+ use std::time::Instant;
+ 
+-/// Where the panel floats (its centre, as a fraction of the screen), its size, and how far it is
+-/// turned toward the camera (degrees about the vertical).
+-const PLACE: [f32; 2] = [0.65, 0.5];
+-const SIZE: f32 = 1.05;
+-const TURN: f32 = 22.0;
++/// Where the panel floats, ahead of the player (its centre, as a fraction of the screen), its size,
++/// and how far it is turned toward the player (degrees about the vertical).
++const PLACE: [f32; 2] = [0.57, 0.44];
++const SIZE: f32 = 0.95;
++const TURN: f32 = 16.0;
+ /// The lean toward the cursor at the panel's edge (degrees).
+ const LEAN: f32 = 6.0;
+ /// The camera over the shoulder: the share of the third-person distance it stands back, and how
+ /// far it steps aside (blocks; to the player's right, so the player stands left of the panel).
+-const BACK: f32 = 0.8;
+-const ASIDE: f64 = 1.15;
++const BACK: f32 = 1.0;
++const ASIDE: f64 = 1.3;
++/// How far the camera looks down over the shoulder (degrees), so the player shows to the feet.
++const LOOK_DOWN: f32 = 12.0;
+ /// How fast the swing goes (per second, an exponential approach).
+ const RATE: f32 = 9.0;
+ 
+@@ -86,9 +88,9 @@ impl Game<'_> {
+     }
+ 
+     /// Each frame before the camera is placed: moves the swing on, switches to third person while
+-    /// it is out and back after. Returns the share of the camera distance to use and how far to
+-    /// step aside.
+-    pub(super) fn kirana_spatial_camera(&mut self) -> (f32, f64) {
++    /// it is out and back after. Returns the share of the camera distance to use, how far to step
++    /// aside and how far to look down.
++    pub(super) fn kirana_spatial_camera(&mut self) -> (f32, f64, f32) {
+         let wanted = self.kirana_spatial_wanted();
+         let now = Instant::now();
+         let s = &mut self.kirana_spatial;
+@@ -117,15 +119,15 @@ impl Game<'_> {
+                 self.cursor = raw;
+             }
+             self.kirana_spatial.pose = None;
+-            return (1.0, 0.0);
++            return (1.0, 0.0, 0.0);
+         }
+         let Some(before) = s.saved_camera else {
+-            return (1.0, 0.0);
++            return (1.0, 0.0, 0.0);
+         };
+         let e = smooth(s.out);
+         // from the eye (first person) or the usual distance (already behind), out to the shoulder
+         let from = if before == CameraType::ThirdPersonBack { 1.0 } else { 0.02 };
+-        (from + (BACK - from) * e, ASIDE * f64::from(e))
++        (from + (BACK - from) * e, ASIDE * f64::from(e), LOOK_DOWN * e)
+     }
+ 
+     /// The window moved the pointer (to `self.cursor`): while a screen floats, the screens see it
+diff --git a/crates/horizon-client/src/game/interface/perspective.rs b/crates/horizon-client/src/game/interface/perspective.rs
+index efc4ed15..dbc5e87a 100644
+--- a/crates/horizon-client/src/game/interface/perspective.rs
++++ b/crates/horizon-client/src/game/interface/perspective.rs
+@@ -370,7 +370,7 @@ impl Game<'_> {
+             }
+         };
+         // Kirana's 3D GUI: out over the shoulder while a screen floats (kirana_spatial)
+-        let (spatial_pull, aside) = self.kirana_spatial_camera();
++        let (spatial_pull, aside, look_down) = self.kirana_spatial_camera();
+         let mut view = self.view;
+         let pull = self.hooks_camera_distance(partial) * spatial_pull;
+         let kind = self.camera_type;
+@@ -423,7 +423,7 @@ impl Game<'_> {
+             // a step to the player's right, stopped short of what is in the way
+             let yaw = f64::from(view.y_rot).to_radians();
+             let from = view.position;
+-            let to = [from[0] - yaw.cos() * aside, from[1] + 0.2 * aside, from[2] - yaw.sin() * aside];
++            let to = [from[0] - yaw.cos() * aside, from[1] - 0.15 * aside, from[2] - yaw.sin() * aside];
+             let hit = clip_world(
+                 &mut rays,
+                 Vec3::new(from[0], from[1], from[2]),
+@@ -441,6 +441,7 @@ impl Game<'_> {
+                 }
+                 None => to,
+             };
++            view.x_rot = (view.x_rot + look_down).clamp(-90.0, 90.0);
+         }
+         let mut detached = None;
+         self.native_camera_detached(&mut detached);
