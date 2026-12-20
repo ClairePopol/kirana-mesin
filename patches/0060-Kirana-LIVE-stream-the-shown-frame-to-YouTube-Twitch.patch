@@ -1,0 +1,1843 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 16:24:11 +0700
+Subject: [PATCH 60/62] Kirana LIVE: stream the shown frame to YouTube, Twitch
+ and TikTok at once (FFmpeg, one wide encode teed, one tall for TikTok, webcam
+ overlay), and a LIVE HUD apart from the island: viewers, likes,
+ follows/subs/members, comments with pictures and platform marks
+
+---
+ Cargo.lock                                    |    1 +
+ crates/horizon-client-render/src/gfx.rs       |   42 +
+ .../src/gfx/kirana_live.rs                    |  360 +++++
+ crates/horizon-client/Cargo.toml              |    1 +
+ crates/horizon-client/src/game.rs             |    3 +
+ .../horizon-client/src/game/interface/hud.rs  |    3 +-
+ .../src/game/interface/kirana_hud.rs          |    4 +-
+ .../src/game/interface/kirana_live.rs         | 1185 +++++++++++++++++
+ .../src/game/interface/kirana_pause.rs        |   25 +-
+ 9 files changed, 1621 insertions(+), 3 deletions(-)
+ create mode 100644 crates/horizon-client-render/src/gfx/kirana_live.rs
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_live.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index e03270ad..e5ba4c83 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2479,6 +2479,7 @@ dependencies = [
+  "horizon-telemetry",
+  "horizon-threads",
+  "horizon-world",
++ "image-webp",
+  "log",
+  "naga",
+  "objc2 0.6.5",
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index 17fd9ec1..c8d2b503 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -697,6 +697,8 @@ pub mod external;
+ mod flat;
+ mod frame_export;
+ mod frame_gen;
++mod kirana_live;
++pub use kirana_live::{LiveSpec, LiveStats};
+ #[cfg(test)]
+ mod lightmap_tests;
+ pub use frame_export::{ExportFrame, FRAME_EXPORT_STALL_TIMEOUT};
+@@ -1846,6 +1848,8 @@ pub struct Renderer {
+     /// The offscreen colour target, sized like `config`.
+     offscreen: Option<wgpu::Texture>,
+     frame_export: Option<frame_export::Readbacks>,
++    /// Kirana LIVE: the shown frame read back for the stream's encoder (`kirana_live`).
++    kirana_live: Option<kirana_live::LiveCapture>,
+     /// Submissions still on the GPU that no swapchain paces (offscreen, or presented without
+     /// VSync to a swapchain long enough for the compositor): at most two frames run ahead.
+     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+@@ -5435,6 +5439,7 @@ impl Renderer {
+             spare_surface: std::sync::Mutex::new(None),
+             offscreen,
+             frame_export: None,
++            kirana_live: None,
+             in_flight: std::collections::VecDeque::new(),
+             paced_elsewhere: false,
+             first_frame: if previous.is_none() {
+@@ -15089,6 +15094,23 @@ impl Renderer {
+         })
+     }
+ 
++    /// Kirana LIVE: starts streaming the shown frame to `spec`'s encoder (a stream already
++    /// running stops first). The stats tell how it goes.
++    pub fn kirana_live_start(&mut self, spec: LiveSpec) -> Result<std::sync::Arc<LiveStats>> {
++        self.kirana_live_stop();
++        let live = kirana_live::LiveCapture::start(&self.device, spec)?;
++        let stats = live.stats();
++        self.kirana_live = Some(live);
++        Ok(stats)
++    }
++
++    /// Ends the stream: the encoder gets the end of its input and closes its outputs.
++    pub fn kirana_live_stop(&mut self) {
++        if let Some(mut live) = self.kirana_live.take() {
++            live.stop();
++        }
++    }
++
+     fn present_frame(&mut self, present: PresentFrame<'_, '_>) -> Result<bool> {
+         let PresentFrame {
+             frame,
+@@ -15183,6 +15205,19 @@ impl Renderer {
+                 .unwrap()
+                 .copy(&mut encoder, &source);
+         }
++        // Kirana LIVE takes the frame as shown, a few dozen times a second.
++        let live_size = shown_texture.size();
++        let live = self.kirana_live.as_mut().is_some_and(|live| {
++            live.arm(&self.device, [live_size.width, live_size.height])
++        });
++        let live = live && {
++            let source = self.sdr_capture_source(&mut encoder, shown_texture, false);
++            let copied = self.kirana_live.as_mut().is_some_and(|l| l.copy(&mut encoder, &source));
++            if !copied && let Some(l) = self.kirana_live.as_mut() {
++                l.disarm();
++            }
++            copied
++        };
+         if let Some(image) = surface_frame
+             .as_ref()
+             .map(|f| &f.texture)
+@@ -15226,6 +15261,9 @@ impl Renderer {
+         if let Some(backstop) = backstop {
+             let (memory, validation) = backstop.errors();
+             if frame_targets::frame_lost(memory, validation) {
++                if let Some(l) = self.kirana_live.as_mut() {
++                    l.disarm();
++                }
+                 return self.abandon_frame(frame_targets::Abandoned {
+                     encoder: None,
+                     copies,
+@@ -15254,6 +15292,7 @@ impl Renderer {
+             self.screenshot_result = self.screenshot_readbacks.poll();
+         }
+         let (encoder, surface_frame, after) = if !exporting
++            && !live
+             && readback.is_none()
+             && !self.cube.has_drawn()
+             && frame.pack.frame_timing.is_none()
+@@ -15350,6 +15389,9 @@ impl Renderer {
+                 .unwrap()
+                 .submitted(submission.clone());
+         }
++        if live && let Some(l) = self.kirana_live.as_mut() {
++            l.submitted(submission.clone());
++        }
+         if let Some(read) = after.or_else(|| self.after_submit()) {
+             read();
+         }
+diff --git a/crates/horizon-client-render/src/gfx/kirana_live.rs b/crates/horizon-client-render/src/gfx/kirana_live.rs
+new file mode 100644
+index 00000000..6dc5ed36
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/kirana_live.rs
+@@ -0,0 +1,360 @@
++//! Kirana LIVE: the frame as the player sees it (the HUD with it) copied a few dozen times a
++//! second into one of a few mappable buffers, read on a thread of its own and written to an
++//! encoder (FFmpeg) that streams it. Nothing here waits for the GPU on the render thread: with
++//! every buffer still on its way, a frame is simply not taken. The writer keeps the stream's
++//! clock: a frame the game did not make in time is the previous one again, so a loading screen
++//! or a hitch does not stop the stream (the platforms drop a stream that goes quiet).
++use super::{copy_frame_into, padded_row};
++use std::{
++    io::{self, Write},
++    path::PathBuf,
++    process::{Child, ChildStdin, Command, Stdio},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, AtomicU64, Ordering},
++        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
++    },
++    thread::{self, JoinHandle},
++    time::{Duration, Instant},
++};
++
++const SLOTS: usize = 3;
++
++/// What to stream: the encoder program and its arguments after the picture's input, the
++/// picture's size and rate. The input (`-f rawvideo -pix_fmt bgra -s WxH -framerate N -i -`)
++/// comes first and is added here.
++#[derive(Clone, Debug)]
++pub struct LiveSpec {
++    pub program: PathBuf,
++    /// Arguments before the picture's input (`-hide_banner`, a webcam's input after it…).
++    pub before: Vec<String>,
++    /// Arguments after the picture's input: other inputs, the filter, the outputs.
++    pub after: Vec<String>,
++    pub size: [u32; 2],
++    pub fps: u32,
++    /// Where the encoder's messages go.
++    pub log: Option<PathBuf>,
++}
++
++/// How the stream is doing, for the HUD.
++#[derive(Default)]
++pub struct LiveStats {
++    pub frames: AtomicU64,
++    pub repeated: AtomicU64,
++    pub skipped: AtomicU64,
++    pub running: AtomicBool,
++    pub error: Mutex<Option<String>>,
++}
++
++struct Copy {
++    buffer: wgpu::Buffer,
++    size: [u32; 2],
++    bgra: bool,
++    submission: wgpu::SubmissionIndex,
++}
++
++pub(super) struct LiveCapture {
++    interval: Duration,
++    next: Instant,
++    pool: Receiver<wgpu::Buffer>,
++    give_back: SyncSender<wgpu::Buffer>,
++    armed: Option<(wgpu::Buffer, [u32; 2], bool)>,
++    /// Readback buffers made so far (at most `SLOTS`).
++    made: usize,
++    copies: Option<SyncSender<Copy>>,
++    stats: Arc<LiveStats>,
++    child: Arc<Mutex<Option<Child>>>,
++    worker: Option<JoinHandle<()>>,
++}
++
++impl LiveCapture {
++    pub(super) fn start(device: &wgpu::Device, spec: LiveSpec) -> io::Result<Self> {
++        let [w, h] = spec.size;
++        if w == 0 || h == 0 || w % 2 == 1 || h % 2 == 1 || spec.fps == 0 {
++            return Err(io::Error::other("ukuran atau fps stream tidak sah"));
++        }
++        let mut command = Command::new(&spec.program);
++        command
++            .args(&spec.before)
++            .args(["-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{w}x{h}"), "-framerate", &spec.fps.to_string(), "-i", "-"])
++            .args(&spec.after)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::null());
++        match spec.log.as_ref().and_then(|p| std::fs::File::create(p).ok()) {
++            Some(file) => command.stderr(file),
++            None => command.stderr(Stdio::null()),
++        };
++        #[cfg(windows)]
++        {
++            use std::os::windows::process::CommandExt;
++            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
++        }
++        let mut child = command.spawn()?;
++        let stdin = child.stdin.take().ok_or_else(|| io::Error::other("encoder has no stdin"))?;
++        let stats = Arc::new(LiveStats::default());
++        stats.running.store(true, Ordering::Release);
++        let child = Arc::new(Mutex::new(Some(child)));
++
++        let (give_back, pool) = sync_channel(SLOTS);
++        let (copies, ready) = sync_channel::<Copy>(SLOTS);
++        let returns = give_back.clone();
++        let device = device.clone();
++        let worker_stats = Arc::clone(&stats);
++        let worker_child = Arc::clone(&child);
++        let interval = Duration::from_secs_f64(1.0 / f64::from(spec.fps));
++        let worker = thread::Builder::new().name("kirana-live".into()).spawn(move || {
++            let result = write_frames(&device, ready, &returns, stdin, spec.size, interval, &worker_stats);
++            if let Err(e) = result {
++                // the encoder's own message says more than a broken pipe
++                let told = worker_stats.error.lock().ok().is_some_and(|e| e.is_some());
++                if !told && let Ok(mut slot) = worker_stats.error.lock() {
++                    *slot = Some(e.to_string());
++                }
++            }
++            worker_stats.running.store(false, Ordering::Release);
++            if let Ok(mut child) = worker_child.lock()
++                && let Some(mut c) = child.take()
++            {
++                // stdin is closed: the encoder finishes its outputs and ends
++                let deadline = Instant::now() + Duration::from_secs(3);
++                while Instant::now() < deadline {
++                    if c.try_wait().ok().flatten().is_some() {
++                        return;
++                    }
++                    thread::sleep(Duration::from_millis(50));
++                }
++                let _ = c.kill();
++                let _ = c.wait();
++            }
++        })?;
++        Ok(Self {
++            interval,
++            next: Instant::now(),
++            pool,
++            give_back,
++            armed: None,
++            made: 0,
++            copies: Some(copies),
++            stats,
++            child,
++            worker: Some(worker),
++        })
++    }
++
++    pub(super) fn stats(&self) -> Arc<LiveStats> {
++        Arc::clone(&self.stats)
++    }
++
++    /// Whether this frame is one the stream takes (it is time and a buffer is free). Takes the
++    /// buffer, sized for `size`.
++    pub(super) fn arm(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
++        if self.copies.is_none() || !self.stats.running.load(Ordering::Acquire) {
++            return false;
++        }
++        let now = Instant::now();
++        if now < self.next {
++            return false;
++        }
++        let bytes = u64::from(padded_row(size[0])) * u64::from(size[1]);
++        let buffer = match self.pool.try_recv() {
++            Ok(b) if b.size() == bytes => Some(b),
++            // the window changed size: that buffer is made again at the new size
++            Ok(_) => {
++                self.made -= 1;
++                None
++            }
++            Err(_) => None,
++        };
++        let buffer = match buffer {
++            Some(b) => b,
++            None if self.made < SLOTS => {
++                self.made += 1;
++                device.create_buffer(&wgpu::BufferDescriptor {
++                    label: Some("Kirana live readback"),
++                    size: bytes,
++                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++                    mapped_at_creation: false,
++                })
++            }
++            None => {
++                self.stats.skipped.fetch_add(1, Ordering::Relaxed);
++                return false;
++            }
++        };
++        // keep the beat, but never run up a debt after a long pause
++        self.next = (self.next + self.interval).max(now);
++        self.armed = Some((buffer, size, false));
++        true
++    }
++
++    pub(super) fn copy(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> bool {
++        let Some((buffer, size, bgra)) = self.armed.as_mut() else {
++            return false;
++        };
++        let ts = texture.size();
++        if [ts.width, ts.height] != *size || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
++            self.armed = None;
++            return false;
++        }
++        *bgra = matches!(texture.format().remove_srgb_suffix(), wgpu::TextureFormat::Bgra8Unorm);
++        copy_frame_into(encoder, texture, buffer, *size);
++        true
++    }
++
++    pub(super) fn submitted(&mut self, submission: wgpu::SubmissionIndex) {
++        let Some((buffer, size, bgra)) = self.armed.take() else {
++            return;
++        };
++        if let Some(copies) = &self.copies
++            && copies.try_send(Copy { buffer, size, bgra, submission }).is_err()
++        {
++            self.made -= 1;
++            self.stats.skipped.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    /// A frame armed but not copied (the frame was given up): the buffer goes back.
++    pub(super) fn disarm(&mut self) {
++        if let Some((buffer, ..)) = self.armed.take() {
++            let _ = self.give_back.try_send(buffer);
++        }
++    }
++
++    pub(super) fn stop(&mut self) {
++        self.armed = None;
++        self.copies = None; // the worker's channel ends: it closes the encoder's input
++        if let Some(worker) = self.worker.take() {
++            // the worker ends the encoder (at most a few seconds); do not hold the game up
++            drop(worker);
++        }
++    }
++}
++
++impl Drop for LiveCapture {
++    fn drop(&mut self) {
++        self.stop();
++        let child = Arc::clone(&self.child);
++        // if the worker is gone already the encoder may still be finishing; leave it be
++        drop(child);
++    }
++}
++
++fn write_frames(
++    device: &wgpu::Device,
++    ready: Receiver<Copy>,
++    returns: &SyncSender<wgpu::Buffer>,
++    stdin: ChildStdin,
++    out: [u32; 2],
++    interval: Duration,
++    stats: &LiveStats,
++) -> io::Result<()> {
++    let mut pipe = io::BufWriter::with_capacity(1 << 20, stdin);
++    let mut frame = vec![0u8; (out[0] * out[1] * 4) as usize];
++    let start = Instant::now();
++    let mut written: u64 = 0;
++    loop {
++        // the frame the clock is at: write the latest picture until the stream catches up
++        let due = |written: u64| start + interval.mul_f64(written as f64);
++        let copy = match ready.recv_timeout(interval) {
++            Ok(copy) => Some(copy),
++            Err(RecvTimeoutError::Timeout) => None,
++            Err(RecvTimeoutError::Disconnected) => break,
++        };
++        if let Some(copy) = copy {
++            let slice = copy.buffer.slice(..);
++            let (tx, rx) = sync_channel(1);
++            slice.map_async(wgpu::MapMode::Read, move |s| {
++                let _ = tx.try_send(s);
++            });
++            device
++                .poll(wgpu::PollType::Wait { submission_index: Some(copy.submission), timeout: Some(Duration::from_secs(5)) })
++                .map_err(|e| io::Error::other(e.to_string()))?;
++            rx.recv_timeout(Duration::from_secs(5))
++                .map_err(|e| io::Error::other(e.to_string()))?
++                .map_err(|e| io::Error::other(e.to_string()))?;
++            {
++                let mapped = slice.get_mapped_range().map_err(|e| io::Error::other(e.to_string()))?;
++                fit_bgra(&mapped, copy.size, copy.bgra, out, &mut frame);
++            }
++            copy.buffer.unmap();
++            let _ = returns.try_send(copy.buffer);
++            // a frame from the game, unless the stream is ahead of the clock
++            if Instant::now() + interval >= due(written) {
++                pipe.write_all(&frame)?;
++                written += 1;
++                stats.frames.fetch_add(1, Ordering::Relaxed);
++            }
++        }
++        // behind the clock (a hitch, a loading screen): the last picture again
++        let mut fill = 0;
++        while Instant::now() >= due(written + 1) && fill < 30 {
++            pipe.write_all(&frame)?;
++            written += 1;
++            fill += 1;
++            stats.repeated.fetch_add(1, Ordering::Relaxed);
++        }
++        pipe.flush()?;
++    }
++    pipe.flush()
++}
++
++/// The read-back frame (rows padded, blue-first or red-first) as tight BGRA of `out`'s size:
++/// nearest pixel, letterboxed in black when the window's shape is not the stream's.
++fn fit_bgra(data: &[u8], src: [u32; 2], bgra: bool, out: [u32; 2], frame: &mut [u8]) {
++    let row = padded_row(src[0]) as usize;
++    let (sw, sh, ow, oh) = (src[0] as f32, src[1] as f32, out[0] as f32, out[1] as f32);
++    let scale = (ow / sw).min(oh / sh);
++    let (dw, dh) = ((sw * scale).round() as u32, (sh * scale).round() as u32);
++    let (ox, oy) = ((out[0] - dw.min(out[0])) / 2, (out[1] - dh.min(out[1])) / 2);
++    if dw < out[0] || dh < out[1] {
++        frame.fill(0);
++    }
++    let xs: Vec<usize> = (0..dw).map(|x| (((x as f32 + 0.5) / scale) as usize).min(src[0] as usize - 1) * 4).collect();
++    for y in 0..dh.min(out[1]) {
++        let sy = (((y as f32 + 0.5) / scale) as usize).min(src[1] as usize - 1);
++        let line = &data[sy * row..sy * row + src[0] as usize * 4];
++        let start = (((y + oy) * out[0] + ox) * 4) as usize;
++        let dst = &mut frame[start..start + dw.min(out[0]) as usize * 4];
++        for (px, &sx) in dst.chunks_exact_mut(4).zip(&xs) {
++            let p = &line[sx..sx + 4];
++            if bgra {
++                px.copy_from_slice(&[p[0], p[1], p[2], 255]);
++            } else {
++                px.copy_from_slice(&[p[2], p[1], p[0], 255]);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_frame_of_the_streams_shape_is_copied_pixel_for_pixel() {
++        let src = [64u32, 2];
++        let row = padded_row(src[0]) as usize;
++        let mut data = vec![0u8; row * 2];
++        for x in 0..64 {
++            data[x * 4..x * 4 + 4].copy_from_slice(&[1, 2, 3, 0]);
++            data[row + x * 4..row + x * 4 + 4].copy_from_slice(&[9, 8, 7, 0]);
++        }
++        let mut out = vec![0u8; 64 * 2 * 4];
++        fit_bgra(&data, src, false, src, &mut out);
++        assert_eq!(&out[..4], &[3, 2, 1, 255]);
++        assert_eq!(&out[64 * 4..64 * 4 + 4], &[7, 8, 9, 255]);
++    }
++
++    #[test]
++    fn a_square_window_is_letterboxed_in_a_wide_stream() {
++        let src = [64u32, 64];
++        let row = padded_row(src[0]) as usize;
++        let data = vec![200u8; row * 64];
++        let mut out = vec![7u8; 128 * 64 * 4];
++        fit_bgra(&data, src, true, [128, 64], &mut out);
++        // the left band is black, the middle is the picture
++        assert_eq!(&out[..4], &[0, 0, 0, 0]);
++        let mid = (32 * 128 + 64) * 4;
++        assert_eq!(&out[mid..mid + 4], &[200, 200, 200, 255]);
++    }
++}
+diff --git a/crates/horizon-client/Cargo.toml b/crates/horizon-client/Cargo.toml
+index 47a851ec..3b1872ea 100644
+--- a/crates/horizon-client/Cargo.toml
++++ b/crates/horizon-client/Cargo.toml
+@@ -68,6 +68,7 @@ pollster = "0.4"
+ bytemuck = { version = "1.24", features = ["derive"] }
+ glam = "0.30"
+ png = "0.18"
++image-webp = { version = "0.2", default-features = false }
+ zune-jpeg = { version = "0.4", default-features = false, features = ["std"] }
+ sha2 = "0.10.9"
+ # Server resource packs are checked and cached by their SHA-1, as vanilla does.
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 84b93405..755e0849 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1084,6 +1084,8 @@ struct Game<'a> {
+     kirana_teman: kirana_teman::KiranaTeman,
+     /// Kirana's dynamic island notices (`kirana_island`).
+     kirana_island: kirana_island::Island,
++    /// Kirana LIVE: the stream and its audience HUD (`kirana_live`).
++    kirana_live: kirana_live::KiranaLive,
+     /// Kirana's 3D GUI: the container screens' tilt (`kirana_spatial`).
+     kirana_spatial: kirana_spatial::Spatial,
+     lod_source_attempted: bool,
+@@ -11500,6 +11502,7 @@ impl<'a> Game<'a> {
+             kirana_music: Default::default(),
+             kirana_teman: Default::default(),
+             kirana_island: Default::default(),
++            kirana_live: Default::default(),
+             kirana_spatial: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index 1a9b03a7..bb52a829 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -1,7 +1,7 @@
+ //! The HUD pass: `hud_into` over every screen, and `hud_layers_into`, the
+ //! world's HUD and the screen over it, laid out into one `HudBatch`.
+ use super::subtitles::{Subtitles, in_game_ui, subtitles};
+-use super::{Game, GuiMetrics, Screen, kirana_hud};
++use super::{Game, GuiMetrics, Screen, kirana_hud, kirana_live};
+ use horizon_client::{
+     hud::{HudAtlas, HudBatch},
+     hud_layout, hud_overlays,
+@@ -523,6 +523,7 @@ impl Game<'_> {
+                 // the compass first: the island opens over it when no music plays
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+                 self.draw_kirana_music_layers(batch);
++                self.kirana_layer(kirana_live::LAYER, batch, |g, batch| g.draw_kirana_live(batch));
+                 self.draw_kirana_teman(batch);
+                 self.draw_kirana_chest_marks(batch);
+             }
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 12c7ae99..c9f01efe 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 21] = [
++pub(super) const MOVABLE: [(&str, &str); 22] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -34,6 +34,7 @@ pub(super) const MOVABLE: [(&str, &str); 21] = [
+     (SISTEM, "Info sistem"),
+     (JAM, "Jam"),
+     (STAT, "Ping & FPS"),
++    (super::kirana_live::LAYER, "LIVE"),
+ ];
+ pub(super) const JAM: &str = "kirana:jam";
+ pub(super) const STAT: &str = "kirana:stat";
+@@ -87,6 +88,7 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+             [r[0] - 90.0 * k, r[1] + 54.0 * k, r[2] + 180.0 * k, 30.0 * k]
+         }
+         SISTEM => [6.0, 6.0, 150.0, 64.0],
++        super::kirana_live::LAYER => super::kirana_live::default_rect((w, h)),
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+diff --git a/crates/horizon-client/src/game/interface/kirana_live.rs b/crates/horizon-client/src/game/interface/kirana_live.rs
+new file mode 100644
+index 00000000..d5e8faf8
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_live.rs
+@@ -0,0 +1,1185 @@
++//! Kirana LIVE: streaming from inside the game to YouTube, Twitch and TikTok at once, and one
++//! HUD (`kirana:live`, apart from the dynamic island) that gathers what the audiences do on
++//! every platform: how many watch, likes, follows and subscriptions, and the comments with
++//! each commenter's picture and their platform's logo.
++//!
++//! The picture: the renderer reads back the frame as shown (`Renderer::kirana_live_start`) and
++//! FFmpeg encodes it once for the wide platforms (sent to each of them) and once cut tall for
++//! TikTok. A platform that drops does not end the others (`onfail=ignore`).
++//!
++//! Settings: `kirana-live.json` in the player's folder (the launcher's LIVE page writes it). The
++//! stream keys stay on this computer.
++use super::Game;
++use super::kirana_pause::draw_icon;
++use crate::ui_theme::{Face, Ui};
++use horizon_client::{hud::HudBatch, menu_style::hud_colour};
++use serde::{Deserialize, Serialize};
++use std::{
++    collections::{HashMap, VecDeque},
++    io::{BufRead, BufReader, Read, Write},
++    path::PathBuf,
++    process::{Command, Stdio},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++    thread,
++    time::{Duration, Instant},
++};
++
++pub(super) const LAYER: &str = "kirana:live";
++
++const INK: u32 = 0x16131c;
++const CREAM: u32 = 0xf4ece1;
++const ROSE: u32 = 0xe8708f;
++const GOLD: u32 = 0xf2c46d;
++const RED: u32 = 0xff3b4e;
++
++// ---------------------------------------------------------------- settings
++
++#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
++#[serde(default)]
++pub(super) struct Platform {
++    /// Send the picture to this platform.
++    pub on: bool,
++    /// The stream key (from the platform's studio).
++    pub key: String,
++    /// TikTok's server URL (TikTok gives the server and the key apart).
++    pub server: String,
++    /// Whose chat and numbers to read: YouTube `@handle` (or a video id), Twitch channel name,
++    /// TikTok `@username`.
++    pub channel: String,
++}
++
++#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++#[serde(default)]
++pub(super) struct Settings {
++    pub youtube: Platform,
++    pub twitch: Platform,
++    pub tiktok: Platform,
++    /// "480p", "720p" or "1080p".
++    pub quality: String,
++    pub fps: u32,
++    /// The webcam: Linux `/dev/video0`, Windows the camera's name. Empty: none.
++    pub webcam: String,
++    /// TikTok's tall picture: "crop" (the middle of the game) or "fit" (all of it over a blur).
++    pub tiktok_layout: String,
++}
++
++impl Default for Settings {
++    fn default() -> Self {
++        Self {
++            youtube: Platform::default(),
++            twitch: Platform::default(),
++            tiktok: Platform::default(),
++            quality: "720p".into(),
++            fps: 30,
++            webcam: String::new(),
++            tiktok_layout: "crop".into(),
++        }
++    }
++}
++
++fn settings_path() -> PathBuf {
++    horizon_client::logging::player_dir().join("kirana-live.json")
++}
++
++pub(super) fn read_settings() -> Settings {
++    std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
++}
++
++/// Writes an empty settings file for the player to fill in, when there is none.
++fn write_template() {
++    let path = settings_path();
++    if path.exists() {
++        return;
++    }
++    if let Ok(text) = serde_json::to_string_pretty(&Settings::default()) {
++        let _ = std::fs::write(&path, text);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
++        }
++    }
++}
++
++impl Settings {
++    fn size(&self) -> [u32; 2] {
++        match self.quality.as_str() {
++            "480p" => [854, 480],
++            "1080p" => [1920, 1080],
++            _ => [1280, 720],
++        }
++    }
++    /// Bitrate of the wide picture, kbit/s (the platforms' own advice for the size at 30 fps).
++    fn wide_kbps(&self) -> u32 {
++        match self.quality.as_str() {
++            "480p" => 1500,
++            "1080p" => 6000,
++            _ => 3500,
++        }
++    }
++    fn wide_urls(&self) -> Vec<String> {
++        let mut urls = Vec::new();
++        if self.youtube.on && !self.youtube.key.trim().is_empty() {
++            urls.push(format!("rtmp://a.rtmp.youtube.com/live2/{}", self.youtube.key.trim()));
++        }
++        if self.twitch.on && !self.twitch.key.trim().is_empty() {
++            urls.push(format!("rtmp://live.twitch.tv/app/{}", self.twitch.key.trim()));
++        }
++        urls
++    }
++    fn tall_url(&self) -> Option<String> {
++        let t = &self.tiktok;
++        (t.on && !t.key.trim().is_empty() && !t.server.trim().is_empty())
++            .then(|| format!("{}/{}", t.server.trim().trim_end_matches('/'), t.key.trim()))
++    }
++}
++
++// ---------------------------------------------------------------- encoder
++
++/// FFmpeg: `KIRANA_FFMPEG`, the copy beside the game's files, or the system's.
++fn ffmpeg() -> PathBuf {
++    if let Some(p) = std::env::var_os("KIRANA_FFMPEG") {
++        return p.into();
++    }
++    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
++    let beside = horizon_client::logging::player_dir().join("ffmpeg").join(name);
++    if beside.exists() {
++        return beside;
++    }
++    if let Ok(exe) = std::env::current_exe()
++        && let Some(dir) = exe.parent()
++        && dir.join(name).exists()
++    {
++        return dir.join(name);
++    }
++    name.into()
++}
++
++/// The first H.264 encoder that really works here: the graphics card's (NVIDIA, Intel, AMD)
++/// before the processor's.
++fn pick_encoder(program: &PathBuf) -> Option<&'static str> {
++    for enc in ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"] {
++        let mut c = Command::new(program);
++        c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=256x256:r=30", "-frames:v", "3", "-c:v", enc, "-f", "null", "-"])
++            .stdin(Stdio::null())
++            .stdout(Stdio::null())
++            .stderr(Stdio::null());
++        #[cfg(windows)]
++        {
++            use std::os::windows::process::CommandExt;
++            c.creation_flags(0x0800_0000);
++        }
++        if c.status().is_ok_and(|s| s.success()) {
++            return Some(enc);
++        }
++    }
++    None
++}
++
++fn encoder_args(enc: &str, kbps: u32, fps: u32) -> Vec<String> {
++    let mut a: Vec<String> = vec!["-c:v".into(), enc.into()];
++    match enc {
++        "h264_nvenc" => a.extend(["-preset", "p4", "-tune", "ll", "-rc", "cbr"].map(String::from)),
++        "h264_qsv" => a.extend(["-preset", "veryfast"].map(String::from)),
++        "h264_amf" => a.extend(["-quality", "speed", "-rc", "cbr"].map(String::from)),
++        _ => a.extend(["-preset", "veryfast", "-tune", "zerolatency"].map(String::from)),
++    }
++    let g = (fps * 2).to_string();
++    a.extend([
++        "-b:v".into(),
++        format!("{kbps}k"),
++        "-maxrate".into(),
++        format!("{kbps}k"),
++        "-bufsize".into(),
++        format!("{}k", kbps * 2),
++        "-g".into(),
++        g.clone(),
++        "-keyint_min".into(),
++        g,
++        "-pix_fmt".into(),
++        "yuv420p".into(),
++        "-c:a".into(),
++        "aac".into(),
++        "-b:a".into(),
++        "128k".into(),
++        "-ar".into(),
++        "44100".into(),
++    ]);
++    a
++}
++
++fn tee(urls: &[String]) -> String {
++    urls.iter().map(|u| format!("[f=flv:onfail=ignore]{u}")).collect::<Vec<_>>().join("|")
++}
++
++/// FFmpeg's arguments around the game's picture (input 0): `(before, after)`. None when no
++/// platform has a key.
++fn build_args(s: &Settings, enc: &str, size: [u32; 2], fps: u32) -> Option<(Vec<String>, Vec<String>)> {
++    let wide = s.wide_urls();
++    let tall = s.tall_url();
++    if wide.is_empty() && tall.is_none() {
++        return None;
++    }
++    let before: Vec<String> = ["-hide_banner", "-loglevel", "warning"].map(String::from).to_vec();
++    let mut after: Vec<String> = Vec::new();
++    let mut next = 1;
++    let cam = (!s.webcam.trim().is_empty()).then(|| {
++        if cfg!(windows) {
++            after.extend(["-f".into(), "dshow".into(), "-i".into(), format!("video={}", s.webcam.trim())]);
++        } else {
++            after.extend(["-f".into(), "v4l2".into(), "-framerate".into(), "30".into(), "-i".into(), s.webcam.trim().into()]);
++        }
++        next += 1;
++        next - 1
++    });
++    // the platforms want sound: silence until the game's own sound is streamed
++    after.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"].map(String::from));
++    let audio = next;
++    let [w, h] = size;
++    let mut graph = match cam {
++        Some(c) => format!("[{c}:v]scale=-2:{},setsar=1[cam];[0:v][cam]overlay=W-w-16:H-h-16[base]", (h / 4) & !1),
++        None => "[0:v]null[base]".into(),
++    };
++    let (wide_out, tall_out) = match (wide.is_empty(), tall.is_some()) {
++        (false, true) => {
++            graph.push_str(";[base]split=2[wide][tall0]");
++            (Some("[wide]"), Some("[tall0]"))
++        }
++        (false, false) => (Some("[base]"), None),
++        (true, _) => (None, Some("[base]")),
++    };
++    if let Some(src) = tall_out {
++        if s.tiktok_layout == "fit" {
++            graph.push_str(&format!(
++                ";{src}split=2[tb][tf];[tb]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=20:2[bg];[tf]scale=720:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[tall]"
++            ));
++        } else {
++            graph.push_str(&format!(";{src}crop={}:{h}:(iw-ow)/2:0,scale=720:1280,setsar=1[tall]", ((h * 9 / 16) & !1).min(w)));
++        }
++    }
++    after.extend(["-filter_complex".into(), graph]);
++    if let Some(src) = wide_out {
++        after.extend(["-map".into(), src.into(), "-map".into(), format!("{audio}:a")]);
++        after.extend(encoder_args(enc, s.wide_kbps(), fps));
++        after.extend(["-shortest".into(), "-f".into(), "tee".into(), tee(&wide)]);
++    }
++    if let Some(url) = tall {
++        after.extend(["-map".into(), "[tall]".into(), "-map".into(), format!("{audio}:a")]);
++        after.extend(encoder_args(enc, 2500, fps));
++        after.extend(["-shortest".into(), "-f".into(), "tee".into(), tee(&[url])]);
++    }
++    Some((before, after))
++}
++
++// ---------------------------------------------------------------- the audience
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
++pub(super) enum Site {
++    YouTube,
++    Twitch,
++    TikTok,
++}
++
++impl Site {
++    fn index(self) -> usize {
++        self as usize
++    }
++    fn colour(self) -> u32 {
++        match self {
++            Site::YouTube => 0xff0033,
++            Site::Twitch => 0x9146ff,
++            Site::TikTok => 0x25f4ee,
++        }
++    }
++    fn badge(self) -> u32 {
++        match self {
++            Site::YouTube => 0xff0033,
++            Site::Twitch => 0x9146ff,
++            Site::TikTok => 0x121212,
++        }
++    }
++    fn glyph(self) -> &'static [&'static str; 9] {
++        match self {
++            Site::YouTube => &logo::YOUTUBE,
++            Site::Twitch => &logo::TWITCH,
++            Site::TikTok => &logo::TIKTOK,
++        }
++    }
++}
++
++/// The platforms' marks as 9 x 9 pixel drawings, white on the platform's colour.
++mod logo {
++    pub const YOUTUBE: [&str; 9] = [".........", "...#.....", "...##....", "...###...", "...####..", "...###...", "...##....", "...#.....", "........."];
++    pub const TWITCH: [&str; 9] = ["########.", "#.......#", "#..#.#..#", "#..#.#..#", "#.......#", "#......#.", "####.##..", "...##....", "...#....."];
++    pub const TIKTOK: [&str; 9] = ["....##...", "....###..", "....#.##.", "....#....", "....#....", ".####....", "#####....", "#####....", ".###....."];
++    pub const EYE: [&str; 9] = [".........", ".........", "..#####..", ".#..#..#.", "#..###..#", ".#..#..#.", "..#####..", ".........", "........."];
++    pub const HEART: [&str; 9] = [".........", ".##...##.", "####.####", "#########", "#########", ".#######.", "..#####..", "...###...", "....#...."];
++    pub const STAR: [&str; 9] = ["....#....", "....#....", "...###...", "#########", ".#######.", "..#####..", "..##.##..", ".##...##.", ".#.....#."];
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Kind {
++    Comment,
++    Follow,
++    Subscribe,
++    Member,
++    Gift,
++}
++
++/// A commenter's picture, small: 16 x 16 RGBA, drawn as pixels in the HUD's style.
++pub(super) type Picture = Arc<Vec<[u8; 4]>>;
++const PIC: usize = 16;
++
++#[derive(Clone, Debug)]
++pub(super) struct Item {
++    pub site: Site,
++    pub kind: Kind,
++    pub name: String,
++    pub text: String,
++    pub picture_url: Option<String>,
++    pub at: Instant,
++}
++
++#[derive(Default)]
++pub(super) struct Feed {
++    pub viewers: [Option<u64>; 3],
++    pub likes: [Option<u64>; 3],
++    pub items: VecDeque<Item>,
++    /// What a platform's reader last said went wrong (shown small under its count).
++    pub trouble: [Option<String>; 3],
++    pub pictures: HashMap<String, Option<Picture>>,
++}
++
++impl Feed {
++    fn push(&mut self, item: Item) {
++        self.items.push_back(item);
++        while self.items.len() > 40 {
++            self.items.pop_front();
++        }
++    }
++}
++
++type Shared = Arc<Mutex<Feed>>;
++
++fn http() -> ureq::Agent {
++    ureq::AgentBuilder::new()
++        .timeout(Duration::from_secs(15))
++        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
++        .build()
++}
++
++fn say(feed: &Shared, site: Site, trouble: Option<String>) {
++    if let Ok(mut f) = feed.lock() {
++        f.trouble[site.index()] = trouble;
++    }
++}
++
++/// Twitch's chat as a guest (no account needed): comments, subscriptions, gifts, raids.
++fn read_twitch(channel: String, feed: Shared, stop: Arc<AtomicBool>) {
++    let channel = channel.trim().trim_start_matches('#').to_lowercase();
++    while !stop.load(Ordering::Relaxed) {
++        let Ok(mut tcp) = std::net::TcpStream::connect("irc.chat.twitch.tv:6667") else {
++            say(&feed, Site::Twitch, Some("chat tidak tersambung".into()));
++            thread::sleep(Duration::from_secs(5));
++            continue;
++        };
++        let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
++        let hello = format!("CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK justinfan{}\r\nJOIN #{channel}\r\n", 10000 + std::process::id() % 80000);
++        if tcp.write_all(hello.as_bytes()).is_err() {
++            continue;
++        }
++        say(&feed, Site::Twitch, None);
++        let mut reader = BufReader::new(tcp.try_clone().expect("tcp clone"));
++        let mut line = String::new();
++        while !stop.load(Ordering::Relaxed) {
++            line.clear();
++            match reader.read_line(&mut line) {
++                Ok(0) => break,
++                Ok(_) => {}
++                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
++                Err(_) => break,
++            }
++            let l = line.trim_end();
++            if l.starts_with("PING") {
++                let _ = tcp.write_all(l.replacen("PING", "PONG", 1).as_bytes());
++                let _ = tcp.write_all(b"\r\n");
++                continue;
++            }
++            if let Some(item) = twitch_line(l) {
++                if let Ok(mut f) = feed.lock() {
++                    f.push(item);
++                }
++            }
++        }
++        thread::sleep(Duration::from_secs(2));
++    }
++}
++
++/// One line of Twitch's chat as an item, when it is one the HUD shows.
++fn twitch_line(l: &str) -> Option<Item> {
++    let (tags, rest) = l.strip_prefix('@')?.split_once(' ')?;
++    let tag = |k: &str| tags.split(';').find_map(|t| t.strip_prefix(k).and_then(|v| v.strip_prefix('='))).unwrap_or("");
++    let login = rest.strip_prefix(':').and_then(|r| r.split('!').next()).unwrap_or("").to_owned();
++    let name = if tag("display-name").is_empty() { login.clone() } else { tag("display-name").replace("\\s", " ") };
++    let text = rest.splitn(2, " :").nth(1).unwrap_or("").to_owned();
++    let picture_url = (!login.is_empty()).then(|| format!("twitch:{login}"));
++    let item = |kind, text: String| Some(Item { site: Site::Twitch, kind, name: name.clone(), text, picture_url: picture_url.clone(), at: Instant::now() });
++    if rest.contains(" PRIVMSG #") {
++        let text = text.strip_prefix("\u{1}ACTION ").map(|t| t.trim_end_matches('\u{1}').to_owned()).unwrap_or(text);
++        return item(Kind::Comment, text);
++    }
++    if rest.contains(" USERNOTICE #") {
++        let said = tag("system-msg").replace("\\s", " ");
++        return match tag("msg-id") {
++            "sub" | "resub" => item(Kind::Subscribe, if text.is_empty() { "subscribe!".into() } else { text }),
++            "subgift" | "submysterygift" => item(Kind::Gift, said),
++            "raid" => item(Kind::Follow, said),
++            _ => None,
++        };
++    }
++    None
++}
++
++/// Twitch's viewer count (decapi.me, no account needed).
++fn read_twitch_viewers(channel: String, feed: Shared, stop: Arc<AtomicBool>) {
++    let agent = http();
++    let channel = channel.trim().trim_start_matches('#').to_lowercase();
++    while !stop.load(Ordering::Relaxed) {
++        let n = agent.get(&format!("https://decapi.me/twitch/viewercount/{channel}")).call().ok().and_then(|r| r.into_string().ok()).and_then(|t| t.trim().parse::<u64>().ok());
++        if let Ok(mut f) = feed.lock() {
++            f.viewers[Site::Twitch.index()] = n;
++        }
++        sleep_unless(&stop, Duration::from_secs(30));
++    }
++}
++
++fn sleep_unless(stop: &AtomicBool, d: Duration) {
++    let until = Instant::now() + d;
++    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
++        thread::sleep(Duration::from_millis(250));
++    }
++}
++
++fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
++    let from = text.find(start)? + start.len();
++    let len = text[from..].find(end)?;
++    Some(&text[from..from + len])
++}
++
++/// YouTube's live chat as the page's own popout reads it: comments with pictures, new members
++/// and Super Chats; and how many watch and the likes.
++fn read_youtube(channel: String, feed: Shared, stop: Arc<AtomicBool>) {
++    let agent = http();
++    let channel = channel.trim().to_owned();
++    // the stream's video: a handle's live page leads to it
++    let video = loop {
++        if stop.load(Ordering::Relaxed) {
++            return;
++        }
++        let found = if channel.len() == 11 && !channel.starts_with('@') {
++            Some(channel.clone())
++        } else {
++            let handle = if channel.starts_with('@') { channel.clone() } else { format!("@{channel}") };
++            agent
++                .get(&format!("https://www.youtube.com/{handle}/live"))
++                .call()
++                .ok()
++                .and_then(|r| r.into_string().ok())
++                .and_then(|page| between(&page, "<link rel=\"canonical\" href=\"https://www.youtube.com/watch?v=", "\"").map(str::to_owned))
++        };
++        match found {
++            Some(v) => break v,
++            None => {
++                say(&feed, Site::YouTube, Some("menunggu siaran YouTube dimulai".into()));
++                sleep_unless(&stop, Duration::from_secs(20));
++            }
++        }
++    };
++    let Some(page) = agent.get(&format!("https://www.youtube.com/live_chat?is_popout=1&v={video}")).call().ok().and_then(|r| r.into_string().ok()) else {
++        say(&feed, Site::YouTube, Some("chat YouTube tidak terbuka".into()));
++        return;
++    };
++    let key = between(&page, "\"INNERTUBE_API_KEY\":\"", "\"").unwrap_or("").to_owned();
++    let version = between(&page, "\"INNERTUBE_CLIENT_VERSION\":\"", "\"").unwrap_or("2.20241201.00.00").to_owned();
++    let Some(mut continuation) = between(&page, "\"continuation\":\"", "\"").map(str::to_owned) else {
++        say(&feed, Site::YouTube, Some("chat YouTube mati untuk siaran ini".into()));
++        return;
++    };
++    say(&feed, Site::YouTube, None);
++    let context = serde_json::json!({"client": {"clientName": "WEB", "clientVersion": version, "hl": "id"}});
++    // the numbers on a slower beat, on their own thread
++    {
++        let (feed, stop, context, key, video) = (Arc::clone(&feed), Arc::clone(&stop), context.clone(), key.clone(), video.clone());
++        thread::spawn(move || {
++            let agent = http();
++            while !stop.load(Ordering::Relaxed) {
++                let body = serde_json::json!({"context": context, "videoId": video});
++                if let Some(v) = agent.post(&format!("https://www.youtube.com/youtubei/v1/updated_metadata?key={key}&prettyPrint=false")).set("Content-Type", "application/json").send_string(&body.to_string()).ok().and_then(|r| r.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())) {
++                    let (viewers, likes) = youtube_numbers(&v);
++                    if let Ok(mut f) = feed.lock() {
++                        if viewers.is_some() {
++                            f.viewers[Site::YouTube.index()] = viewers;
++                        }
++                        if likes.is_some() {
++                            f.likes[Site::YouTube.index()] = likes;
++                        }
++                    }
++                }
++                sleep_unless(&stop, Duration::from_secs(20));
++            }
++        });
++    }
++    let mut first = true;
++    while !stop.load(Ordering::Relaxed) {
++        let body = serde_json::json!({"context": context, "continuation": continuation});
++        let reply = agent.post(&format!("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={key}&prettyPrint=false")).set("Content-Type", "application/json").send_string(&body.to_string()).ok().and_then(|r| r.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()));
++        let Some(v) = reply else {
++            sleep_unless(&stop, Duration::from_secs(5));
++            continue;
++        };
++        let chat = &v["continuationContents"]["liveChatContinuation"];
++        // the first answer is the chat's history: only what comes after it is new
++        if !first {
++            let items = youtube_items(chat);
++            if let Ok(mut f) = feed.lock() {
++                for item in items {
++                    f.push(item);
++                }
++            }
++        }
++        first = false;
++        let next = &chat["continuations"][0];
++        let data = next.get("invalidationContinuationData").or_else(|| next.get("timedContinuationData"));
++        match data.and_then(|d| d["continuation"].as_str()) {
++            Some(c) => continuation = c.to_owned(),
++            None => {
++                say(&feed, Site::YouTube, Some("siaran YouTube selesai".into()));
++                return;
++            }
++        }
++        let wait = data.and_then(|d| d["timeoutMs"].as_u64()).unwrap_or(3000).clamp(1000, 10_000);
++        sleep_unless(&stop, Duration::from_millis(wait));
++    }
++}
++
++fn runs(v: &serde_json::Value) -> String {
++    v["simpleText"].as_str().map(str::to_owned).unwrap_or_else(|| {
++        v["runs"].as_array().map(|r| r.iter().map(|x| x["text"].as_str().map(str::to_owned).unwrap_or_else(|| x["emoji"]["shortcuts"][0].as_str().unwrap_or("").to_owned())).collect()).unwrap_or_default()
++    })
++}
++
++fn youtube_items(chat: &serde_json::Value) -> Vec<Item> {
++    let mut out = Vec::new();
++    for action in chat["actions"].as_array().into_iter().flatten() {
++        let item = &action["addChatItemAction"]["item"];
++        let (kind, r) = if let Some(r) = item.get("liveChatTextMessageRenderer") {
++            (Kind::Comment, r)
++        } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
++            (Kind::Member, r)
++        } else if let Some(r) = item.get("liveChatPaidMessageRenderer") {
++            (Kind::Gift, r)
++        } else {
++            continue;
++        };
++        let name = runs(&r["authorName"]);
++        let mut text = runs(&r["message"]);
++        match kind {
++            Kind::Member if text.is_empty() => text = runs(&r["headerSubtext"]),
++            Kind::Gift => text = format!("{} {}", runs(&r["purchaseAmountText"]), text).trim().to_owned(),
++            _ => {}
++        }
++        let picture_url = r["authorPhoto"]["thumbnails"].as_array().and_then(|t| t.first()).and_then(|t| t["url"].as_str()).map(str::to_owned);
++        out.push(Item { site: Site::YouTube, kind, name, text, picture_url, at: Instant::now() });
++    }
++    out
++}
++
++/// "1.234" / "1,2 rb" / "1.2K" as a number (the counts YouTube writes for people).
++fn loose_count(text: &str) -> Option<u64> {
++    let t = text.trim().to_lowercase();
++    let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
++    if digits.is_empty() {
++        return None;
++    }
++    let rest = t[digits.len()..].trim();
++    let mult = if rest.starts_with('k') || rest.starts_with("rb") {
++        1e3
++    } else if rest.starts_with('m') || rest.starts_with("jt") {
++        1e6
++    } else {
++        1.0
++    };
++    let n: f64 = if mult > 1.0 { digits.replace(',', ".").parse().ok()? } else { digits.replace([',', '.'], "").parse().ok()? };
++    Some((n * mult).round() as u64)
++}
++
++fn youtube_numbers(v: &serde_json::Value) -> (Option<u64>, Option<u64>) {
++    let (mut viewers, mut likes) = (None, None);
++    for a in v["actions"].as_array().into_iter().flatten() {
++        if let Some(r) = a.get("updateViewershipAction") {
++            let c = &r["viewCount"]["videoViewCountRenderer"];
++            viewers = c["originalViewCount"].as_str().and_then(|s| s.parse().ok()).or_else(|| loose_count(&runs(&c["viewCount"])));
++        }
++        if let Some(r) = a.get("updateToggleButtonTextAction")
++            && r["buttonId"].as_str() == Some("TOGGLE_BUTTON_ID_TYPE_LIKE")
++        {
++            likes = loose_count(&runs(&r["defaultText"]));
++        }
++    }
++    (viewers, likes)
++}
++
++/// TikTok: how many watch and the likes, from the room's public page data. TikTok's comments
++/// need its signed connection, which Kirana does not have yet.
++fn read_tiktok(user: String, feed: Shared, stop: Arc<AtomicBool>) {
++    let agent = http();
++    let user = user.trim().trim_start_matches('@').to_owned();
++    while !stop.load(Ordering::Relaxed) {
++        let url = format!("https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54&uniqueId={user}");
++        let v = agent.get(&url).call().ok().and_then(|r| r.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()));
++        let stats = v.as_ref().map(|v| &v["data"]["liveRoom"]["liveRoomStats"]);
++        let viewers = stats.and_then(|s| s["userCount"].as_u64());
++        if let Ok(mut f) = feed.lock() {
++            f.viewers[Site::TikTok.index()] = viewers;
++            f.trouble[Site::TikTok.index()] = Some(if viewers.is_some() { "komentar TikTok menyusul".into() } else { "menunggu LIVE TikTok".into() });
++        }
++        sleep_unless(&stop, Duration::from_secs(30));
++    }
++}
++
++/// Fetches and shrinks the pictures the feed asks for, one at a time.
++fn fetch_pictures(feed: Shared, stop: Arc<AtomicBool>) {
++    let agent = http();
++    while !stop.load(Ordering::Relaxed) {
++        let wanted = feed.lock().ok().and_then(|mut f| {
++            let url = f.items.iter().rev().filter_map(|i| i.picture_url.clone()).find(|u| !f.pictures.contains_key(u))?;
++            f.pictures.insert(url.clone(), None);
++            Some(url)
++        });
++        let Some(url) = wanted else {
++            thread::sleep(Duration::from_millis(300));
++            continue;
++        };
++        // Twitch's chat tells names only: the picture is looked up (api.ivr.fi, no account needed)
++        let real = match url.strip_prefix("twitch:") {
++            Some(login) => agent
++                .get(&format!("https://api.ivr.fi/v2/twitch/user?login={login}"))
++                .call()
++                .ok()
++                .and_then(|r| r.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()))
++                .and_then(|v| v[0]["logo"].as_str().map(|s| s.replace("600x600", "70x70").replace("300x300", "70x70"))),
++            None => Some(url.clone()),
++        };
++        let picture = real.and_then(|u| {
++            let mut bytes = Vec::new();
++            agent.get(&u).call().ok()?.into_reader().take(2 << 20).read_to_end(&mut bytes).ok()?;
++            shrink(&decode(&bytes)?)
++        });
++        if let Ok(mut f) = feed.lock() {
++            f.pictures.insert(url, picture.map(Arc::new));
++        }
++    }
++}
++
++/// A picture as `(width, height, RGBA)`: JPEG, PNG or WebP.
++fn decode(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
++    if bytes.starts_with(&[0xff, 0xd8]) {
++        let mut d = zune_jpeg::JpegDecoder::new_with_options(bytes, zune_jpeg::zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA));
++        let px = d.decode().ok()?;
++        let (w, h) = d.dimensions()?;
++        return Some((w, h, px));
++    }
++    if bytes.starts_with(b"\x89PNG") {
++        let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
++        d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
++        let mut r = d.read_info().ok()?;
++        let mut buf = vec![0; r.output_buffer_size()?];
++        let info = r.next_frame(&mut buf).ok()?;
++        let (w, h) = (info.width as usize, info.height as usize);
++        let px = match info.color_type {
++            png::ColorType::Rgba => buf[..w * h * 4].to_vec(),
++            png::ColorType::GrayscaleAlpha => buf[..w * h * 2].chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
++            _ => return None,
++        };
++        return Some((w, h, px));
++    }
++    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
++        let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
++        let (w, h) = d.dimensions();
++        let (w, h) = (w as usize, h as usize);
++        let mut buf = vec![0; d.output_buffer_size()?];
++        d.read_image(&mut buf).ok()?;
++        let px = if d.has_alpha() { buf } else { buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
++        return Some((w, h, px));
++    }
++    None
++}
++
++/// A picture averaged down to 16 x 16 (its middle square).
++fn shrink((w, h, px): &(usize, usize, Vec<u8>)) -> Option<Vec<[u8; 4]>> {
++    let side = (*w).min(*h);
++    if side == 0 || px.len() < w * h * 4 {
++        return None;
++    }
++    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
++    let mut out = vec![[0u8; 4]; PIC * PIC];
++    for (i, cell) in out.iter_mut().enumerate() {
++        let (cx, cy) = (i % PIC, i / PIC);
++        let (a, b) = (cx * side / PIC, (cx + 1) * side / PIC);
++        let (c, d) = (cy * side / PIC, (cy + 1) * side / PIC);
++        let mut sum = [0u32; 4];
++        let mut n = 0u32;
++        for y in c..d.max(c + 1) {
++            for x in a..b.max(a + 1) {
++                let p = ((y0 + y) * w + x0 + x) * 4;
++                for k in 0..4 {
++                    sum[k] += u32::from(px[p + k]);
++                }
++                n += 1;
++            }
++        }
++        *cell = sum.map(|s| (s / n.max(1)) as u8);
++    }
++    Some(out)
++}
++
++// ---------------------------------------------------------------- the game's side
++
++#[derive(Default)]
++pub(super) enum State {
++    #[default]
++    Off,
++    /// Finding the encoder (a few seconds, on a thread).
++    Preparing(Arc<Mutex<Option<Result<(PathBuf, &'static str), String>>>>),
++    Live {
++        since: Instant,
++        stats: Arc<horizon_client::gfx::LiveStats>,
++    },
++    /// It ended by itself: why, shown for a while.
++    Failed(String, Instant),
++}
++
++#[derive(Default)]
++pub(super) struct KiranaLive {
++    pub state: State,
++    pub feed: Shared,
++    stop: Option<Arc<AtomicBool>>,
++    pub settings: Settings,
++}
++
++fn log_path() -> PathBuf {
++    let dir = horizon_client::logging::player_dir().join("logs");
++    let _ = std::fs::create_dir_all(&dir);
++    dir.join("kirana-live.log")
++}
++
++/// The encoder's last words, for a stream that ended by itself.
++fn last_log_line() -> Option<String> {
++    let text = std::fs::read_to_string(log_path()).ok()?;
++    text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take(90).collect())
++}
++
++impl KiranaLive {
++    pub(super) fn live(&self) -> bool {
++        matches!(self.state, State::Live { .. } | State::Preparing(_))
++    }
++
++    fn start_readers(&mut self) {
++        let stop = Arc::new(AtomicBool::new(false));
++        self.feed = Shared::default();
++        let s = &self.settings;
++        let spawn = |f: fn(String, Shared, Arc<AtomicBool>), who: &str, feed: &Shared, stop: &Arc<AtomicBool>| {
++            let (who, feed, stop) = (who.to_owned(), Arc::clone(feed), Arc::clone(stop));
++            let _ = thread::Builder::new().name("kirana-live-chat".into()).spawn(move || f(who, feed, stop));
++        };
++        if !s.twitch.channel.trim().is_empty() {
++            spawn(read_twitch, &s.twitch.channel, &self.feed, &stop);
++            spawn(read_twitch_viewers, &s.twitch.channel, &self.feed, &stop);
++        }
++        if !s.youtube.channel.trim().is_empty() {
++            spawn(read_youtube, &s.youtube.channel, &self.feed, &stop);
++        }
++        if !s.tiktok.channel.trim().is_empty() {
++            spawn(read_tiktok, &s.tiktok.channel, &self.feed, &stop);
++        }
++        let (feed, st) = (Arc::clone(&self.feed), Arc::clone(&stop));
++        let _ = thread::Builder::new().name("kirana-live-pictures".into()).spawn(move || fetch_pictures(feed, st));
++        self.stop = Some(stop);
++    }
++
++    fn stop_readers(&mut self) {
++        if let Some(stop) = self.stop.take() {
++            stop.store(true, Ordering::Relaxed);
++        }
++    }
++}
++
++fn count(n: u64) -> String {
++    match n {
++        0..1000 => n.to_string(),
++        1000..1_000_000 => format!("{:.1}rb", n as f64 / 1e3).replace(".0rb", "rb").replace('.', ","),
++        _ => format!("{:.1}jt", n as f64 / 1e6).replace(".0jt", "jt").replace('.', ","),
++    }
++}
++
++fn col(rgb: u32, a: f32) -> u32 {
++    hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8)
++}
++
++fn draw_picture(ui: &mut Ui<'_>, pic: Option<&Picture>, fallback: u32, x: f32, y: f32, size: f32, a: f32) {
++    let r = size / 2.0;
++    match pic {
++        Some(p) => {
++            let px = size / PIC as f32;
++            for (i, c) in p.iter().enumerate() {
++                let (cx, cy) = ((i % PIC) as f32 + 0.5, (i / PIC) as f32 + 0.5);
++                let (dx, dy) = (cx - PIC as f32 / 2.0, cy - PIC as f32 / 2.0);
++                if dx * dx + dy * dy > (PIC as f32 / 2.0) * (PIC as f32 / 2.0) {
++                    continue;
++                }
++                let rgb = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
++                ui.rounded(x + (i % PIC) as f32 * px, y + (i / PIC) as f32 * px, px + 0.3, px + 0.3, 0.0, col(rgb, a * f32::from(c[3]) / 255.0));
++            }
++        }
++        None => ui.rounded(x, y, size, size, r, col(fallback, 0.35 * a)),
++    }
++}
++
++fn draw_badge(ui: &mut Ui<'_>, site: Site, x: f32, y: f32, size: f32, a: f32) {
++    ui.rounded(x, y, size, size, size * 0.28, col(site.badge(), a));
++    let g = size * 0.72;
++    if site == Site::TikTok {
++        // TikTok's note with its cyan and pink edges
++        draw_icon(ui, site.glyph(), x + (size - g) / 2.0 - 0.6, y + (size - g) / 2.0 - 0.6, g, col(0x25f4ee, a));
++        draw_icon(ui, site.glyph(), x + (size - g) / 2.0 + 0.6, y + (size - g) / 2.0 + 0.6, g, col(0xfe2c55, a));
++    }
++    draw_icon(ui, site.glyph(), x + (size - g) / 2.0, y + (size - g) / 2.0, g, col(0xffffff, a));
++}
++
++/// Where the LIVE HUD stands before the player moves it: the right side, under the top.
++pub(super) fn default_rect((w, _h): (f32, f32)) -> [f32; 4] {
++    [w - 196.0, 40.0, 190.0, 170.0]
++}
++
++impl Game<'_> {
++    /// The pause menu's LIVE button: starts or ends the stream.
++    pub(super) fn kirana_live_toggle(&mut self) {
++        if self.kirana_live.live() {
++            self.kirana_live_end(None);
++            return;
++        }
++        write_template();
++        let settings = read_settings();
++        let any = !settings.wide_urls().is_empty() || settings.tall_url().is_some();
++        if !any {
++            self.kirana_live.state = State::Failed("Isi kunci stream dulu di launcher: Pengaturan › LIVE".into(), Instant::now());
++            return;
++        }
++        self.kirana_live.settings = settings;
++        let slot = Arc::new(Mutex::new(None));
++        let out = Arc::clone(&slot);
++        let _ = thread::Builder::new().name("kirana-live-encoder".into()).spawn(move || {
++            let program = ffmpeg();
++            let found = pick_encoder(&program).map(|e| (program, e)).ok_or_else(|| "ffmpeg tidak ditemukan atau tidak bisa encode".to_owned());
++            if let Ok(mut s) = out.lock() {
++                *s = Some(found);
++            }
++        });
++        self.kirana_live.state = State::Preparing(slot);
++        self.kirana_live.start_readers();
++    }
++
++    fn kirana_live_end(&mut self, why: Option<String>) {
++        if let Some(r) = self.renderer.as_mut() {
++            r.kirana_live_stop();
++        }
++        self.kirana_live.stop_readers();
++        self.kirana_live.state = match why {
++            Some(w) => State::Failed(w, Instant::now()),
++            None => State::Off,
++        };
++    }
++
++    /// Once a frame: a found encoder starts the stream; a stream that died is told.
++    fn kirana_live_poll(&mut self) {
++        let ready = match &self.kirana_live.state {
++            State::Preparing(slot) => slot.lock().ok().and_then(|mut s| s.take()),
++            State::Live { stats, .. } if !stats.running.load(Ordering::Acquire) => {
++                let why = last_log_line().or_else(|| stats.error.lock().ok().and_then(|e| e.clone())).unwrap_or_else(|| "stream berhenti".into());
++                self.kirana_live_end(Some(format!("LIVE berhenti: {why}")));
++                return;
++            }
++            State::Failed(_, at) if at.elapsed() > Duration::from_secs(12) => {
++                self.kirana_live.state = State::Off;
++                return;
++            }
++            _ => return,
++        };
++        let Some(found) = ready else { return };
++        let (program, enc) = match found {
++            Ok(f) => f,
++            Err(e) => return self.kirana_live_end(Some(e)),
++        };
++        let s = &self.kirana_live.settings;
++        let (size, fps) = (s.size(), s.fps.clamp(15, 60));
++        let Some((before, after)) = build_args(s, enc, size, fps) else {
++            return self.kirana_live_end(Some("Tidak ada platform yang dinyalakan".into()));
++        };
++        let spec = horizon_client::gfx::LiveSpec { program, before, after, size, fps, log: Some(log_path()) };
++        let started = self.renderer.as_mut().map(|r| r.kirana_live_start(spec));
++        match started {
++            Some(Ok(stats)) => self.kirana_live.state = State::Live { since: Instant::now(), stats },
++            Some(Err(e)) => self.kirana_live_end(Some(format!("ffmpeg tidak jalan: {e}"))),
++            None => self.kirana_live_end(Some("layar game belum siap".into())),
++        }
++    }
++
++    /// `KIRANA_LIVE_DEMO=1`: the HUD filled with a made-up audience, to see how it looks
++    /// without streaming (previews, the HUD editor).
++    fn kirana_live_demo(&mut self) {
++        if !matches!(self.kirana_live.state, State::Off) || std::env::var_os("KIRANA_LIVE_DEMO").is_none() {
++            return;
++        }
++        let mut s = Settings::default();
++        s.youtube.on = true;
++        s.twitch.on = true;
++        s.tiktok.on = true;
++        self.kirana_live.settings = s;
++        let mut f = Feed::default();
++        f.viewers = [Some(1240), Some(87), Some(3400)];
++        f.likes = [Some(0), None, Some(15200)];
++        let now = Instant::now();
++        let shade = |r: u8, g: u8, b: u8| -> Option<Picture> {
++            Some(Arc::new((0..PIC * PIC).map(|i| {
++                let (x, y) = ((i % PIC) as i32 - 8, (i / PIC) as i32 - 6);
++                if x * x + y * y < 12 { [250, 220, 190, 255] } else if y > 3 { [r, g, b, 255] } else { [r / 2, g / 2, b / 2, 255] }
++            }).collect()))
++        };
++        let demo = [
++            (Site::TikTok, Kind::Comment, "rara.mc", "kak bangun rumah jepang dong", shade(240, 120, 150)),
++            (Site::YouTube, Kind::Comment, "Budi Santoso", "mantap clientnya ringan banget", shade(90, 150, 240)),
++            (Site::Twitch, Kind::Comment, "dimas_gg", "GG! creeper di belakang!!", shade(150, 110, 240)),
++            (Site::TikTok, Kind::Comment, "nayla", "halo dari Medan", shade(120, 200, 160)),
++            (Site::YouTube, Kind::Member, "Sari Dewi", "Selamat datang, member baru!", shade(240, 190, 90)),
++        ];
++        for (n, (site, kind, name, text, pic)) in demo.into_iter().enumerate() {
++            let url = format!("demo:{n}");
++            f.pictures.insert(url.clone(), pic);
++            f.items.push_back(Item { site, kind, name: name.into(), text: text.into(), picture_url: Some(url), at: now - Duration::from_secs(2) });
++        }
++        self.kirana_live.feed = Arc::new(Mutex::new(f));
++        let (tx, _rx) = (Arc::new(horizon_client::gfx::LiveStats::default()), ());
++        tx.running.store(true, Ordering::Relaxed);
++        self.kirana_live.state = State::Live { since: now - Duration::from_secs(754), stats: tx };
++    }
++
++    /// The LIVE HUD: the counts from every platform, the newest follow or subscription, and the
++    /// comments with each commenter's picture and their platform's mark.
++    pub(super) fn draw_kirana_live(&mut self, batch: &mut HudBatch) {
++        self.kirana_live_demo();
++        self.kirana_live_poll();
++        let editing = self.hud_editing();
++        let (status, since) = match &self.kirana_live.state {
++            State::Off if !editing => return,
++            State::Off => ("LIVE".to_owned(), None),
++            State::Preparing(_) => ("menyiapkan…".to_owned(), None),
++            State::Live { since, .. } => ("LIVE".to_owned(), Some(*since)),
++            State::Failed(why, _) => (why.clone(), None),
++        };
++        let failed = matches!(self.kirana_live.state, State::Failed(..));
++        let (viewers, likes, trouble, items, pictures) = {
++            let Ok(f) = self.kirana_live.feed.lock() else { return };
++            let items: Vec<Item> = f.items.iter().rev().take(7).cloned().collect();
++            let pictures: Vec<Option<Picture>> = items.iter().map(|i| i.picture_url.as_ref().and_then(|u| f.pictures.get(u).cloned().flatten())).collect();
++            (f.viewers, f.likes, f.trouble.clone(), items, pictures)
++        };
++        let sites: Vec<Site> = [Site::YouTube, Site::Twitch, Site::TikTok]
++            .into_iter()
++            .filter(|s| {
++                let p = match s {
++                    Site::YouTube => &self.kirana_live.settings.youtube,
++                    Site::Twitch => &self.kirana_live.settings.twitch,
++                    Site::TikTok => &self.kirana_live.settings.tiktok,
++                };
++                editing || p.on || !p.channel.trim().is_empty()
++            })
++            .collect();
++        let ga = super::kirana_hud::glass_alpha();
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let w = 230.0;
++        let x = (ui.w - w - 10.0).round();
++        let mut y = 46.0;
++        let top = y;
++        let t = since.map_or(0.0, |s| s.elapsed().as_secs_f32());
++
++        // the head: LIVE, how long, and each platform's watchers
++        let head_h = 30.0;
++        let body_top = y;
++        ui.rounded(x, y, w, head_h, 12.0, col(INK, (0.88 + 0.1 * ga).min(0.98)));
++        ui.border(x, y, w, head_h, 12.0, col(0xffffff, 0.14));
++        let pulse = 0.55 + 0.45 * (t * 3.0).sin().abs();
++        let dot = if failed { GOLD } else { RED };
++        ui.rounded(x + 10.0, y + 11.0, 8.0, 8.0, 4.0, col(dot, if since.is_some() { pulse } else { 0.6 }));
++        if failed {
++            let size = ui.fit(Face::Medium, 10.5, &status, w - 34.0).max(8.0);
++            ui.text(Face::Medium, size, x + 24.0, y + 8.0, col(CREAM, 0.95), &status);
++        } else {
++            ui.text(Face::SemiBold, 11.5, x + 24.0, y + 7.0, col(CREAM, 1.0), &status);
++            if let Some(s) = since {
++                let secs = s.elapsed().as_secs();
++                let clock = if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60) } else { format!("{:02}:{:02}", secs / 60, secs % 60) };
++                ui.text(Face::Mono, 10.0, x + 56.0, y + 9.0, col(CREAM, 0.6), &clock);
++            }
++            // right side: per platform, its mark and how many watch; then all the likes
++            let mut rx = x + w - 10.0;
++            let total_likes: u64 = likes.iter().flatten().sum();
++            if total_likes > 0 {
++                let txt = count(total_likes);
++                let tw = ui.measure(Face::Mono, 10.0, &txt);
++                rx -= tw;
++                ui.text(Face::Mono, 10.0, rx, y + 9.0, col(CREAM, 0.9), &txt);
++                rx -= 13.0;
++                draw_icon(&mut ui, &logo::HEART, rx, y + 10.0, 10.0, col(ROSE, 1.0));
++                rx -= 8.0;
++            }
++            for &site in sites.iter().rev() {
++                let txt = viewers[site.index()].map_or("–".into(), count);
++                let tw = ui.measure(Face::Mono, 10.0, &txt);
++                rx -= tw;
++                ui.text(Face::Mono, 10.0, rx, y + 9.0, col(CREAM, 0.9), &txt);
++                rx -= 16.0;
++                draw_badge(&mut ui, site, rx, y + 8.0, 13.0, 1.0);
++                rx -= 7.0;
++            }
++        }
++        y += head_h + 6.0;
++
++        // the newest follow, subscription, membership or gift, for a few seconds
++        if let Some(alert) = items.iter().find(|i| i.kind != Kind::Comment && i.at.elapsed() < Duration::from_secs(8)) {
++            let k = (alert.at.elapsed().as_secs_f32() * 4.0).min(1.0);
++            let h = 34.0;
++            let c = alert.site.colour();
++            ui.rounded(x, y, w, h, 12.0, col(INK, 0.94 * k));
++            ui.rounded(x, y, w, h, 12.0, col(c, 0.18 * k));
++            ui.border(x, y, w, h, 12.0, col(c, 0.7 * k));
++            draw_badge(&mut ui, alert.site, x + 9.0, y + 9.0, 16.0, k);
++            draw_icon(&mut ui, &logo::STAR, x + w - 22.0, y + 11.0, 12.0, col(GOLD, k));
++            let what = match alert.kind {
++                Kind::Follow => "follow",
++                Kind::Subscribe => "subscribe",
++                Kind::Member => "jadi member",
++                Kind::Gift => "kirim hadiah",
++                Kind::Comment => "",
++            };
++            let title = format!("{} {what}", alert.name);
++            let room = w - 64.0;
++            let ts = ui.fit(Face::SemiBold, 11.5, &title, room).max(8.5);
++            ui.text(Face::SemiBold, ts, x + 32.0, y + 4.0, col(CREAM, k), &title);
++            if !alert.text.is_empty() {
++                let ss = ui.fit(Face::Regular, 9.5, &alert.text, room).max(7.5);
++                ui.text(Face::Regular, ss, x + 32.0, y + 19.0, col(CREAM, 0.7 * k), &alert.text);
++            }
++            y += h + 6.0;
++        }
++
++        // the comments, newest at the top, older ones fading
++        let comments: Vec<(usize, &Item)> = items.iter().enumerate().filter(|(_, i)| i.kind == Kind::Comment).take(6).collect();
++        if comments.is_empty() {
++            let note = trouble.iter().flatten().next().cloned().unwrap_or_else(|| {
++                if sites.is_empty() { "Isi nama channel di launcher untuk melihat komentar".into() } else { "Belum ada komentar".into() }
++            });
++            ui.rounded(x, y, w, 26.0, 10.0, col(INK, 0.7));
++            let ns = ui.fit(Face::Regular, 9.5, &note, w - 20.0).max(7.5);
++            ui.text(Face::Regular, ns, x + 10.0, y + 7.0, col(CREAM, 0.6), &note);
++            y += 26.0;
++        }
++        for (n, (i, item)) in comments.iter().enumerate() {
++            let a = (1.0 - n as f32 * 0.12).max(0.35) * (item.at.elapsed().as_secs_f32() * 5.0).min(1.0);
++            let h = 34.0;
++            ui.rounded(x, y, w, h, 10.0, col(INK, 0.82 * a));
++            draw_picture(&mut ui, pictures[*i].as_ref(), item.site.colour(), x + 7.0, y + 7.0, 20.0, a);
++            draw_badge(&mut ui, item.site, x + 19.0, y + 19.0, 10.0, a);
++            let room = w - 44.0;
++            let ns = ui.fit(Face::SemiBold, 10.0, &item.name, room).max(8.0);
++            let name_c = match item.site {
++                Site::TikTok => 0x7ff8f4,
++                Site::YouTube => 0xff8a9b,
++                Site::Twitch => 0xc0a2ff,
++            };
++            ui.text(Face::SemiBold, ns, x + 35.0, y + 3.0, col(name_c, a), &item.name);
++            let ts = ui.fit(Face::Regular, 10.0, &item.text, room).max(7.5);
++            ui.text(Face::Regular, ts, x + 35.0, y + 18.0, col(CREAM, 0.92 * a), &item.text);
++            y += h + 4.0;
++        }
++        let _ = (top, body_top);
++        ui.finish();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn keyed() -> Settings {
++        let mut s = Settings::default();
++        s.youtube = Platform { on: true, key: "yt-key".into(), ..Default::default() };
++        s.twitch = Platform { on: true, key: "tw-key".into(), ..Default::default() };
++        s.tiktok = Platform { on: true, key: "tt-key".into(), server: "rtmp://push.example/game/".into(), ..Default::default() };
++        s
++    }
++
++    #[test]
++    fn one_wide_encode_goes_to_youtube_and_twitch_and_a_tall_one_to_tiktok() {
++        let (_, after) = build_args(&keyed(), "libx264", [1280, 720], 30).unwrap();
++        let tees: Vec<&String> = after.iter().filter(|a| a.contains("[f=flv")).collect();
++        assert_eq!(tees.len(), 2);
++        assert_eq!(tees[0], "[f=flv:onfail=ignore]rtmp://a.rtmp.youtube.com/live2/yt-key|[f=flv:onfail=ignore]rtmp://live.twitch.tv/app/tw-key");
++        assert_eq!(tees[1], "[f=flv:onfail=ignore]rtmp://push.example/game/tt-key");
++        let graph = &after[after.iter().position(|a| a == "-filter_complex").unwrap() + 1];
++        assert!(graph.contains("split=2"));
++        assert!(graph.contains("crop=404:720"));
++    }
++
++    #[test]
++    fn nothing_is_streamed_without_a_key() {
++        let mut s = Settings::default();
++        s.youtube.on = true;
++        assert!(build_args(&s, "libx264", [1280, 720], 30).is_none());
++    }
++
++    #[test]
++    fn a_twitch_comment_and_subscription_are_read() {
++        let c = twitch_line("@badge-info=;display-name=Budi;emotes= :budi!budi@budi.tmi.twitch.tv PRIVMSG #kirana :halo semua").unwrap();
++        assert_eq!((c.kind, c.name.as_str(), c.text.as_str()), (Kind::Comment, "Budi", "halo semua"));
++        assert_eq!(c.picture_url.as_deref(), Some("twitch:budi"));
++        let s = twitch_line("@display-name=Sari;msg-id=sub;system-msg=Sari\\ssubscribed :tmi.twitch.tv USERNOTICE #kirana").unwrap();
++        assert_eq!(s.kind, Kind::Subscribe);
++        assert!(twitch_line(":tmi.twitch.tv 001 justinfan123 :Welcome").is_none());
++    }
++
++    #[test]
++    fn people_counts_are_read_as_youtube_writes_them() {
++        assert_eq!(loose_count("1.234"), Some(1234));
++        assert_eq!(loose_count("1,2 rb"), Some(1200));
++        assert_eq!(loose_count("3.4K"), Some(3400));
++        assert_eq!(loose_count("suka"), None);
++    }
++
++    #[test]
++    fn counts_are_short_in_indonesian() {
++        assert_eq!(count(999), "999");
++        assert_eq!(count(1200), "1,2rb");
++        assert_eq!(count(2_000_000), "2jt");
++    }
++
++    #[test]
++    fn a_picture_is_averaged_to_sixteen_squared() {
++        let px = vec![10u8, 20, 30, 255].repeat(64 * 32);
++        let out = shrink(&(64, 32, px)).unwrap();
++        assert_eq!(out.len(), 256);
++        assert_eq!(out[0], [10, 20, 30, 255]);
++    }
++}
+diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
+index fceb4ee4..3bb2728d 100644
+--- a/crates/horizon-client/src/game/interface/kirana_pause.rs
++++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
+@@ -13,6 +13,8 @@ const PANEL: u32 = 0x1d1924;
+ const CREAM: u32 = 0xf4ece1;
+ const ROSE: u32 = 0xe8708f;
+ const GOLD: u32 = 0xf2c46d;
++/// The LIVE button's id among the pause buttons' (theirs are small numbers).
++const LIVE_BUTTON: u8 = 250;
+ 
+ /// Pixel icons, 9 by 9.
+ pub(super) mod icon {
+@@ -74,6 +76,7 @@ impl Game<'_> {
+         let layout = self.pause_layout(gw, gh);
+         let additions = self.pause_screen_additions().map(|(label, _)| label);
+         let server = self.external_server();
++        let live_on = self.kirana_live.live();
+         let scale = batch.scale;
+         let atlas = &self.gui.atlas;
+         let mut ui = Ui::new(atlas, batch, self.cursor);
+@@ -95,7 +98,7 @@ impl Game<'_> {
+         let tiles: Vec<_> = buttons.iter().copied().filter(|b| !matches!(b.4, 0 | 2)).collect();
+         let rows = tiles.len().div_ceil(2) as f32;
+         let pw = 480.0;
+-        let ph = 26.0 + 18.0 + 38.0 + 30.0 + 52.0 + 18.0 + rows * 72.0 + 8.0 + 46.0 + 28.0;
++        let ph = 26.0 + 18.0 + 38.0 + 30.0 + 52.0 + 18.0 + rows * 72.0 + 8.0 + 54.0 + 46.0 + 28.0;
+         let (px, py) = (((sw - pw) / 2.0).round(), ((sh - ph) / 2.0 - 10.0).round().max(12.0));
+         ui.rounded(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, 21.0, col(0xffffff, 0.08));
+         ui.rounded(px, py, pw, ph, 20.0, col(PANEL, 0.97));
+@@ -156,6 +159,21 @@ impl Game<'_> {
+         }
+         y += rows * 72.0 + 8.0;
+ 
++        // Kirana LIVE: stream to YouTube, Twitch and TikTok from here
++        {
++            let r = [left, y, width, 46.0];
++            let over = inside(cursor, r);
++            let (label, hint) = if live_on { ("Akhiri LIVE", "streaming sedang berjalan") } else { ("Mulai LIVE", "YouTube · Twitch · TikTok sekaligus") };
++            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xff3b4e, if over { 0.26 } else { 0.14 }));
++            ui.border(r[0], r[1], r[2], r[3], 14.0, col(0xff3b4e, if over { 0.8 } else { 0.4 }));
++            ui.rounded(r[0] + 18.0, r[1] + 18.0, 10.0, 10.0, 5.0, col(0xff3b4e, 1.0));
++            ui.text(Face::SemiBold, 13.5, r[0] + 40.0, r[1] + 6.0, col(CREAM, 1.0), label);
++            ui.text(Face::Regular, 10.5, r[0] + 40.0, r[1] + 25.0, col(CREAM, 0.55), hint);
++            state.hits.push((r, LIVE_BUTTON));
++            state.widgets.push((r, label.into(), true));
++        }
++        y += 54.0;
++
+         // back to Kirana (saving the world, or leaving the server)
+         if let Some(&(.., key, id, active)) = buttons.iter().find(|b| b.4 == 2) {
+             let r = [left, y, width, 46.0];
+@@ -193,6 +211,11 @@ impl Game<'_> {
+     pub(super) fn kirana_pause_click(&mut self) -> Result<()> {
+         let (x, y) = (self.cursor.0 * self.kirana_pause.to_dp, self.cursor.1 * self.kirana_pause.to_dp);
+         let hit = self.kirana_pause.hits.iter().find(|(r, _)| inside((x, y), *r)).map(|(_, id)| *id);
++        if hit == Some(LIVE_BUTTON) {
++            self.audio.play_button_click();
++            self.kirana_live_toggle();
++            return Ok(());
++        }
+         if let Some(id) = hit {
+             self.pause_focus = Some(id);
+             self.audio.play_button_click();
+-- 
+2.56.1
+

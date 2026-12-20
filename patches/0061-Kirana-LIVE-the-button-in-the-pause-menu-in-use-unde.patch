@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:58:45 +0700
+Subject: [PATCH 61/62] Kirana LIVE: the button in the pause menu in use (under
+ Simpan & Kembali), the HUD's head on two rows under the minimap,
+ KIRANA_LIVE_DEMO for previews
+
+---
+ .../src/game/interface/kirana_live.rs         | 47 ++++++++++---------
+ .../src/game/interface/kirana_pause.rs        | 25 +---------
+ .../src/game/interface/screens.rs             | 24 ++++++++++
+ 3 files changed, 50 insertions(+), 46 deletions(-)
+
+diff --git a/crates/horizon-client/src/game/interface/kirana_live.rs b/crates/horizon-client/src/game/interface/kirana_live.rs
+index d5e8faf8..6edf7270 100644
+--- a/crates/horizon-client/src/game/interface/kirana_live.rs
++++ b/crates/horizon-client/src/game/interface/kirana_live.rs
+@@ -861,7 +861,7 @@ fn draw_badge(ui: &mut Ui<'_>, site: Site, x: f32, y: f32, size: f32, a: f32) {
+ 
+ /// Where the LIVE HUD stands before the player moves it: the right side, under the top.
+ pub(super) fn default_rect((w, _h): (f32, f32)) -> [f32; 4] {
+-    [w - 196.0, 40.0, 190.0, 170.0]
++    [w - 196.0, 112.0, 190.0, 190.0]
+ }
+ 
+ impl Game<'_> {
+@@ -940,6 +940,16 @@ impl Game<'_> {
+     /// `KIRANA_LIVE_DEMO=1`: the HUD filled with a made-up audience, to see how it looks
+     /// without streaming (previews, the HUD editor).
+     fn kirana_live_demo(&mut self) {
++        if std::env::var_os("KIRANA_LIVE_DEMO").is_some()
++            && let Ok(mut f) = self.kirana_live.feed.lock()
++        {
++            // the made-up alert stays on screen
++            for i in f.items.iter_mut().filter(|i| i.kind != Kind::Comment) {
++                if i.at.elapsed() > Duration::from_secs(5) {
++                    i.at = Instant::now() - Duration::from_secs(1);
++                }
++            }
++        }
+         if !matches!(self.kirana_live.state, State::Off) || std::env::var_os("KIRANA_LIVE_DEMO").is_none() {
+             return;
+         }
+@@ -1011,13 +1021,12 @@ impl Game<'_> {
+         let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
+         let w = 230.0;
+         let x = (ui.w - w - 10.0).round();
+-        let mut y = 46.0;
+-        let top = y;
++        // under the minimap in the top right corner
++        let mut y = 112.0;
+         let t = since.map_or(0.0, |s| s.elapsed().as_secs_f32());
+ 
+-        // the head: LIVE, how long, and each platform's watchers
+-        let head_h = 30.0;
+-        let body_top = y;
++        // the head: LIVE and how long, the likes; under it each platform's watchers
++        let head_h = if failed { 30.0 } else { 46.0 };
+         ui.rounded(x, y, w, head_h, 12.0, col(INK, (0.88 + 0.1 * ga).min(0.98)));
+         ui.border(x, y, w, head_h, 12.0, col(0xffffff, 0.14));
+         let pulse = 0.55 + 0.45 * (t * 3.0).sin().abs();
+@@ -1028,31 +1037,26 @@ impl Game<'_> {
+             ui.text(Face::Medium, size, x + 24.0, y + 8.0, col(CREAM, 0.95), &status);
+         } else {
+             ui.text(Face::SemiBold, 11.5, x + 24.0, y + 7.0, col(CREAM, 1.0), &status);
++            let sw = ui.measure(Face::SemiBold, 11.5, &status);
+             if let Some(s) = since {
+                 let secs = s.elapsed().as_secs();
+                 let clock = if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60) } else { format!("{:02}:{:02}", secs / 60, secs % 60) };
+-                ui.text(Face::Mono, 10.0, x + 56.0, y + 9.0, col(CREAM, 0.6), &clock);
++                ui.text(Face::Mono, 10.0, x + 30.0 + sw, y + 9.0, col(CREAM, 0.6), &clock);
+             }
+-            // right side: per platform, its mark and how many watch; then all the likes
+-            let mut rx = x + w - 10.0;
+             let total_likes: u64 = likes.iter().flatten().sum();
+             if total_likes > 0 {
+                 let txt = count(total_likes);
+                 let tw = ui.measure(Face::Mono, 10.0, &txt);
+-                rx -= tw;
+-                ui.text(Face::Mono, 10.0, rx, y + 9.0, col(CREAM, 0.9), &txt);
+-                rx -= 13.0;
+-                draw_icon(&mut ui, &logo::HEART, rx, y + 10.0, 10.0, col(ROSE, 1.0));
+-                rx -= 8.0;
++                ui.text(Face::Mono, 10.0, x + w - 10.0 - tw, y + 9.0, col(CREAM, 0.9), &txt);
++                draw_icon(&mut ui, &logo::HEART, x + w - 24.0 - tw, y + 10.0, 10.0, col(ROSE, 1.0));
+             }
+-            for &site in sites.iter().rev() {
++            // each platform: its mark and how many watch, left to right
++            let mut cx = x + 10.0;
++            for &site in &sites {
+                 let txt = viewers[site.index()].map_or("–".into(), count);
+-                let tw = ui.measure(Face::Mono, 10.0, &txt);
+-                rx -= tw;
+-                ui.text(Face::Mono, 10.0, rx, y + 9.0, col(CREAM, 0.9), &txt);
+-                rx -= 16.0;
+-                draw_badge(&mut ui, site, rx, y + 8.0, 13.0, 1.0);
+-                rx -= 7.0;
++                draw_badge(&mut ui, site, cx, y + 27.0, 13.0, 1.0);
++                ui.text(Face::Mono, 10.0, cx + 17.0, y + 27.0, col(CREAM, 0.9), &txt);
++                cx += 17.0 + ui.measure(Face::Mono, 10.0, &txt) + 12.0;
+             }
+         }
+         y += head_h + 6.0;
+@@ -1114,7 +1118,6 @@ impl Game<'_> {
+             ui.text(Face::Regular, ts, x + 35.0, y + 18.0, col(CREAM, 0.92 * a), &item.text);
+             y += h + 4.0;
+         }
+-        let _ = (top, body_top);
+         ui.finish();
+     }
+ }
+diff --git a/crates/horizon-client/src/game/interface/kirana_pause.rs b/crates/horizon-client/src/game/interface/kirana_pause.rs
+index 3bb2728d..fceb4ee4 100644
+--- a/crates/horizon-client/src/game/interface/kirana_pause.rs
++++ b/crates/horizon-client/src/game/interface/kirana_pause.rs
+@@ -13,8 +13,6 @@ const PANEL: u32 = 0x1d1924;
+ const CREAM: u32 = 0xf4ece1;
+ const ROSE: u32 = 0xe8708f;
+ const GOLD: u32 = 0xf2c46d;
+-/// The LIVE button's id among the pause buttons' (theirs are small numbers).
+-const LIVE_BUTTON: u8 = 250;
+ 
+ /// Pixel icons, 9 by 9.
+ pub(super) mod icon {
+@@ -76,7 +74,6 @@ impl Game<'_> {
+         let layout = self.pause_layout(gw, gh);
+         let additions = self.pause_screen_additions().map(|(label, _)| label);
+         let server = self.external_server();
+-        let live_on = self.kirana_live.live();
+         let scale = batch.scale;
+         let atlas = &self.gui.atlas;
+         let mut ui = Ui::new(atlas, batch, self.cursor);
+@@ -98,7 +95,7 @@ impl Game<'_> {
+         let tiles: Vec<_> = buttons.iter().copied().filter(|b| !matches!(b.4, 0 | 2)).collect();
+         let rows = tiles.len().div_ceil(2) as f32;
+         let pw = 480.0;
+-        let ph = 26.0 + 18.0 + 38.0 + 30.0 + 52.0 + 18.0 + rows * 72.0 + 8.0 + 54.0 + 46.0 + 28.0;
++        let ph = 26.0 + 18.0 + 38.0 + 30.0 + 52.0 + 18.0 + rows * 72.0 + 8.0 + 46.0 + 28.0;
+         let (px, py) = (((sw - pw) / 2.0).round(), ((sh - ph) / 2.0 - 10.0).round().max(12.0));
+         ui.rounded(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, 21.0, col(0xffffff, 0.08));
+         ui.rounded(px, py, pw, ph, 20.0, col(PANEL, 0.97));
+@@ -159,21 +156,6 @@ impl Game<'_> {
+         }
+         y += rows * 72.0 + 8.0;
+ 
+-        // Kirana LIVE: stream to YouTube, Twitch and TikTok from here
+-        {
+-            let r = [left, y, width, 46.0];
+-            let over = inside(cursor, r);
+-            let (label, hint) = if live_on { ("Akhiri LIVE", "streaming sedang berjalan") } else { ("Mulai LIVE", "YouTube · Twitch · TikTok sekaligus") };
+-            ui.rounded(r[0], r[1], r[2], r[3], 14.0, col(0xff3b4e, if over { 0.26 } else { 0.14 }));
+-            ui.border(r[0], r[1], r[2], r[3], 14.0, col(0xff3b4e, if over { 0.8 } else { 0.4 }));
+-            ui.rounded(r[0] + 18.0, r[1] + 18.0, 10.0, 10.0, 5.0, col(0xff3b4e, 1.0));
+-            ui.text(Face::SemiBold, 13.5, r[0] + 40.0, r[1] + 6.0, col(CREAM, 1.0), label);
+-            ui.text(Face::Regular, 10.5, r[0] + 40.0, r[1] + 25.0, col(CREAM, 0.55), hint);
+-            state.hits.push((r, LIVE_BUTTON));
+-            state.widgets.push((r, label.into(), true));
+-        }
+-        y += 54.0;
+-
+         // back to Kirana (saving the world, or leaving the server)
+         if let Some(&(.., key, id, active)) = buttons.iter().find(|b| b.4 == 2) {
+             let r = [left, y, width, 46.0];
+@@ -211,11 +193,6 @@ impl Game<'_> {
+     pub(super) fn kirana_pause_click(&mut self) -> Result<()> {
+         let (x, y) = (self.cursor.0 * self.kirana_pause.to_dp, self.cursor.1 * self.kirana_pause.to_dp);
+         let hit = self.kirana_pause.hits.iter().find(|(r, _)| inside((x, y), *r)).map(|(_, id)| *id);
+-        if hit == Some(LIVE_BUTTON) {
+-            self.audio.play_button_click();
+-            self.kirana_live_toggle();
+-            return Ok(());
+-        }
+         if let Some(id) = hit {
+             self.pause_focus = Some(id);
+             self.audio.play_button_click();
+diff --git a/crates/horizon-client/src/game/interface/screens.rs b/crates/horizon-client/src/game/interface/screens.rs
+index 5991f598..2c4a77ce 100644
+--- a/crates/horizon-client/src/game/interface/screens.rs
++++ b/crates/horizon-client/src/game/interface/screens.rs
+@@ -565,6 +565,12 @@ impl Game<'_> {
+                 });
+             }
+         }
++        // Kirana LIVE: start or end the stream, under the menu's buttons
++        if let Some([x, y, bw, bh]) = kirana_live_button(layout) {
++            let hover = ui::hovered(self.cursor, x, y, bw, bh);
++            let label = if self.kirana_live.live() { "\u{25cf} Akhiri LIVE" } else { "\u{25cf} Mulai LIVE" };
++            ui::focused_button(batch, atlas, [x, y, bw, bh], &Text::literal(label), true, hover, false, None, Some("kirana-live"));
++        }
+         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+         // SpriteIconButton.withTootip: the label as a tooltip.
+         if let Some(tip) = tooltip {
+@@ -657,6 +663,13 @@ impl Game<'_> {
+                 &fallback
+             }
+         };
++        if let Some([x, y, bw, bh]) = kirana_live_button(layout)
++            && ui::hovered(self.cursor, x, y, bw, bh)
++        {
++            self.audio.play_button_click();
++            self.kirana_live_toggle();
++            return Ok(());
++        }
+         let reporting = self.player_reporting_active();
+         let friends_shown = self.friends_shown();
+         let icons = layout.icons;
+@@ -1375,3 +1388,14 @@ mod tests {
+         assert_eq!(at(215.0, 84.0), None);
+     }
+ }
++
++/// Kirana LIVE's button in the pause menu: as wide as the menu, under its last button.
++fn kirana_live_button(layout: &PauseLayout) -> Option<[f32; 4]> {
++    if !kirana_mode() {
++        return None;
++    }
++    let left = layout.buttons.iter().map(|b| b.0).fold(f32::MAX, f32::min);
++    let right = layout.buttons.iter().map(|b| b.0 + b.2).fold(f32::MIN, f32::max);
++    let bottom = layout.buttons.iter().map(|b| b.1).fold(f32::MIN, f32::max);
++    (right > left).then(|| [left, bottom + 24.0, right - left, 20.0])
++}
+-- 
+2.56.1
+
