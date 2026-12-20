@@ -1,0 +1,989 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:14:01 +0700
+Subject: [PATCH 63/63] Kirana 0.15.15: LIVE viewers walk along the bottom of
+ the screen, song requests, who comes in
+
+- kirana_penonton: everyone who comments, comes in, follows or gifts in the LIVE is a small walker
+  with their picture as its face; they wander, climb the hotbar and walk along its top, never stand
+  over the hotbar or the chat; /tidur /joget /lompat /duduk /halo; comments over their heads;
+  a quiet viewer leaves after ten minutes (TikTok does not tell who leaves).
+- Song requests: /play in YouTube/Twitch chats forwarded to the stream process; the music card's
+  Antrean tab shows the song playing, the queue, skip, remove and requests on/off.
+- TikTok "came in" notices (Join): a short alert and a quiet line in the feed.
+- KIRANA_MUSIC_TAB opens the music card on a tab (previews); the demo keeps its walkers busy.
+---
+ crates/horizon-client/src/game.rs             |   3 +
+ .../horizon-client/src/game/interface/hud.rs  |   3 +
+ .../src/game/interface/kirana_live.rs         | 149 ++++-
+ .../src/game/interface/kirana_music.rs        |  91 +++-
+ .../src/game/interface/kirana_penonton.rs     | 507 ++++++++++++++++++
+ 5 files changed, 740 insertions(+), 13 deletions(-)
+ create mode 100644 crates/horizon-client/src/game/interface/kirana_penonton.rs
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 0376fec8..8f41fb70 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -1086,6 +1086,8 @@ struct Game<'a> {
+     kirana_island: kirana_island::Island,
+     /// Kirana LIVE: the stream and its audience HUD (`kirana_live`).
+     kirana_live: kirana_live::KiranaLive,
++    /// The LIVE viewers walking along the bottom of the screen.
++    kirana_crowd: kirana_penonton::Crowd,
+     /// Kirana's 3D GUI: the container screens' tilt (`kirana_spatial`).
+     kirana_spatial: kirana_spatial::Spatial,
+     lod_source_attempted: bool,
+@@ -11506,6 +11508,7 @@ impl<'a> Game<'a> {
+             kirana_teman: Default::default(),
+             kirana_island: Default::default(),
+             kirana_live: Default::default(),
++            kirana_crowd: Default::default(),
+             kirana_spatial: Default::default(),
+             lod_source_attempted: false,
+             lod_first_load: false,
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index a05d323c..eec6e897 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -529,6 +529,9 @@ impl Game<'_> {
+                 self.kirana_layer(kirana_hud::KOMPAS, batch, |g, batch| g.draw_kirana_kompas(batch));
+                 self.draw_kirana_music_layers(batch);
+                 self.kirana_layer(kirana_live::LAYER, batch, |g, batch| g.draw_kirana_live(batch));
++                if self.screen != Screen::HudEditor {
++                    self.draw_kirana_penonton(batch);
++                }
+                 self.draw_kirana_teman(batch);
+                 self.draw_kirana_chest_marks(batch);
+             }
+diff --git a/crates/horizon-client/src/game/interface/kirana_live.rs b/crates/horizon-client/src/game/interface/kirana_live.rs
+index aafa8fbd..756fe89b 100644
+--- a/crates/horizon-client/src/game/interface/kirana_live.rs
++++ b/crates/horizon-client/src/game/interface/kirana_live.rs
+@@ -29,10 +29,10 @@ use std::{
+ 
+ pub(super) const LAYER: &str = "kirana:live";
+ 
+-const INK: u32 = 0x16131c;
+-const CREAM: u32 = 0xf4ece1;
+-const ROSE: u32 = 0xe8708f;
+-const GOLD: u32 = 0xf2c46d;
++pub(super) const INK: u32 = 0x16131c;
++pub(super) const CREAM: u32 = 0xf4ece1;
++pub(super) const ROSE: u32 = 0xe8708f;
++pub(super) const GOLD: u32 = 0xf2c46d;
+ const RED: u32 = 0xff3b4e;
+ 
+ // ---------------------------------------------------------------- settings
+@@ -462,10 +462,10 @@ pub(super) enum Site {
+ }
+ 
+ impl Site {
+-    fn index(self) -> usize {
++    pub(super) fn index(self) -> usize {
+         self as usize
+     }
+-    fn colour(self) -> u32 {
++    pub(super) fn colour(self) -> u32 {
+         match self {
+             Site::YouTube => 0xff0033,
+             Site::Twitch => 0x9146ff,
+@@ -505,6 +505,8 @@ pub(super) enum Kind {
+     Subscribe,
+     Member,
+     Gift,
++    /// Someone came into the LIVE (TikTok): a line in the feed and a short notice.
++    Join,
+ }
+ 
+ /// A commenter's picture, small: 16 x 16 RGBA, drawn as pixels in the HUD's style.
+@@ -529,10 +531,35 @@ pub(super) struct Feed {
+     /// What a platform's reader last said went wrong (shown small under its count).
+     pub trouble: [Option<String>; 3],
+     pub pictures: HashMap<String, Option<Picture>>,
++    /// Everyone who did something in the LIVE lately (the walkers at the bottom of the screen),
++    /// by platform and name.
++    pub crowd: HashMap<String, super::kirana_penonton::Seen>,
++    /// Song requests from the chats this game reads (YouTube, Twitch), for the stream process.
++    pub forward: Vec<(String, String)>,
++    /// The viewers' song queue, as the stream process last told it.
++    pub lagu: LaguView,
++}
++
++/// The viewers' song queue (`/play …`), as the stream process tells it.
++#[derive(Clone, Default)]
++pub(super) struct LaguView {
++    /// Whether the stream process has said anything yet (a LIVE with requests).
++    pub known: bool,
++    pub on: bool,
++    /// Playing now: title, who asked, seconds, since when.
++    pub now: Option<(String, String, u64, Instant)>,
++    pub queue: Vec<(String, String)>,
+ }
+ 
+ impl Feed {
+     fn push(&mut self, item: Item) {
++        super::kirana_penonton::saw(self, &item);
++        if item.kind == Kind::Comment
++            && item.site != Site::TikTok
++            && let Some(song) = super::kirana_penonton::song_asked(&item.text)
++        {
++            self.forward.push((item.name.clone(), song.to_owned()));
++        }
+         self.items.push_back(item);
+         while self.items.len() > 40 {
+             self.items.pop_front();
+@@ -876,9 +903,32 @@ fn read_tiktok_siaran(_user: String, feed: Shared, stop: Arc<AtomicBool>) {
+                 }
+                 "follow" => f.push(item(Kind::Follow, "mengikuti kamu".into())),
+                 "share" => f.push(item(Kind::Comment, "membagikan LIVE ini".into())),
++                "masuk" => f.push(item(Kind::Join, "masuk ke LIVE".into())),
+                 "like" => f.likes[Site::TikTok.index()] = v["total"].as_u64(),
+                 "penonton" => f.viewers[Site::TikTok.index()] = v["count"].as_u64(),
+                 "masalah" => f.trouble[Site::TikTok.index()] = v["text"].as_str().map(str::to_owned),
++                "lagu" => {
++                    let pair = |x: &serde_json::Value| (x["title"].as_str().unwrap_or("").to_owned(), x["user"].as_str().unwrap_or("").to_owned());
++                    f.lagu = LaguView {
++                        known: true,
++                        on: v["on"].as_bool().unwrap_or(true),
++                        now: v["now"].is_object().then(|| {
++                            let (title, user) = pair(&v["now"]);
++                            let ago = Duration::from_secs(v["now"]["elapsed"].as_u64().unwrap_or(0));
++                            (title, user, v["now"]["secs"].as_u64().unwrap_or(0), Instant::now().checked_sub(ago).unwrap_or_else(Instant::now))
++                        }),
++                        queue: v["queue"].as_array().map(|q| q.iter().map(pair).collect()).unwrap_or_default(),
++                    };
++                }
++                "lagu-masuk" => {
++                    let mut i = item(Kind::Join, format!("minta lagu: {}", text("title")));
++                    i.picture_url = f.crowd.values().find(|c| c.name == i.name).and_then(|c| c.picture_url.clone());
++                    f.items.push_back(i);
++                }
++                "lagu-gagal" => {
++                    let i = item(Kind::Join, format!("lagu: {}", text("text")));
++                    f.items.push_back(i);
++                }
+                 _ => {}
+             }
+         }
+@@ -891,7 +941,13 @@ fn fetch_pictures(feed: Shared, stop: Arc<AtomicBool>) {
+     let agent = http();
+     while !stop.load(Ordering::Relaxed) {
+         let wanted = feed.lock().ok().and_then(|mut f| {
+-            let url = f.items.iter().rev().filter_map(|i| i.picture_url.clone()).find(|u| !f.pictures.contains_key(u))?;
++            let url = f
++                .items
++                .iter()
++                .rev()
++                .filter_map(|i| i.picture_url.clone())
++                .chain(f.crowd.values().filter_map(|c| c.picture_url.clone()))
++                .find(|u| !f.pictures.contains_key(u))?;
+             f.pictures.insert(url.clone(), None);
+             Some(url)
+         });
+@@ -1096,11 +1152,11 @@ fn count(n: u64) -> String {
+     }
+ }
+ 
+-fn col(rgb: u32, a: f32) -> u32 {
++pub(super) fn col(rgb: u32, a: f32) -> u32 {
+     hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8)
+ }
+ 
+-fn draw_picture(ui: &mut Ui<'_>, pic: Option<&Picture>, fallback: u32, x: f32, y: f32, size: f32, a: f32) {
++pub(super) fn draw_picture(ui: &mut Ui<'_>, pic: Option<&Picture>, fallback: u32, x: f32, y: f32, size: f32, a: f32) {
+     let r = size / 2.0;
+     match pic {
+         Some(p) => {
+@@ -1250,6 +1306,27 @@ impl Game<'_> {
+         }
+     }
+ 
++    /// The song queue's commands to the stream process (`LEWATI`, `HAPUS n`, `NYALA 0|1`,
++    /// `MINTA who\tsong`), sent on a thread of their own.
++    pub(super) fn kirana_live_lagu(&self, cmd: String) {
++        std::thread::spawn(move || {
++            use std::io::Write;
++            let Some(exe) = kirana_exe() else { return };
++            let Some(st) = siaran_status(&exe).filter(|st| st.port != 0) else { return };
++            if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", st.port)) {
++                let _ = c.write_all(format!("KIRANA {} LAGU {}\n", st.token, cmd.replace(['\r', '\n'], " ")).as_bytes());
++            }
++        });
++    }
++
++    /// Song requests from YouTube and Twitch, to the stream process that plays the queue.
++    fn kirana_live_forward(&mut self) {
++        let asked = self.kirana_live.feed.lock().map(|mut f| std::mem::take(&mut f.forward)).unwrap_or_default();
++        for (who, song) in asked {
++            self.kirana_live_lagu(format!("MINTA {}\t{}", who.replace('\t', " "), song.replace('\t', " ")));
++        }
++    }
++
+     /// `KIRANA_LIVE_DEMO=1`: the HUD filled with a made-up audience, to see how it looks
+     /// without streaming (previews, the HUD editor).
+     fn kirana_live_demo(&mut self) {
+@@ -1262,6 +1339,20 @@ impl Game<'_> {
+                     i.at = Instant::now() - Duration::from_secs(1);
+                 }
+             }
++            // and the made-up walkers keep doing their emotes and saying their words
++            for c in f.crowd.values_mut() {
++                if let Some((e, at)) = c.emote
++                    && at.elapsed() > Duration::from_secs(15)
++                {
++                    c.emote = Some((e, Instant::now()));
++                }
++                if let Some((t, at)) = c.said.clone()
++                    && at.elapsed() > Duration::from_secs(9)
++                {
++                    c.said = Some((t, Instant::now()));
++                }
++                c.last = Instant::now();
++            }
+         }
+         if !matches!(self.kirana_live.state, State::Off) || std::env::var_os("KIRANA_LIVE_DEMO").is_none() {
+             return;
+@@ -1282,6 +1373,7 @@ impl Game<'_> {
+             }).collect()))
+         };
+         let demo = [
++            (Site::TikTok, Kind::Join, "kevin.craft", "masuk ke LIVE", shade(110, 170, 230)),
+             (Site::TikTok, Kind::Comment, "rara.mc", "kak bangun rumah jepang dong", shade(240, 120, 150)),
+             (Site::YouTube, Kind::Comment, "Budi Santoso", "mantap clientnya ringan banget", shade(90, 150, 240)),
+             (Site::Twitch, Kind::Comment, "dimas_gg", "GG! creeper di belakang!!", shade(150, 110, 240)),
+@@ -1291,8 +1383,23 @@ impl Game<'_> {
+         for (n, (site, kind, name, text, pic)) in demo.into_iter().enumerate() {
+             let url = format!("demo:{n}");
+             f.pictures.insert(url.clone(), pic);
+-            f.items.push_back(Item { site, kind, name: name.into(), text: text.into(), picture_url: Some(url), at: now - Duration::from_secs(2) });
++            let item = Item { site, kind, name: name.into(), text: text.into(), picture_url: Some(url), at: now - Duration::from_secs(2) };
++            super::kirana_penonton::saw(&mut f, &item);
++            f.items.push_back(item);
++        }
++        // a few more walkers doing what the chat can ask for, and a song queue
++        for (n, (name, said)) in [("budi.gg", "/joget"), ("sasa", "/tidur"), ("ojan_mc", "/duduk"), ("lia", "/halo"), ("kak.rian", "wkwk creeper")].into_iter().enumerate() {
++            let url = format!("demo:w{n}");
++            f.pictures.insert(url.clone(), shade(80 + 30 * n as u8, 200 - 25 * n as u8, 140 + 20 * n as u8));
++            let item = Item { site: Site::TikTok, kind: Kind::Comment, name: name.into(), text: said.into(), picture_url: Some(url), at: now };
++            super::kirana_penonton::saw(&mut f, &item);
+         }
++        f.lagu = LaguView {
++            known: true,
++            on: true,
++            now: Some(("Mahalini - Sial".into(), "rara.mc".into(), 244, now - Duration::from_secs(71))),
++            queue: vec![("Tulus - Hati-Hati di Jalan".into(), "nayla".into()), ("NIKI - Every Summertime".into(), "dimas_gg".into()), ("Bernadya - Untungnya, Hidup Harus Tetap Berjalan".into(), "budi.gg".into())],
++        };
+         self.kirana_live.feed = Arc::new(Mutex::new(f));
+         let (tx, _rx) = (Arc::new(horizon_client::gfx::LiveStats::default()), ());
+         tx.running.store(true, Ordering::Relaxed);
+@@ -1304,6 +1411,7 @@ impl Game<'_> {
+     pub(super) fn draw_kirana_live(&mut self, batch: &mut HudBatch) {
+         self.kirana_live_demo();
+         self.kirana_live_poll();
++        self.kirana_live_forward();
+         let editing = self.hud_editing();
+         // the HUD can be switched off (MOD screen); the stream goes on without it
+         if !editing && !super::kirana_hud::feature_on("live") {
+@@ -1379,7 +1487,12 @@ impl Game<'_> {
+         y += head_h + 6.0;
+ 
+         // the newest follow, subscription, membership or gift, for a few seconds
+-        if let Some(alert) = items.iter().find(|i| i.kind != Kind::Comment && i.at.elapsed() < Duration::from_secs(8)) {
++        // (someone coming in only for a moment: many come in at once on a busy LIVE)
++        if let Some(alert) = items.iter().find(|i| match i.kind {
++            Kind::Comment => false,
++            Kind::Join => i.at.elapsed() < Duration::from_secs(3),
++            _ => i.at.elapsed() < Duration::from_secs(8),
++        }) {
+             let k = (alert.at.elapsed().as_secs_f32() * 4.0).min(1.0);
+             let h = 34.0;
+             let c = alert.site.colour();
+@@ -1393,6 +1506,7 @@ impl Game<'_> {
+                 Kind::Subscribe => "subscribe",
+                 Kind::Member => "jadi member",
+                 Kind::Gift => "kirim hadiah",
++                Kind::Join => "masuk ke LIVE",
+                 Kind::Comment => "",
+             };
+             let title = format!("{} {what}", alert.name);
+@@ -1407,7 +1521,7 @@ impl Game<'_> {
+         }
+ 
+         // the comments, newest at the top, older ones fading
+-        let comments: Vec<(usize, &Item)> = items.iter().enumerate().filter(|(_, i)| i.kind == Kind::Comment).take(6).collect();
++        let comments: Vec<(usize, &Item)> = items.iter().enumerate().filter(|(_, i)| matches!(i.kind, Kind::Comment | Kind::Join)).take(6).collect();
+         if comments.is_empty() {
+             let note = trouble.iter().flatten().next().cloned().unwrap_or_else(|| {
+                 if sites.is_empty() { "Isi nama channel di launcher untuk melihat komentar".into() } else { "Belum ada komentar".into() }
+@@ -1419,6 +1533,17 @@ impl Game<'_> {
+         }
+         for (n, (i, item)) in comments.iter().enumerate() {
+             let a = (1.0 - n as f32 * 0.12).max(0.35) * (item.at.elapsed().as_secs_f32() * 5.0).min(1.0);
++            // someone coming in: one quiet line under the comments' weight
++            if item.kind == Kind::Join {
++                let h = 22.0;
++                ui.rounded(x, y, w, h, 9.0, col(INK, 0.6 * a));
++                draw_picture(&mut ui, pictures[*i].as_ref(), item.site.colour(), x + 6.0, y + 4.0, 14.0, a);
++                let line = format!("{} · {}", item.name, item.text);
++                let ts = ui.fit(Face::Regular, 9.5, &line, w - 32.0).max(7.5);
++                ui.text(Face::Regular, ts, x + 26.0, y + 5.0, col(CREAM, 0.62 * a), &line);
++                y += h + 4.0;
++                continue;
++            }
+             let h = 34.0;
+             ui.rounded(x, y, w, h, 10.0, col(INK, 0.82 * a));
+             draw_picture(&mut ui, pictures[*i].as_ref(), item.site.colour(), x + 7.0, y + 7.0, 20.0, a);
+diff --git a/crates/horizon-client/src/game/interface/kirana_music.rs b/crates/horizon-client/src/game/interface/kirana_music.rs
+index 1095f327..25f4708d 100644
+--- a/crates/horizon-client/src/game/interface/kirana_music.rs
++++ b/crates/horizon-client/src/game/interface/kirana_music.rs
+@@ -95,6 +95,12 @@ enum Hit {
+     Volume,
+     /// The open card itself: a click on it that is no button does nothing.
+     Card,
++    /// Antrean: skip the viewers' song playing now.
++    LaguSkip,
++    /// Antrean: take requests or not.
++    LaguToggle,
++    /// Antrean: drop the n-th waiting request.
++    LaguRemove(u8),
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -935,6 +941,14 @@ impl Game<'_> {
+         }
+         self.kirana_music.start();
+         self.kirana_sys_refresh();
++        // previews: `KIRANA_MUSIC_TAB=<n>` opens the card on that tab once
++        if let Some(t) = std::env::var("KIRANA_MUSIC_TAB").ok().and_then(|v| v.parse::<u8>().ok())
++            && !self.kirana_music.open
++            && self.kirana_music.tab != t + 10
++        {
++            self.kirana_music.tab = t;
++            self.kirana_music.set_open(true);
++        }
+         let song = self.kirana_music.song().or_else(|| {
+             editing.then(|| Song { player: "spotify".into(), title: "Judul lagu".into(), artist: "Penyanyi".into(), playing: true, length: 200.0, position: 60.0, read_at: None, volume: Some(0.6), lyrics: Some(Arc::new(vec![(55.0, "lirik yang sedang dinyanyikan".into())])), ..Song::default() })
+         });
+@@ -998,6 +1012,7 @@ impl Game<'_> {
+         // the island's notice, rolled into this same bar while a song shows in it
+         let rolled = if matches!(part, Part::Bar | Part::Both) && !editing { self.kirana_island_rolled() } else { None };
+         let live = self.kirana_live_summary();
++        let lagu = self.kirana_live.feed.lock().map(|f| f.lagu.clone()).unwrap_or_default();
+         let roll = rolled.as_ref().map_or(0.0, |r| r.k);
+         let free = self.screen != super::Screen::Playing || !self.captured;
+         let scale = batch.scale;
+@@ -1212,7 +1227,7 @@ impl Game<'_> {
+                     hits.push(([cx, py, cw, ch], Hit::Card));
+                     // tabs, the settings gear and close
+                     let mut tab_x = cx + 16.0;
+-                    for (k, label) in ["Musik", "Statistik", "Live"].into_iter().enumerate() {
++                    for (k, label) in ["Musik", "Statistik", "Live", "Antrean"].into_iter().enumerate() {
+                         let w = ui.measure(Face::SemiBold, 11.5, label) + 22.0;
+                         let x = tab_x;
+                         tab_x += w + 6.0;
+@@ -1346,6 +1361,71 @@ impl Game<'_> {
+                         ui.text(Face::Regular, 10.5, x0, py + 238.0, col(CREAM, 0.5 * a), &cn);
+                         let gn = fit_text(&ui, Face::Regular, 10.5, &gpu.name, CARD_W - 32.0);
+                         ui.text(Face::Regular, 10.5, x0, py + 252.0, col(CREAM, 0.5 * a), &gn);
++                    } else if tab == 3 {
++                        // Antrean: the viewers' songs (`/play …` in the LIVE's chat)
++                        let x0 = cx + 16.0;
++                        let wdt = CARD_W - 32.0;
++                        if !lagu.known {
++                            ui.text(Face::SemiBold, 15.0, x0, py + 52.0, col(CREAM, a), "Lagu dari penonton");
++                            for (n, line) in ["Saat LIVE, penonton menulis /play judul lagu", "di komentar; lagunya masuk ke sini dan diputar", "bergantian, ikut terdengar di LIVE."].into_iter().enumerate() {
++                                ui.text(Face::Regular, 11.5, x0, py + 80.0 + n as f32 * 17.0, col(CREAM, 0.62 * a), line);
++                            }
++                            ui.text(Face::Regular, 10.5, x0, py + 146.0, col(CREAM, 0.45 * a), "Satu lagu per penonton per menit, maksimal 8 menit.");
++                        } else {
++                            // now: the song, who asked, how far
++                            ui.text(Face::Mono, 9.5, x0, py + 50.0, col(CREAM, 0.5 * a), "SEKARANG");
++                            match &lagu.now {
++                                Some((title, who, secs, since)) => {
++                                    let t = fit_text(&ui, Face::SemiBold, 14.0, title, wdt);
++                                    ui.text(Face::SemiBold, 14.0, x0, py + 63.0, col(CREAM, a), &t);
++                                    let by = format!("diminta {who}");
++                                    ui.text(Face::Regular, 11.0, x0, py + 82.0, col(accent, 0.9 * a), &fit_text(&ui, Face::Regular, 11.0, &by, wdt - 90.0));
++                                    if *secs > 0 {
++                                        let f = (since.elapsed().as_secs_f32() / *secs as f32).clamp(0.0, 1.0);
++                                        ui.rounded(x0, py + 100.0, wdt, 4.0, 2.0, col(0xffffff, 0.14 * a));
++                                        ui.rounded(x0, py + 100.0, (wdt * f).max(4.0), 4.0, 2.0, col(accent, a));
++                                    }
++                                }
++                                None => {
++                                    ui.text(Face::Regular, 12.0, x0, py + 66.0, col(CREAM, 0.55 * a), "Belum ada lagu yang diputar.");
++                                }
++                            }
++                            // skip, and requests open or closed
++                            let skip = [x0 + wdt - 74.0, py + 76.0, 74.0, 22.0];
++                            if lagu.now.is_some() {
++                                ui.rounded(skip[0], skip[1], skip[2], skip[3], 11.0, col(0xffffff, 0.1 * a));
++                                ui.text_centered(Face::SemiBold, 10.5, skip[0] + skip[2] / 2.0, skip[1] + 4.0, col(CREAM, 0.9 * a), "Lewati");
++                                hits.push((skip, Hit::LaguSkip));
++                            }
++                            // the waiting ones, each with its ×
++                            ui.text(Face::Mono, 9.5, x0, py + 114.0, col(CREAM, 0.5 * a), &format!("ANTREAN ({})", lagu.queue.len()));
++                            let mut yy = py + 128.0;
++                            if lagu.queue.is_empty() {
++                                ui.text(Face::Regular, 11.0, x0, yy, col(CREAM, 0.45 * a), "Kosong. Penonton bisa menulis /play judul lagu.");
++                            }
++                            for (n, (title, who)) in lagu.queue.iter().enumerate().take(5) {
++                                let num = format!("{}", n + 1);
++                                ui.text(Face::SemiBold, 11.0, x0, yy, col(CREAM, 0.45 * a), &num);
++                                let room = wdt - 18.0 - 26.0;
++                                let t = fit_text(&ui, Face::Medium, 11.5, title, room);
++                                ui.text(Face::Medium, 11.5, x0 + 16.0, yy - 1.0, col(CREAM, 0.95 * a), &t);
++                                let w2 = fit_text(&ui, Face::Regular, 9.5, who, room);
++                                ui.text(Face::Regular, 9.5, x0 + 16.0, yy + 13.0, col(CREAM, 0.5 * a), &w2);
++                                let x_btn = [x0 + wdt - 20.0, yy, 20.0, 20.0];
++                                ui.rounded(x_btn[0], x_btn[1], 20.0, 20.0, 10.0, col(0xffffff, 0.07 * a));
++                                ui.text_centered(Face::SemiBold, 12.0, x_btn[0] + 10.0, x_btn[1] + 2.0, col(CREAM, 0.7 * a), "×");
++                                hits.push((x_btn, Hit::LaguRemove(n as u8)));
++                                yy += 27.0;
++                            }
++                            // the switch for requests, at the card's foot
++                            let sw = [x0, py + CARD_H_STAT - 34.0, wdt, 24.0];
++                            let label = if lagu.on { "Permintaan lagu: dibuka" } else { "Permintaan lagu: ditutup" };
++                            ui.text(Face::Regular, 11.0, sw[0], sw[1] + 5.0, col(CREAM, 0.7 * a), label);
++                            let (tx, ty) = (sw[0] + wdt - 38.0, sw[1] + 2.0);
++                            ui.rounded(tx, ty, 38.0, 20.0, 10.0, col(if lagu.on { 0x6cc986 } else { 0x4a4555 }, a));
++                            ui.rounded(if lagu.on { tx + 20.0 } else { tx + 2.0 }, ty + 2.0, 16.0, 16.0, 8.0, col(0xffffff, a));
++                            hits.push((sw, Hit::LaguToggle));
++                        }
+                     } else {
+                         // Live: the stream's state and time, who watches where, likes, comments
+                         let x0 = cx + 16.0;
+@@ -1461,6 +1541,15 @@ impl Game<'_> {
+             Hit::Close => self.kirana_music.set_open(false),
+             Hit::Tab(t) => self.kirana_music.tab = t,
+             Hit::Card => {}
++            Hit::LaguSkip => self.kirana_live_lagu("LEWATI".into()),
++            Hit::LaguRemove(n) => self.kirana_live_lagu(format!("HAPUS {n}")),
++            Hit::LaguToggle => {
++                let on = self.kirana_live.feed.lock().map(|f| f.lagu.on).unwrap_or(true);
++                if let Ok(mut f) = self.kirana_live.feed.lock() {
++                    f.lagu.on = !on;
++                }
++                self.kirana_live_lagu(format!("NYALA {}", u8::from(!on)));
++            }
+             Hit::Gear => {
+                 self.kirana_music.set_open(false);
+                 self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
+diff --git a/crates/horizon-client/src/game/interface/kirana_penonton.rs b/crates/horizon-client/src/game/interface/kirana_penonton.rs
+new file mode 100644
+index 00000000..b20d463f
+--- /dev/null
++++ b/crates/horizon-client/src/game/interface/kirana_penonton.rs
+@@ -0,0 +1,507 @@
++//! The LIVE's viewers as little walkers along the bottom of the screen: each one who comments,
++//! comes in, follows or sends a gift gets a tiny blocky figure with their own picture as its face.
++//! They wander, climb up the side of the hotbar and walk along its top, hop down at the other end,
++//! and never stand over the hotbar or the chat (a walker that passes under the chat fades). The
++//! chat drives them: `/tidur` (`/sleep`), `/joget` (`/dance`), `/lompat` (`/jump`), `/duduk`
++//! (`/sit`), `/halo` (`/wave`); a comment shows over its writer's head for a moment.
++//!
++//! TikTok never says who leaves a LIVE (only how many watch), so a walker leaves after ten
++//! minutes without a word, a like or a command from its viewer: it waves and walks off the screen.
++//! They are part of the picture the LIVE sends, so the viewers see themselves.
++
++use std::{
++    collections::HashMap,
++    time::{Duration, Instant},
++};
++
++use super::Game;
++use super::kirana_live::{CREAM, Feed, INK, Item, Kind, Picture, Site, col, draw_picture};
++use crate::ui_theme::{Face, Ui};
++use horizon_client::hud::HudBatch;
++
++/// How long a quiet viewer keeps walking.
++const STAYS: Duration = Duration::from_secs(10 * 60);
++/// The most walkers at once (the newest are kept).
++const MOST: usize = 24;
++const SPEED: f32 = 24.0;
++const CLIMB: f32 = 28.0;
++const GRAVITY: f32 = 300.0;
++/// A walker's size: units per pixel of its little figure (21 tall).
++const SIZE: f32 = 1.7;
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(super) enum Emote {
++    Tidur,
++    Joget,
++    Lompat,
++    Duduk,
++    Halo,
++}
++
++impl Emote {
++    /// The emote a chat message asks for (its first word).
++    pub(super) fn asked(text: &str) -> Option<Self> {
++        let word = text.split_whitespace().next()?.to_lowercase();
++        Some(match word.as_str() {
++            "/tidur" | "/sleep" | "/bobo" => Emote::Tidur,
++            "/joget" | "/dance" | "/dansa" | "/goyang" => Emote::Joget,
++            "/lompat" | "/jump" | "/loncat" => Emote::Lompat,
++            "/duduk" | "/sit" => Emote::Duduk,
++            "/halo" | "/hai" | "/wave" | "/hi" | "/hello" => Emote::Halo,
++            _ => return None,
++        })
++    }
++
++    fn lasts(self) -> f32 {
++        match self {
++            Emote::Tidur | Emote::Duduk => 12.0,
++            Emote::Joget => 7.0,
++            Emote::Lompat => 0.0,
++            Emote::Halo => 3.5,
++        }
++    }
++}
++
++/// The song a chat message asks for (`/play judul`, `/putar judul`), if it is one.
++pub(super) fn song_asked(text: &str) -> Option<&str> {
++    let t = text.trim();
++    for cmd in ["/play ", "/putar ", "!play "] {
++        if let (Some(head), Some(rest)) = (t.get(..cmd.len()), t.get(cmd.len()..))
++            && head.eq_ignore_ascii_case(cmd)
++            && !rest.trim().is_empty()
++        {
++            return Some(rest.trim());
++        }
++    }
++    None
++}
++
++/// A viewer seen lately: what the walker needs.
++#[derive(Clone)]
++pub(super) struct Seen {
++    pub site: Site,
++    pub name: String,
++    pub picture_url: Option<String>,
++    pub last: Instant,
++    pub emote: Option<(Emote, Instant)>,
++    /// Their last words, shown over the walker's head for a moment.
++    pub said: Option<(String, Instant)>,
++}
++
++/// Notes what `item` says about its viewer (who they are, an emote, their words).
++pub(super) fn saw(feed: &mut Feed, item: &Item) {
++    if item.name.trim().is_empty() {
++        return;
++    }
++    let key = format!("{:?}:{}", item.site, item.name);
++    let now = Instant::now();
++    let seen = feed.crowd.entry(key).or_insert_with(|| Seen { site: item.site, name: item.name.clone(), picture_url: None, last: now, emote: None, said: None });
++    seen.last = now;
++    if item.picture_url.is_some() {
++        seen.picture_url = item.picture_url.clone();
++    }
++    if item.kind == Kind::Comment {
++        if let Some(e) = Emote::asked(&item.text) {
++            seen.emote = Some((e, now));
++        } else if !item.text.starts_with('/') {
++            seen.said = Some((item.text.clone(), now));
++        }
++    }
++    // the oldest quiet ones go first when the crowd grows large
++    if feed.crowd.len() > MOST * 3 {
++        let mut by_age: Vec<(String, Instant)> = feed.crowd.iter().map(|(k, s)| (k.clone(), s.last)).collect();
++        by_age.sort_by_key(|(_, t)| *t);
++        for (k, _) in by_age.into_iter().take(feed.crowd.len() - MOST * 2) {
++            feed.crowd.remove(&k);
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Floor {
++    Ground,
++    /// On top of the hotbar.
++    Top,
++    /// Up the hotbar's side.
++    Climb,
++    /// Jumping or falling, with its upward speed.
++    Air(f32),
++}
++
++struct Walker {
++    key: String,
++    x: f32,
++    y: f32,
++    dir: f32,
++    floor: Floor,
++    /// Standing still for this long.
++    pause: f32,
++    /// Walking for this long before the next pause.
++    walk: f32,
++    step: f32,
++    emote: Option<(Emote, f32)>,
++    emote_seen: Option<Instant>,
++    leaving: f32,
++    seed: u32,
++    born: f32,
++}
++
++#[derive(Default)]
++pub(super) struct Crowd {
++    walkers: Vec<Walker>,
++    last: Option<Instant>,
++    clock: f32,
++}
++
++fn hash(s: &str) -> u32 {
++    s.bytes().fold(2166136261u32, |h, b| (h ^ u32::from(b)).wrapping_mul(16777619))
++}
++
++/// A number 0..1 from a seed and a counter.
++fn rand01(seed: u32, n: u32) -> f32 {
++    let mut x = seed ^ n.wrapping_mul(0x9e3779b9);
++    x ^= x >> 16;
++    x = x.wrapping_mul(0x7feb352d);
++    x ^= x >> 15;
++    (x % 10_000) as f32 / 10_000.0
++}
++
++/// Shirt colours, soft enough for the evening HUD.
++const SHIRTS: [u32; 7] = [0xe8708f, 0x9cc59a, 0x7fb4e8, 0xf2c46d, 0xb89be8, 0x6fd1c4, 0xf09a6b];
++
++impl Game<'_> {
++    /// The walkers, over the HUD while a LIVE runs (or its demo).
++    pub(super) fn draw_kirana_penonton(&mut self, batch: &mut HudBatch) {
++        let live = !matches!(self.kirana_live.state, super::kirana_live::State::Off) || std::env::var_os("KIRANA_LIVE_DEMO").is_some();
++        if !horizon_client::level_loading::kirana_mode() || !live || !super::kirana_hud::feature_on("penonton") {
++            self.kirana_crowd.walkers.clear();
++            return;
++        }
++        let now = Instant::now();
++        let dt = self.kirana_crowd.last.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
++        self.kirana_crowd.last = Some(now);
++        self.kirana_crowd.clock += dt;
++        // where the HUD is, in the batch's units: the hotbar to climb, the chat to stay out of
++        let rect = |id: &str| self.kirana_hud.drawn.iter().find(|(k, ..)| k == id).map(|(_, r, _)| *r);
++        let (hotbar, chat) = (rect("minecraft:hotbar"), rect("minecraft:chat"));
++        let karakter = super::kirana_hud::feature_on("karakter");
++        let (bw, bh) = (batch.width, batch.height);
++        let (crowd, pictures) = {
++            let Ok(f) = self.kirana_live.feed.lock() else { return };
++            let crowd: Vec<Seen> = f.crowd.values().cloned().collect();
++            let pictures: HashMap<String, Picture> = crowd.iter().filter_map(|c| c.picture_url.as_ref()).filter_map(|u| f.pictures.get(u).cloned().flatten().map(|p| (u.clone(), p))).collect();
++            (crowd, pictures)
++        };
++        let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
++        let k = ui.w / bw.max(1.0);
++        let ground = ui.h - 2.0;
++        let left_wall = if karakter { (4.0 + 46.0 + 8.0) * k } else { 6.0 };
++        let right_wall = ui.w - 6.0;
++        // the hotbar is in the way only when it sits down by the ground
++        let bar = hotbar.map(|[x, y, w, h]| [x * k, y * k, (x + w) * k, (y + h) * k]).filter(|b| b[3] > ground - 26.0 * SIZE && b[1] > ui.h * 0.5);
++        let chat = chat.map(|[x, y, w, h]| [x * k, y * k, (x + w) * k, (y + h) * k]);
++        // what a walker on the hotbar passes in front of: faded a little there
++        let soft: Vec<[f32; 4]> = [super::kirana_hud::INFO, "minecraft:player_health", "minecraft:contextual_info_bar", "minecraft:selected_item_name"]
++            .iter()
++            .filter_map(|id| self.kirana_hud.drawn.iter().find(|(k, ..)| k == id).map(|(_, r, _)| *r))
++            .map(|[x, y, w, h]| [x * k, y * k, (x + w) * k, (y + h) * k])
++            .collect();
++        let _ = bh;
++
++        let crowd_state = &mut self.kirana_crowd;
++        // who walks: the viewers heard from lately, the newest first, at most MOST
++        let mut wanted: Vec<&Seen> = crowd.iter().filter(|s| s.last.elapsed() < STAYS).collect();
++        wanted.sort_by_key(|s| std::cmp::Reverse(s.last));
++        wanted.truncate(MOST);
++        for s in &wanted {
++            let key = format!("{:?}:{}", s.site, s.name);
++            if !crowd_state.walkers.iter().any(|w| w.key == key) {
++                let seed = hash(&key);
++                let from_left = rand01(seed, 1) < 0.5;
++                crowd_state.walkers.push(Walker {
++                    key,
++                    x: if from_left { left_wall - 12.0 } else { right_wall + 12.0 },
++                    y: ground,
++                    dir: if from_left { 1.0 } else { -1.0 },
++                    floor: Floor::Ground,
++                    pause: 0.0,
++                    walk: 2.5 + 3.0 * rand01(seed, 2),
++                    step: 0.0,
++                    emote: None,
++                    emote_seen: None,
++                    leaving: 0.0,
++                    seed,
++                    born: crowd_state.clock,
++                });
++            }
++        }
++        // the ones no longer wanted wave and walk off
++        for w in crowd_state.walkers.iter_mut() {
++            if w.leaving == 0.0 && !wanted.iter().any(|s| format!("{:?}:{}", s.site, s.name) == w.key) {
++                w.leaving = 0.001;
++                w.emote = Some((Emote::Halo, 1.6));
++            }
++        }
++        crowd_state.walkers.retain(|w| !(w.leaving > 1.6 && (w.x < -20.0 || w.x > ui.w + 20.0)));
++
++        let clock = crowd_state.clock;
++        for w in crowd_state.walkers.iter_mut() {
++            let seen = crowd.iter().find(|s| format!("{:?}:{}", s.site, s.name) == w.key);
++            // a new emote from the chat
++            if let Some(s) = seen
++                && let Some((e, at)) = s.emote
++                && w.emote_seen != Some(at)
++                && w.leaving == 0.0
++            {
++                w.emote_seen = Some(at);
++                if e == Emote::Lompat {
++                    if matches!(w.floor, Floor::Ground | Floor::Top) {
++                        w.floor = Floor::Air(-130.0);
++                    }
++                } else {
++                    w.emote = Some((e, e.lasts()));
++                }
++            }
++            step(w, dt, ground, left_wall, right_wall, bar, clock);
++        }
++
++        // drawing: the ones on the ground first, those on the hotbar over them
++        // labels already placed this frame: a new one that would cover one goes up a row
++        let mut taken: Vec<[f32; 4]> = Vec::new();
++        let mut order: Vec<usize> = (0..crowd_state.walkers.len()).collect();
++        order.sort_by_key(|&i| matches!(crowd_state.walkers[i].floor, Floor::Top));
++        for i in order {
++            let w = &crowd_state.walkers[i];
++            let Some(seen) = crowd.iter().find(|s| format!("{:?}:{}", s.site, s.name) == w.key) else {
++                if w.leaving > 0.0 {
++                    draw_walker(&mut ui, w, None, None, "", 0x9cc59a, 1.0, clock, None, &mut taken);
++                }
++                continue;
++            };
++            let pic = seen.picture_url.as_ref().and_then(|u| pictures.get(u));
++            // under the chat: faded, so the chat stays readable
++            let box_ = [w.x - 6.0 * SIZE, w.y - 24.0 * SIZE, w.x + 6.0 * SIZE, w.y];
++            let under_chat = chat.is_some_and(|c| box_[2] > c[0] && box_[0] < c[2] && box_[3] > c[1] && box_[1] < c[3]);
++            let fade_in = ((clock - w.born) * 2.0).min(1.0);
++            let over = |c: &[f32; 4]| box_[2] > c[0] && box_[0] < c[2] && box_[3] > c[1] && box_[1] < c[3];
++            let a = fade_in * if under_chat { 0.3 } else if soft.iter().any(over) { 0.55 } else { 1.0 };
++            let shirt = SHIRTS[(w.seed % SHIRTS.len() as u32) as usize];
++            let said = seen.said.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(6)).map(|(t, _)| t.as_str());
++            let named = clock - w.born < 6.0 || said.is_some() || w.emote.is_some() || seen.last.elapsed() < Duration::from_secs(10);
++            draw_walker(&mut ui, w, pic, Some(seen.site), if named { &seen.name } else { "" }, shirt, a, clock, said, &mut taken);
++        }
++        ui.finish();
++    }
++}
++
++/// One walker's move over `dt` seconds.
++fn step(w: &mut Walker, dt: f32, ground: f32, left: f32, right: f32, bar: Option<[f32; 4]>, clock: f32) {
++    if let Some((e, left_s)) = w.emote.as_mut() {
++        *left_s -= dt;
++        if *left_s <= 0.0 {
++            w.emote = None;
++        } else if *e != Emote::Joget && w.leaving == 0.0 && !matches!(w.floor, Floor::Air(_) | Floor::Climb) && w.x > left && w.x < right {
++            // sleeping, sitting or waving: standing still for it
++            return;
++        }
++    }
++    if w.leaving > 0.0 {
++        w.leaving += dt;
++        if w.leaving < 1.6 {
++            return;
++        }
++        // off by the nearer side
++        w.dir = if w.x < (left + right) / 2.0 { -1.0 } else { 1.0 };
++        w.pause = 0.0;
++        w.walk = 99.0;
++    }
++    let speed = if w.leaving > 0.0 { SPEED * 1.6 } else { SPEED };
++    let top = bar.map(|b| b[1]);
++    match w.floor {
++        Floor::Air(vy) => {
++            let vy = vy + GRAVITY * dt;
++            w.y += vy * dt;
++            w.x += w.dir * speed * 1.3 * dt;
++            let over_bar = bar.is_some_and(|b| w.x > b[0] + 2.0 && w.x < b[2] - 2.0);
++            let floor_y = if over_bar && top.is_some_and(|t| w.y <= t + 4.0 && vy > 0.0) { top.unwrap_or(ground) } else { ground };
++            if vy > 0.0 && w.y >= floor_y {
++                w.y = floor_y;
++                w.floor = if floor_y < ground - 0.5 { Floor::Top } else { Floor::Ground };
++            } else {
++                w.floor = Floor::Air(vy);
++            }
++            return;
++        }
++        Floor::Climb => {
++            w.y -= CLIMB * dt;
++            w.step += dt * 8.0;
++            if let (Some(b), Some(t)) = (bar, top)
++                && w.y <= t
++            {
++                w.y = t;
++                w.x = if w.dir > 0.0 { b[0] + 6.0 * SIZE } else { b[2] - 6.0 * SIZE };
++                w.floor = Floor::Top;
++            } else if bar.is_none() {
++                w.floor = Floor::Air(0.0);
++            }
++            return;
++        }
++        _ => {}
++    }
++    // wander: walk a while, stand a while
++    if w.pause > 0.0 {
++        w.pause -= dt;
++        if w.pause <= 0.0 {
++            let n = (clock * 10.0) as u32;
++            w.dir = if rand01(w.seed, n) < 0.5 { -1.0 } else { 1.0 };
++            w.walk = 3.0 + 6.0 * rand01(w.seed, n + 1);
++        }
++        return;
++    }
++    w.walk -= dt;
++    if w.walk <= 0.0 && w.leaving == 0.0 {
++        w.pause = 0.6 + 2.0 * rand01(w.seed, (clock * 10.0) as u32 + 7);
++        return;
++    }
++    let mut x = w.x + w.dir * speed * dt;
++    w.step += dt * 9.0;
++    match (w.floor, bar) {
++        (Floor::Ground, Some(b)) => {
++            // at the hotbar's side: up it
++            if w.dir > 0.0 && w.x <= b[0] - 6.0 * SIZE && x > b[0] - 6.0 * SIZE {
++                x = b[0] - 6.0 * SIZE;
++                w.floor = Floor::Climb;
++            } else if w.dir < 0.0 && w.x >= b[2] + 6.0 * SIZE && x < b[2] + 6.0 * SIZE {
++                x = b[2] + 6.0 * SIZE;
++                w.floor = Floor::Climb;
++            }
++        }
++        (Floor::Top, Some(b)) => {
++            // at the hotbar's end: hop down outwards, or turn around
++            if x < b[0] + 3.0 || x > b[2] - 3.0 {
++                if rand01(w.seed, (clock * 3.0) as u32) < 0.6 || w.leaving > 0.0 {
++                    w.floor = Floor::Air(-60.0);
++                } else {
++                    w.dir = -w.dir;
++                    x = w.x;
++                }
++            }
++        }
++        (Floor::Top, None) => w.floor = Floor::Air(0.0),
++        _ => {}
++    }
++    // the screen's sides turn them back (unless coming in or leaving)
++    let entering = (w.dir > 0.0 && w.x < left) || (w.dir < 0.0 && w.x > right);
++    if w.leaving == 0.0 && !entering && (x < left || x > right) {
++        w.dir = -w.dir;
++        x = x.clamp(left, right);
++    }
++    w.x = x;
++}
++
++/// A walker: legs, shirt, arms and its viewer's picture as the head, posed by what it does; its
++/// name, words or emote over it. Drawn in units of `SIZE` from its feet.
++#[allow(clippy::too_many_arguments)]
++fn draw_walker(ui: &mut Ui<'_>, w: &Walker, pic: Option<&Picture>, site: Option<Site>, name: &str, shirt: u32, a: f32, clock: f32, said: Option<&str>, taken: &mut Vec<[f32; 4]>) {
++    let (x, y) = (w.x.round(), w.y.round());
++    let s = SIZE;
++    let rect = |ui: &mut Ui<'_>, dx: f32, dy: f32, ww: f32, hh: f32, c: u32| ui.rounded((x + dx * s).round(), (y + dy * s).round(), (ww * s).round(), (hh * s).round(), 0.0, c);
++    let head = |ui: &mut Ui<'_>, dx: f32, dy: f32| {
++        ui.rounded((x + (dx - 0.5) * s).round(), (y + (dy - 0.5) * s).round(), (10.0 * s).round(), (10.0 * s).round(), 2.0 * s, col(INK, 0.6 * a));
++        draw_picture(ui, pic, site.map_or(0x9cc59a, Site::colour), (x + dx * s).round(), (y + dy * s).round(), (9.0 * s).round(), a);
++    };
++    let skin = 0xf0c8a0;
++    let pants = 0x3a3550;
++    let emote = w.emote.map(|(e, _)| e);
++    // the head's top, in units over the feet
++    let mut head_top = -21.0;
++    match emote {
++        Some(Emote::Tidur) if w.leaving == 0.0 => {
++            // lying down: the legs, the shirt, the head at the end
++            rect(ui, -12.0, -5.0, 7.0, 5.0, col(pants, a));
++            rect(ui, -5.0, -6.0, 8.0, 6.0, col(shirt, a));
++            head(ui, 3.0, -9.0);
++            for n in 0..2 {
++                let t = (clock * 0.7 + n as f32 * 0.5).fract();
++                let size = (7.0 + 2.5 * n as f32) * s * 0.8;
++                ui.text(Face::SemiBold, size, x + (13.0 + t * 5.0) * s, y + (-18.0 - t * 8.0) * s, col(CREAM, a * (1.0 - t)), "z");
++            }
++            head_top = -14.0;
++        }
++        Some(Emote::Duduk) if w.leaving == 0.0 => {
++            // the legs out in front
++            let lx = if w.dir > 0.0 { -3.0 } else { -6.0 };
++            rect(ui, lx, -3.0, 9.0, 3.0, col(pants, a));
++            rect(ui, -3.5, -10.0, 7.0, 7.0, col(shirt, a));
++            rect(ui, -5.5, -9.0, 2.0, 5.0, col(skin, a));
++            rect(ui, 3.5, -9.0, 2.0, 5.0, col(skin, a));
++            head(ui, -4.5, -19.0);
++            head_top = -19.0;
++        }
++        _ => {
++            let moving = w.pause <= 0.0 && !matches!(w.floor, Floor::Air(_)) && emote != Some(Emote::Halo);
++            let dance = emote == Some(Emote::Joget);
++            let bounce = if dance { (clock * 10.0).sin().abs() * 2.0 } else { 0.0 };
++            let swing = if moving || dance { w.step.sin() * 1.4 } else { 0.0 };
++            let breathe = if !moving && !dance { (clock * 2.0 + w.seed as f32).sin() * 0.4 } else { 0.0 };
++            let b = -bounce;
++            // legs
++            let lift = if matches!(w.floor, Floor::Climb) { swing.abs() } else { 0.0 };
++            rect(ui, -3.0 + swing, -5.0 - lift + b, 2.5, 5.0, col(pants, a));
++            rect(ui, 0.5 - swing, -5.0 + b, 2.5, 5.0, col(pants, a));
++            // shirt and arms
++            rect(ui, -3.5, -12.0 + breathe + b, 7.0, 7.0, col(shirt, a));
++            let (la, ra) = if dance {
++                let up = (clock * 6.0).sin() > 0.0;
++                (if up { -5.0 } else { 0.0 }, if up { 0.0 } else { -5.0 })
++            } else if emote == Some(Emote::Halo) {
++                (0.0, -6.0 + (clock * 10.0).sin() * 1.2)
++            } else if matches!(w.floor, Floor::Climb) {
++                (-4.0 + swing, -4.0 - swing)
++            } else {
++                (-swing * 0.6, swing * 0.6)
++            };
++            rect(ui, -5.5, -12.0 + la + breathe + b, 2.0, 6.0, col(skin, a));
++            rect(ui, 3.5, -12.0 + ra + breathe + b, 2.0, 6.0, col(skin, a));
++            // the head: the viewer's own picture, framed
++            head(ui, -4.5, -21.0 + breathe + b);
++            head_top = -21.0 + breathe + b;
++        }
++    }
++    let top = y + head_top * s;
++    // over the head: their words, or the emote's word, or their name
++    let bubble = match (said, emote) {
++        (Some(t), _) => Some(t.chars().take(28).collect::<String>() + if t.chars().count() > 28 { "…" } else { "" }),
++        (None, Some(Emote::Halo)) => Some(if w.leaving > 0.0 { "dadah!".into() } else { "hai!".into() }),
++        (None, Some(Emote::Joget)) => Some("yeay!".into()),
++        _ => None,
++    };
++    // a free spot over the head: up a row while it would cover a label placed already
++    let mut place = |w_: f32, h_: f32, gap: f32| -> (f32, f32) {
++        let bx = (x - w_ / 2.0).round();
++        let mut by = (top - gap - h_).round();
++        for _ in 0..4 {
++            let r = [bx, by, bx + w_, by + h_];
++            if !taken.iter().any(|t| r[2] > t[0] && r[0] < t[2] && r[3] > t[1] && r[1] < t[3]) {
++                break;
++            }
++            by -= h_ + 2.0;
++        }
++        taken.push([bx, by, bx + w_, by + h_]);
++        (bx, by)
++    };
++    if let Some(text) = bubble {
++        let size = 10.0;
++        let tw = ui.measure(Face::Medium, size, &text);
++        let (bx, by) = place(tw + 12.0, 16.0, 4.0);
++        ui.rounded(bx, by, tw + 12.0, 16.0, 8.0, col(CREAM, 0.94 * a));
++        ui.text(Face::Medium, size, bx + 6.0, by + 2.0, col(INK, a), &text);
++    } else if !name.is_empty() {
++        let size = 8.5;
++        let label: String = name.chars().take(16).collect();
++        let tw = ui.measure(Face::Medium, size, &label);
++        let (bx, by) = place(tw + 10.0, 13.0, 3.0);
++        ui.rounded(bx, by, tw + 10.0, 13.0, 6.5, col(INK, 0.62 * a));
++        ui.text(Face::Medium, size, bx + 5.0, by + 1.0, col(CREAM, 0.92 * a), &label);
++    }
++}
+-- 
+2.56.1
+
