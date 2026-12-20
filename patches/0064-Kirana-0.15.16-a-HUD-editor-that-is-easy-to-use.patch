@@ -1,0 +1,980 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:13:36 +0700
+Subject: [PATCH] Kirana 0.15.16: a HUD editor that is easy to use
+
+Every frame is named, with names stepping aside from each other; the buttons sit in one
+bar where they cover nothing (Daftar bagian, Urungkan, Reset semua asking twice, Selesai);
+undo (Ctrl+Z), arrows to nudge, Delete to send back; a list of every frame to pick one
+hidden under another. The player model at the bottom left and the small minimap are
+layers the player moves and sizes too; LIVE sits under the minimap. The HUD page has
+three tabs and the editor's button first.
+---
+ crates/horizon-client/src/game.rs             |   8 +
+ .../src/game/interface/extras.rs              |  12 +-
+ .../horizon-client/src/game/interface/hud.rs  |   4 +-
+ .../src/game/interface/hud_editor.rs          | 531 ++++++++++++++----
+ .../src/game/interface/kirana_hud.rs          |  43 +-
+ .../src/game/interface/kirana_live.rs         |  10 +-
+ .../src/game/interface/kirana_settings.rs     |  35 +-
+ 7 files changed, 498 insertions(+), 145 deletions(-)
+
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index 8f41fb70..ec2a5d0d 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -10863,6 +10863,14 @@ impl Game<'_> {
+                 WindowEvent::KeyboardInput { event, .. } if self.screen == Screen::Win => {
+                     self.win_key(&event)?
+                 }
++                WindowEvent::KeyboardInput { event, .. }
++                    if self.screen == Screen::HudEditor
++                        && horizon_client::level_loading::kirana_mode()
++                        && event.state == ElementState::Pressed
++                        && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
++                {
++                    self.hud_editor_key(&event)
++                }
+                 WindowEvent::KeyboardInput { event, .. }
+                     if self.screen.takes_presses() && event.state == ElementState::Pressed =>
+                 {
+diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
+index d3b056ac..08a376ba 100644
+--- a/crates/horizon-client/src/game/interface/extras.rs
++++ b/crates/horizon-client/src/game/interface/extras.rs
+@@ -281,7 +281,7 @@ impl Game<'_> {
+             return Some(m);
+         }
+         // Kirana's own: on from the start, M opens it big, − and = zoom
+-        if !horizon_client::level_loading::kirana_mode() || self.screen != Screen::Playing || !super::kirana_hud::feature_on("peta") {
++        if !horizon_client::level_loading::kirana_mode() || !matches!(self.screen, Screen::Playing | Screen::HudEditor) || !super::kirana_hud::feature_on("peta") {
+             return None;
+         }
+         let m = &self.kirana_hud.map;
+@@ -484,6 +484,7 @@ impl Game<'_> {
+     /// by the caller). The top left corner gives way to the debug screen.
+     pub(super) fn draw_extras(&mut self, batch: &mut HudBatch) {
+         let map = self.minimap_shown();
++        let map_start = batch.vertices.len();
+         let visible = |corner| !(self.debug && corner == Corner::TopLeft);
+         let mut corners = Corners::new(batch.width, batch.height, self.effect_rows_height());
+         let atlas = &self.gui.atlas;
+@@ -527,6 +528,7 @@ impl Game<'_> {
+                     batch.quad([p(-h, h), p(h, h), p(h, -h), p(-h, -h)], [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]], u32::MAX);
+                 }
+                 self.draw_dio_extras(batch, &view, (mx, my, s), y);
++                self.kirana_place_map(batch, map_start);
+                 self.draw_pvp_hud(batch, &mut corners);
+                 self.native_render_gui_post(batch, &mut corners);
+                 return;
+@@ -547,6 +549,7 @@ impl Game<'_> {
+                     batch.quad([[ax + h, ay - h], [ax - h, ay - h], [ax - h, ay + h], [ax + h, ay + h]], [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]], u32::MAX);
+                 }
+                 self.draw_xaero_extras(batch, &view, (mx, my, s));
++                self.kirana_place_map(batch, map_start);
+                 self.draw_pvp_hud(batch, &mut corners);
+                 self.native_render_gui_post(batch, &mut corners);
+                 return;
+@@ -564,10 +567,17 @@ impl Game<'_> {
+             if view.xaero && !self.kirana_hud.map.big {
+                 self.draw_xaero_extras(batch, &view, (mx, my, map_size));
+             }
++            self.kirana_place_map(batch, map_start);
+         }
+         self.draw_pvp_hud(batch, &mut corners);
+         self.native_render_gui_post(batch, &mut corners);
+     }
++    /// Kirana's small map (not the big one, nor a mod's) is a HUD layer the player places.
++    fn kirana_place_map(&mut self, batch: &mut HudBatch, start: usize) {
++        if horizon_client::level_loading::kirana_mode() && !self.kirana_hud.map.big && self.native_minimap_now().is_none() {
++            self.kirana_place_layer(super::kirana_hud::PETA, batch, start);
++        }
++    }
+     /// The height the status effect icons take at the top right
+     /// (`Hud.extractEffects`: beneficial at y 1, harmful at y 26).
+     fn effect_rows_height(&self) -> f32 {
+diff --git a/crates/horizon-client/src/game/interface/hud.rs b/crates/horizon-client/src/game/interface/hud.rs
+index eec6e897..94354a89 100644
+--- a/crates/horizon-client/src/game/interface/hud.rs
++++ b/crates/horizon-client/src/game/interface/hud.rs
+@@ -517,11 +517,11 @@ impl Game<'_> {
+                 g.draw_scoreboard(batch);
+             });
+             // Kirana's music bar and lyric, a layer the player places like the others
+-            if self.screen == Screen::Playing {
++            if matches!(self.screen, Screen::Playing | Screen::HudEditor) {
+                 self.kirana_layer(kirana_hud::INFO, batch, |g, batch| g.draw_kirana_info(batch));
+                 self.kirana_layer(kirana_hud::SISTEM, batch, |g, batch| g.draw_kirana_system(batch));
+             }
+-            if matches!(self.screen, Screen::Playing | Screen::Chat) {
++            if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+                 self.draw_kirana_karakter(batch);
+             }
+             if matches!(self.screen, Screen::Playing | Screen::Chat | Screen::HudEditor) {
+diff --git a/crates/horizon-client/src/game/interface/hud_editor.rs b/crates/horizon-client/src/game/interface/hud_editor.rs
+index f046f3ee..88d401dd 100644
+--- a/crates/horizon-client/src/game/interface/hud_editor.rs
++++ b/crates/horizon-client/src/game/interface/hud_editor.rs
+@@ -51,6 +51,56 @@ pub(super) struct HudEditor {
+     resize: Option<Resize>,
+     /// The corner handles drawn: `[x, y, w, h]` in dp, the item, the corner (1 right, 2 bottom).
+     handles: Vec<([f32; 4], Item, u8)>,
++    /// Kirana's bar of buttons as drawn (dp), and its height on screen (kept while it covers nothing).
++    bar_hits: Vec<([f32; 4], Bar)>,
++    bar_y: Option<f32>,
++    /// The list of every frame: open, its rows (dp) and the whole panel.
++    list_open: bool,
++    list_hits: Vec<([f32; 4], Item)>,
++    panel: Option<[f32; 4]>,
++    /// Every place before each change, newest last (Urungkan / Ctrl+Z).
++    undo: Vec<(Layout, Vec<(String, Place)>)>,
++    /// Reset was pressed once: a second press within 3 s resets.
++    confirm_reset: Option<std::time::Instant>,
++    /// Something was moved: the hint has been read.
++    touched: bool,
++    /// The last small step (arrow key, wheel): steps close together undo as one.
++    last_step: Option<std::time::Instant>,
++}
++
++/// Kirana's buttons.
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Bar {
++    List,
++    Undo,
++    Reset,
++    Done,
++}
++
++/// Where Kirana's bar of buttons goes (its top, dp): last frame's place while it still covers no
++/// frame, else the first of a few heights (just above the middle first) where it covers none, else
++/// the one covering least.
++fn bar_y((w, h): (f32, f32), (bw, bh): (f32, f32), frames: &[[f32; 4]], keep: Option<f32>) -> f32 {
++    let x = (w - bw) / 2.0;
++    let cover = |y: f32| -> f32 {
++        frames
++            .iter()
++            .map(|f| {
++                let ox = (x + bw).min(f[0] + f[2]) - x.max(f[0]);
++                // room above for the frames' names and below for the next ones
++                let oy = (y + bh + 8.0).min(f[1] + f[3]) - (y - 8.0).max(f[1]);
++                if ox > 0.0 && oy > 0.0 { ox * oy } else { 0.0 }
++            })
++            .sum()
++    };
++    if let Some(y) = keep
++        && y + bh <= h
++        && cover(y) == 0.0
++    {
++        return y;
++    }
++    let tries = [0.40, 0.28, 0.52, 0.64, 0.16].map(|f: f32| (h * f).round().min((h - bh - 4.0).max(0.0)));
++    tries.iter().copied().find(|y| cover(*y) == 0.0).unwrap_or_else(|| tries.iter().copied().min_by(|a, b| cover(*a).total_cmp(&cover(*b))).unwrap_or(tries[0]))
+ }
+ 
+ /// A corner dragged: every picked frame scales by how far the cursor moved from the
+@@ -102,14 +152,6 @@ fn buttons((w, h): (f32, f32)) -> [(f32, f32); 6] {
+     ]
+ }
+ 
+-/// Kirana's two buttons (Reset, Done) in dp, under the middle of the screen: `[x, y, w, h]`.
+-fn kirana_buttons(ui_w: f32, ui_h: f32) -> [[f32; 4]; 2] {
+-    let (w, h, gap) = (150.0, 40.0, 12.0);
+-    let y = (ui_h * 0.64).round();
+-    let left = ((ui_w - 2.0 * w - gap) / 2.0).round();
+-    [[left, y, w, h], [left + w + gap, y, w, h]]
+-}
+-
+ fn kirana() -> bool {
+     horizon_client::level_loading::kirana_mode()
+ }
+@@ -176,6 +218,7 @@ impl Game<'_> {
+             for (id, _) in MOVABLE {
+                 match self.kirana_hud.drawn.iter().find(|(k, ..)| k == id) {
+                     Some((_, rect, _)) => out.push((Item::Layer(id), *rect, false)),
++                    None if !self.stands_in(id) => {}
+                     None => {
+                         let base = super::kirana_hud::stand_in(id, screen);
+                         let (_, to, s) = KiranaHud::transform(self.kirana_hud.peek(id), base, screen);
+@@ -187,14 +230,18 @@ impl Game<'_> {
+         out.extend(self.pvp.boxes.iter().map(|&(id, r)| (Item::Pvp(id), r, false)));
+         out
+     }
+-    /// The topmost frame under the cursor.
++    /// The frame under the cursor: a picked one, else the smallest (a small frame on a big one
++    /// stays reachable).
+     fn item_under_cursor(&self) -> Option<(Item, [f32; 4])> {
+         let (cx, cy) = self.cursor;
+-        self.editor_boxes()
+-            .into_iter()
++        let under: Vec<(Item, [f32; 4], bool)> = self.editor_boxes().into_iter().filter(|(_, [x, y, w, h], _)| cx >= *x && cx < x + w && cy >= *y && cy < y + h).collect();
++        let picked = self.pvp.editor.as_ref().map_or(&[][..], |e| &e.selected[..]);
++        under
++            .iter()
+             .rev()
+-            .find(|(_, [x, y, w, h], _)| cx >= *x && cx < x + w && cy >= *y && cy < y + h)
+-            .map(|(item, r, _)| (item, r))
++            .find(|(i, ..)| picked.contains(i))
++            .or_else(|| under.iter().rev().min_by(|a, b| (a.1[2] * a.1[3]).total_cmp(&(b.1[2] * b.1[3]))))
++            .map(|(i, r, _)| (*i, *r))
+     }
+     fn place_of(&mut self, item: Item) -> &mut Place {
+         match item {
+@@ -258,70 +305,170 @@ impl Game<'_> {
+         }
+         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+     }
+-    /// Kirana's editor: soft frames with names, stand-ins for what isn't on screen, snapping
+-    /// guides, a hint and Reset / Done in Kirana's glass.
++    /// A frame's name as the editor writes it.
++    fn editor_item_name(&self, item: Item) -> String {
++        match item {
++            Item::Layer(id) => MOVABLE.iter().find(|(m, _)| *m == id).map_or("", |(_, n)| *n).to_owned(),
++            Item::Pvp(id) => horizon_client::lang::get_or(&format!("horizon.pvp.hud_{}", id.name()), id.name()),
++        }
++    }
++    /// Whether a layer that drew nothing still gets a frame: not when the player turned it off.
++    fn stands_in(&self, id: &str) -> bool {
++        use super::kirana_hud::{KARAKTER, LIRIK, PETA, feature_on};
++        match id {
++            KARAKTER => feature_on("karakter"),
++            PETA => feature_on("peta"),
++            LIRIK => self.kirana_music.separate && self.kirana_music.lyrics,
++            _ => true,
++        }
++    }
++    /// Kirana's editor: soft frames, every one named (a name that would cover another waits for
++    /// its frame to be pointed at), stand-ins for what isn't on screen, snapping guides, a list
++    /// of every frame, and a bar of buttons that sits where it covers nothing.
+     fn draw_kirana_hud_editor(&mut self, batch: &mut HudBatch) {
+         let boxes = self.editor_boxes();
+-        let held = self.pvp.editor.as_ref().and_then(|e| e.drag).map(|d| d.0);
+-        // the frame under the cursor, or the one whose size buttons the cursor is on
+-        let on_buttons = self.pvp.editor.as_ref().and_then(|e| {
+-            let (cx, cy) = (self.cursor.0 * e.dp.2, self.cursor.1 * e.dp.2);
+-            e.size_hits.iter().find(|([x, y, w, h], ..)| cx >= *x && cx < x + w && cy >= *y && cy < y + h).map(|(_, i, _)| *i)
+-        });
+-        let under = held.or(on_buttons).or(self.item_under_cursor().map(|(id, _)| id));
+-        let hot = under.or(self.pvp.editor.as_ref().and_then(|e| e.sticky).filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(i, _)| i));
++        let names: Vec<String> = boxes.iter().map(|(i, ..)| self.editor_item_name(*i)).collect();
++        let Some(e) = self.pvp.editor.as_ref() else { return };
++        let (cx, cy) = (self.cursor.0 * e.dp.2, self.cursor.1 * e.dp.2);
++        let inside = |[x, y, w, h]: [f32; 4]| cx >= x && cx < x + w && cy >= y && cy < y + h;
++        let held = e.drag.map(|d| d.0).or(e.resize.as_ref().map(|r| r.primary));
++        let busy = e.drag.is_some() || e.resize.is_some() || e.marquee.is_some();
++        let on_panel = e.panel.is_some_and(inside);
++        let on_bar = e.bar_hits.iter().any(|(r, _)| inside(*r));
++        let on_buttons = e.size_hits.iter().find(|(r, ..)| inside(*r)).map(|(_, i, _)| *i);
++        let on_list = e.list_hits.iter().find(|(r, _)| inside(*r)).map(|(_, i)| *i);
++        let (list_open, touched, keep_bar, can_undo) = (e.list_open, e.touched, e.bar_y, !e.undo.is_empty());
++        let confirm = e.confirm_reset.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
++        let guides = e.guides;
++        let selected = e.selected.clone();
++        let marquee = e.marquee;
++        let sticky = e.sticky.filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(i, _)| i);
++        let pointed = if on_panel || on_bar { None } else { self.item_under_cursor().map(|(id, _)| id) };
++        let under = held.or(on_buttons).or(on_list).or(pointed);
++        let hot = under.or(sticky);
+         if let (Some(item), Some(e)) = (under, self.pvp.editor.as_mut()) {
+             e.sticky = Some((item, std::time::Instant::now()));
+         }
+-        let guides = self.pvp.editor.as_ref().map_or((None, None), |e| e.guides);
+-        let selected = self.pvp.editor.as_ref().map_or_else(Vec::new, |e| e.selected.clone());
+-        let marquee = self.pvp.editor.as_ref().and_then(|e| e.marquee);
+-        let hot_scale = hot.map(|i| match i {
+-            Item::Pvp(id) => self.settings.extras.pvp.layout.get(id).scale,
+-            Item::Layer(id) => self.kirana_hud.peek(id).scale,
+-        });
++        // the size buttons go with the frame in use, or the one picked alone
++        let sized = hot.or((selected.len() == 1).then(|| selected[0]));
++        let sized_scale = sized.map(|i| self.peek_scale(i));
+         let scale = batch.scale;
+         let (gw, gh) = (batch.width, batch.height);
+         let mut ui = Ui::new(&self.gui.atlas, batch, self.cursor);
+         let k = scale / ui.density;
+-        if let Some(e) = &mut self.pvp.editor {
+-            e.dp = (ui.w, ui.h, k);
+-        }
+-
++        let cur = ui.cursor;
++        let over = |r: [f32; 4]| cur.0 >= r[0] && cur.0 < r[0] + r[2] && cur.1 >= r[1] && cur.1 < r[1] + r[3];
+         let c = |rgb: u32, a: f32| hud_colour(rgb, (a.clamp(0.0, 1.0) * 255.0) as u8);
++        let frames: Vec<[f32; 4]> = boxes.iter().map(|(_, r, _)| [r[0] * k, r[1] * k, r[2] * k, r[3] * k]).collect();
+         // a light veil so the frames read over any world
+         ui.rounded(0.0, 0.0, ui.w, ui.h, 0.0, c(0x16131c, 0.25));
+-        for (item, [x, y, w, h], stand_in) in &boxes {
+-            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+-            let picked = selected.contains(item);
+-            let is_hot = Some(*item) == hot || picked;
++        for (n, (item, _, stand_in)) in boxes.iter().enumerate() {
++            let [x, y, w, h] = frames[n];
++            let lit = Some(*item) == hot || selected.contains(item);
+             if *stand_in {
+-                ui.rounded(x, y, w, h, 6.0, c(0x16131c, 0.55));
++                ui.rounded(x, y, w, h, 6.0, c(0x16131c, 0.42));
+             }
+-            ui.rounded(x, y, w, h, 6.0, c(0xe8708f, if is_hot { 0.16 } else { 0.0 }));
+-            ui.border(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, if is_hot { K_FRAME_HOT } else { K_FRAME });
+-            let name = match item {
+-                Item::Layer(id) => MOVABLE.iter().find(|(m, _)| m == id).map_or("", |(_, n)| *n).to_owned(),
+-                Item::Pvp(id) => horizon_client::lang::get_or(&format!("horizon.pvp.hud_{}", id.name()), id.name()),
++            if lit {
++                ui.rounded(x, y, w, h, 6.0, c(0xe8708f, 0.16));
++            }
++            let frame = if lit {
++                K_FRAME_HOT
++            } else if *stand_in {
++                c(0xf4ece1, 0.3)
++            } else {
++                K_FRAME
+             };
+-            if *stand_in || is_hot {
+-                let size = ui.fit(Face::SemiBold, 11.0, &name, (w - 8.0).max(20.0)).max(7.0);
+-                let tw = ui.measure(Face::SemiBold, size, &name);
+-                ui.text(Face::SemiBold, size, x + (w - tw) / 2.0, y + (h - size * 1.45) / 2.0, c(0xf4ece1, if *stand_in { 0.85 } else { 1.0 }), &name);
++            ui.border(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 7.0, frame);
++        }
++        // planned first, so the names keep clear of them: the size buttons by the frame in use,
++        // the bar of buttons (where it covers no frame) and the hint under it until the first move
++        let pill_at = sized.and_then(|item| boxes.iter().position(|(i, ..)| *i == item)).map(|n| {
++            let [x, y, w, h] = frames[n];
++            let (pw, ph) = (156.0, 30.0);
++            let px = (x + w / 2.0 - pw / 2.0).clamp(4.0, (ui.w - pw - 4.0).max(4.0));
++            let py = if y + h + ph + 10.0 < ui.h { y + h + 3.0 } else { (y - ph - 26.0).max(4.0) };
++            [px, py, pw, ph]
++        });
++        let buttons = [
++            (Bar::List, if list_open { "Tutup daftar" } else { "Daftar bagian" }),
++            (Bar::Undo, "Urungkan"),
++            (Bar::Reset, if confirm { "Yakin? klik lagi" } else { "Reset semua" }),
++            (Bar::Done, "Selesai"),
++        ];
++        const SIZE: f32 = 13.0;
++        let widths: Vec<f32> = buttons.iter().map(|(_, l)| ui.measure(Face::SemiBold, SIZE, l) + 30.0).collect();
++        let (bh, gap, pad) = (32.0, 6.0, 5.0);
++        let bw = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32 + pad * 2.0;
++        let lines = [
++            "Seret kotak untuk memindah · tarik sudutnya untuk mengubah ukuran",
++            "klik kanan: kembali ke awal · Shift+klik: pilih banyak · panah: geser halus · Ctrl+Z: urungkan",
++        ];
++        let fit: Vec<f32> = lines.iter().zip([12.5, 11.0]).map(|(l, s)| ui.fit(Face::Regular, s, l, ui.w - 60.0)).collect();
++        let hw = lines.iter().zip(&fit).map(|(l, s)| ui.measure(Face::Regular, *s, l)).fold(0.0, f32::max) + 32.0;
++        let hint_h = if touched { 0.0 } else { 52.0 };
++        let mut avoid = frames.clone();
++        avoid.extend(pill_at);
++        let bar_top = bar_y((ui.w, ui.h), (bw.max(if touched { 0.0 } else { hw }), bh + pad * 2.0 + hint_h), &avoid, keep_bar);
++        let bar_x = ((ui.w - bw) / 2.0).round();
++        let hint_at = [((ui.w - hw) / 2.0).round(), bar_top + bh + pad * 2.0 + 8.0, hw, 44.0];
++        let mut taken: Vec<[f32; 4]> = Vec::new();
++        if !busy {
++            taken.push([bar_x, bar_top, bw, bh + pad * 2.0]);
++            if !touched {
++                taken.push(hint_at);
+             }
+         }
++        // names: the one in use first, then the picked ones, what shows, the stand-ins
++        let rank = |n: usize| {
++            let (item, _, stand_in) = &boxes[n];
++            if Some(*item) == hot {
++                0
++            } else if selected.contains(item) {
++                1
++            } else if !*stand_in {
++                2
++            } else {
++                3
++            }
++        };
++        let mut order: Vec<usize> = (0..boxes.len()).collect();
++        order.sort_by_key(|&n| rank(n));
++        let mut tags: Vec<([f32; 4], usize, bool)> = Vec::new();
++        const TAG: f32 = 10.5;
++        for n in order {
++            let [x, y, w, h] = frames[n];
++            let lit = rank(n) <= 1;
++            let (lw, lh) = (ui.measure(Face::SemiBold, TAG, &names[n]) + 12.0, 17.0);
++            let middle = (x + (w - lw) / 2.0, y + (h - lh) / 2.0);
++            let (above, below) = ((x, y - lh - 3.0), (x, y + h + 3.0));
++            let spots = if boxes[n].2 { [middle, above, below] } else { [above, below, middle] };
++            let spots = spots.map(|(lx, ly)| [lx.clamp(2.0, (ui.w - lw - 2.0).max(2.0)), ly.clamp(2.0, (ui.h - lh - 2.0).max(2.0)), lw, lh]);
++            let clear = |r: &[f32; 4]| !taken.iter().any(|t| r[0] < t[0] + t[2] && t[0] < r[0] + r[2] && r[1] < t[1] + t[3] && t[1] < r[1] + r[3]);
++            let spot = spots.iter().find(|r| clear(r)).copied().or(lit.then_some(spots[0]));
++            if let Some(r) = spot {
++                taken.push(r);
++                tags.push((r, n, lit));
++            }
++        }
++        for (r, n, lit) in &tags {
++            let (fill, ink) = if *lit {
++                (c(0xe8708f, 0.95), c(0x16131c, 1.0))
++            } else {
++                (c(0x16131c, 0.82), c(0xf4ece1, if boxes[*n].2 { 0.65 } else { 0.95 }))
++            };
++            ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, fill);
++            ui.text(Face::SemiBold, TAG, r[0] + 6.0, r[1] + (r[3] - TAG * 1.45) / 2.0, ink, &names[*n]);
++        }
+         // corner handles on every picked frame (and the one under the cursor)
+         let mut handles = Vec::new();
+-        for (item, [x, y, w, h], _) in &boxes {
++        for (n, (item, ..)) in boxes.iter().enumerate() {
+             if !(selected.contains(item) || Some(*item) == hot) {
+                 continue;
+             }
+-            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+             for corner in 0..4u8 {
+-                let (hx, hy) = corner_of([x, y, w, h], corner);
++                let (hx, hy) = corner_of(frames[n], corner);
+                 let r = [hx - 5.0, hy - 5.0, 10.0, 10.0];
+-                let over = ui.cursor.0 >= r[0] && ui.cursor.0 < r[0] + r[2] && ui.cursor.1 >= r[1] && ui.cursor.1 < r[1] + r[3];
+-                ui.rounded(r[0], r[1], r[2], r[3], 3.0, c(if over { 0xf38aa6 } else { 0xf4ece1 }, 1.0));
++                ui.rounded(r[0], r[1], r[2], r[3], 3.0, c(if over(r) { 0xf38aa6 } else { 0xf4ece1 }, 1.0));
+                 ui.border(r[0], r[1], r[2], r[3], 3.0, c(0xe8708f, 1.0));
+                 handles.push((r, *item, corner));
+             }
+@@ -338,88 +485,177 @@ impl Game<'_> {
+         if let Some(gy) = guides.1 {
+             ui.rounded(0.0, gy * k, gw * k, 1.0, 0.0, c(0xf2c46d, 0.9));
+         }
+-        // size: − 100 % + under the frame in use (above it near the bottom of the screen)
++        // size: − 100 % + · Awal, under the frame (above it near the bottom of the screen)
+         let mut size_hits = Vec::new();
+-        if let (Some(item), Some(scale)) = (hot, hot_scale)
+-            && let Some((_, [x, y, w, h], _)) = boxes.iter().find(|(i, ..)| *i == item)
+-        {
+-            let (x, y, w, h) = (x * k, y * k, w * k, h * k);
+-            let (pw, ph) = (112.0, 30.0);
+-            let px = (x + w / 2.0 - pw / 2.0).clamp(4.0, (ui.w - pw - 4.0).max(4.0));
+-            let py = if y + h + ph + 10.0 < ui.h { y + h + 3.0 } else { (y - ph - 8.0).max(4.0) };
++        if let (Some(item), Some(scale), Some([px, py, pw, ph])) = (sized, sized_scale, pill_at) {
+             ui.rounded(px, py, pw, ph, ph / 2.0, c(0x16131c, 0.92));
+             ui.border(px, py, pw, ph, ph / 2.0, c(0xffffff, 0.2));
+             let label = format!("{scale}%");
+             let lw = ui.measure(Face::SemiBold, 12.5, &label);
+-            ui.text(Face::SemiBold, 12.5, px + (pw - lw) / 2.0, py + (ph - 12.5 * 1.45) / 2.0, c(0xf4ece1, 1.0), &label);
+-            for (bx, glyph, step) in [(px + 4.0, "−", -10), (px + pw - 4.0 - 22.0, "+", 10)] {
++            ui.text(Face::SemiBold, 12.5, px + 26.0 + (58.0 - lw) / 2.0, py + (ph - 12.5 * 1.45) / 2.0, c(0xf4ece1, 1.0), &label);
++            for (bx, glyph, step) in [(px + 4.0, "−", -10), (px + 84.0, "+", 10)] {
+                 let r = [bx, py + 4.0, 22.0, 22.0];
+-                let over = ui.cursor.0 >= r[0] && ui.cursor.0 < r[0] + r[2] && ui.cursor.1 >= r[1] && ui.cursor.1 < r[1] + r[3];
+-                ui.rounded(r[0], r[1], r[2], r[3], 11.0, c(if over { 0xf38aa6 } else { 0xe8708f }, 1.0));
++                ui.rounded(r[0], r[1], r[2], r[3], 11.0, c(if over(r) { 0xf38aa6 } else { 0xe8708f }, 1.0));
+                 let gw = ui.measure(Face::SemiBold, 14.0, glyph);
+                 ui.text(Face::SemiBold, 14.0, r[0] + (r[2] - gw) / 2.0, r[1] + (r[3] - 14.0 * 1.45) / 2.0, c(0x16131c, 1.0), glyph);
+                 size_hits.push((r, item, step));
+             }
++            // back to where the game puts it, at its own size
++            let r = [px + 112.0, py + 4.0, 40.0, 22.0];
++            ui.rounded(r[0], r[1], r[2], r[3], 11.0, c(0xffffff, if over(r) { 0.16 } else { 0.07 }));
++            let tw = ui.measure(Face::SemiBold, 11.0, "Awal");
++            ui.text(Face::SemiBold, 11.0, r[0] + (r[2] - tw) / 2.0, r[1] + (r[3] - 11.0 * 1.45) / 2.0, c(0xf4ece1, 0.9), "Awal");
++            size_hits.push((r, item, 0));
++        }
++        // the list of every frame, to pick one that hides under another
++        let mut list_hits = Vec::new();
++        let mut panel = None;
++        if list_open && !busy {
++            let n = boxes.len().max(1) as f32;
++            let row = ((ui.h - 120.0) / n).clamp(15.0, 24.0);
++            let (pw, ph) = (230.0, 40.0 + row * n + 8.0);
++            let (px, py) = (ui.w - pw - 12.0, ((ui.h - ph) / 2.0).max(6.0));
++            ui.rounded(px, py, pw, ph, 14.0, c(0x16131c, 0.94));
++            ui.border(px, py, pw, ph, 14.0, c(0xffffff, 0.16));
++            ui.text(Face::SemiBold, 13.0, px + 14.0, py + 10.0, c(0xf4ece1, 1.0), "Semua bagian");
++            let size = (row * 0.55).clamp(9.5, 12.0);
++            for (j, (item, _, stand_in)) in boxes.iter().enumerate() {
++                let r = [px + 6.0, py + 36.0 + row * j as f32, pw - 12.0, row];
++                let lit = Some(*item) == hot || selected.contains(item);
++                if lit || over(r) {
++                    ui.rounded(r[0], r[1], r[2], r[3], 7.0, if lit { c(0xe8708f, 0.28) } else { c(0xffffff, 0.07) });
++                }
++                let ty = r[1] + (r[3] - size * 1.45) / 2.0;
++                ui.text(Face::Regular, size, r[0] + 8.0, ty, c(0xf4ece1, if *stand_in { 0.6 } else { 0.95 }), &names[j]);
++                if *stand_in {
++                    let note = "belum muncul";
++                    let s = size - 1.5;
++                    let nw = ui.measure(Face::Regular, s, note);
++                    ui.text(Face::Regular, s, r[0] + r[2] - nw - 8.0, r[1] + (r[3] - s * 1.45) / 2.0, c(0xf4ece1, 0.4), note);
++                }
++                list_hits.push((r, *item));
++            }
++            panel = Some([px, py, pw, ph]);
++        }
++        // the buttons, in a bar where it covers no frame; under it a hint until the first move
++        let mut bar_hits = Vec::new();
++        let mut bar_at = keep_bar;
++        if !busy {
++            let (x, y) = (bar_x, bar_top);
++            bar_at = Some(y);
++            ui.rounded(x, y, bw, bh + pad * 2.0, (bh + pad * 2.0) / 2.0, c(0x16131c, 0.92));
++            ui.border(x, y, bw, bh + pad * 2.0, (bh + pad * 2.0) / 2.0, c(0xffffff, 0.16));
++            let mut bx = x + pad;
++            for ((b, label), w) in buttons.iter().zip(&widths) {
++                let r = [bx, y + pad, *w, bh];
++                let enabled = *b != Bar::Undo || can_undo;
++                let lit = enabled && over(r);
++                let (fill, ink) = match b {
++                    Bar::Done => (c(if lit { 0xf38aa6 } else { 0xe8708f }, 1.0), c(0x16131c, 1.0)),
++                    Bar::Reset if confirm => (c(0xd94f5c, if lit { 1.0 } else { 0.9 }), c(0xffffff, 1.0)),
++                    _ => (c(0xffffff, if lit { 0.12 } else { 0.0 }), c(0xf4ece1, if enabled { 0.92 } else { 0.35 })),
++                };
++                ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, fill);
++                let tw = ui.measure(Face::SemiBold, SIZE, label);
++                ui.text(Face::SemiBold, SIZE, r[0] + (r[2] - tw) / 2.0, r[1] + (r[3] - SIZE * 1.45) / 2.0, ink, label);
++                if enabled {
++                    bar_hits.push((r, *b));
++                }
++                bx += w + gap;
++            }
++            if !touched {
++                let [hx, ty, hw, hh] = hint_at;
++                ui.rounded(hx, ty, hw, hh, 14.0, c(0x16131c, 0.8));
++                for (i, (l, s)) in lines.iter().zip(&fit).enumerate() {
++                    let lw = ui.measure(Face::Regular, *s, l);
++                    ui.text(Face::Regular, *s, (ui.w - lw) / 2.0, ty + 5.0 + i as f32 * 18.0, c(0xf4ece1, if i == 0 { 0.92 } else { 0.62 }), l);
++                }
++            }
+         }
+-        let [reset, done] = kirana_buttons(ui.w, ui.h);
+-        let hint = "seret untuk memindah · tarik sudut kotak untuk ukuran · Shift/Ctrl+klik atau seret area kosong untuk pilih banyak · klik kanan: kembali";
+-        let size = ui.fit(Face::Regular, 12.5, hint, ui.w - 60.0);
+-        let hw = ui.measure(Face::Regular, size, hint) + 36.0;
+-        let hx = ((ui.w - hw) / 2.0).round();
+-        ui.rounded(hx, reset[1] - 48.0, hw, 34.0, 17.0, c(0x16131c, 0.8));
+-        ui.border(hx, reset[1] - 48.0, hw, 34.0, 17.0, c(0xffffff, 0.14));
+-        ui.text(Face::Regular, size, hx + 18.0, reset[1] - 48.0 + (34.0 - size * 1.45) / 2.0, c(0xf4ece1, 0.85), hint);
+-        let cursor = ui.cursor;
+-        for (r, label, primary) in [(reset, "Reset semua", false), (done, "Selesai", true)] {
+-            let over = cursor.0 >= r[0] && cursor.0 < r[0] + r[2] && cursor.1 >= r[1] && cursor.1 < r[1] + r[3];
+-            let fill = match (primary, over) {
+-                (true, true) => c(0xf38aa6, 1.0),
+-                (true, false) => c(0xe8708f, 1.0),
+-                (false, true) => c(0x2a2433, 0.95),
+-                (false, false) => c(0x16131c, 0.85),
+-            };
+-            ui.rounded(r[0], r[1], r[2], r[3], r[3] / 2.0, fill);
+-            ui.border(r[0], r[1], r[2], r[3], r[3] / 2.0, c(0xffffff, if primary { 0.2 } else { 0.16 }));
+-            let tw = ui.measure(Face::SemiBold, 13.5, label);
+-            ui.text(Face::SemiBold, 13.5, r[0] + (r[2] - tw) / 2.0, r[1] + (r[3] - 13.5 * 1.45) / 2.0, if primary { c(0x16131c, 1.0) } else { c(0xf4ece1, 0.92) }, label);
+-        }
++        let (uw, uh) = (ui.w, ui.h);
+         ui.finish();
+         if let Some(e) = &mut self.pvp.editor {
++            e.dp = (uw, uh, k);
+             e.size_hits = size_hits;
+             e.handles = handles;
++            e.bar_hits = bar_hits;
++            e.list_hits = list_hits;
++            e.panel = panel;
++            e.bar_y = bar_at;
+         }
+     }
+     /// A press: a button, else the widget under the cursor (right button: back to its corner).
+     pub(super) fn hud_editor_press(&mut self, right: bool) {
+         let size = self.gui_size();
+         if kirana() {
+-            // Kirana's two buttons, in dp
+-            let (dp_w, dp_h, to_dp) = self.pvp.editor.as_ref().map_or((0.0, 0.0, 1.0), |e| e.dp);
++            let to_dp = self.pvp.editor.as_ref().map_or(1.0, |e| e.dp.2);
+             let (cx, cy) = (self.cursor.0 * to_dp, self.cursor.1 * to_dp);
+-            // the − / + under a frame
+-            let step = self.pvp.editor.as_ref().and_then(|e| e.size_hits.iter().find(|([x, y, w, h], ..)| cx >= *x && cx < x + w && cy >= *y && cy < y + h).map(|(_, i, s)| (*i, *s)));
+-            if let (false, Some((item, step))) = (right, step) {
++            let inside = |[x, y, w, h]: [f32; 4]| cx >= x && cx < x + w && cy >= y && cy < y + h;
++            // the bar of buttons
++            let bar = self.pvp.editor.as_ref().and_then(|e| e.bar_hits.iter().find(|(r, _)| inside(*r)).map(|(_, b)| *b));
++            if let Some(b) = bar {
++                if right {
++                    return;
++                }
+                 self.audio.play_button_click();
+-                let (lo, hi) = pvp_hud::SCALES;
+-                for it in self.picked_with(item) {
+-                    let place = self.place_of(it);
+-                    place.scale = (i32::from(place.scale) + step).clamp(i32::from(lo), i32::from(hi)) as u8;
++                match b {
++                    Bar::List => {
++                        if let Some(e) = &mut self.pvp.editor {
++                            e.list_open = !e.list_open;
++                        }
++                    }
++                    Bar::Undo => self.hud_editor_undo(),
++                    Bar::Reset => {
++                        let sure = self.pvp.editor.as_ref().and_then(|e| e.confirm_reset).is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
++                        if sure {
++                            self.hud_editor_remember();
++                            self.settings.extras.pvp.layout = Layout::default();
++                            self.kirana_hud.reset();
++                            self.save_places();
++                        }
++                        if let Some(e) = &mut self.pvp.editor {
++                            e.confirm_reset = (!sure).then(std::time::Instant::now);
++                        }
++                    }
++                    Bar::Done => self.close_hud_editor(),
+                 }
+-                self.save_places();
+                 return;
+             }
+-            for (i, r) in kirana_buttons(dp_w, dp_h).iter().enumerate() {
+-                if right || !(cx >= r[0] && cx < r[0] + r[2] && cy >= r[1] && cy < r[1] + r[3]) {
+-                    continue;
+-                }
++            if let Some(e) = &mut self.pvp.editor {
++                e.confirm_reset = None;
++            }
++            // a row of the list: pick that frame (right button: back to its place)
++            let row = self.pvp.editor.as_ref().and_then(|e| e.list_hits.iter().find(|(r, _)| inside(*r)).map(|(_, i)| *i));
++            if let Some(item) = row {
+                 self.audio.play_button_click();
+-                if i == 0 {
+-                    self.settings.extras.pvp.layout = Layout::default();
+-                    self.kirana_hud.reset();
++                if right {
++                    self.hud_editor_remember();
++                    *self.place_of(item) = Place::default();
+                     self.save_places();
+-                } else {
+-                    self.close_hud_editor();
++                } else if let Some(e) = &mut self.pvp.editor {
++                    e.selected = vec![item];
++                    e.sticky = Some((item, std::time::Instant::now()));
++                }
++                return;
++            }
++            if self.pvp.editor.as_ref().and_then(|e| e.panel).is_some_and(inside) {
++                return;
++            }
++            // − / + / Awal by a frame
++            let step = self.pvp.editor.as_ref().and_then(|e| e.size_hits.iter().find(|(r, ..)| inside(*r)).map(|(_, i, s)| (*i, *s)));
++            if let (false, Some((item, step))) = (right, step) {
++                self.audio.play_button_click();
++                self.hud_editor_remember();
++                let (lo, hi) = pvp_hud::SCALES;
++                for it in self.picked_with(item) {
++                    let place = self.place_of(it);
++                    if step == 0 {
++                        *place = Place::default();
++                    } else {
++                        place.scale = (i32::from(place.scale) + step).clamp(i32::from(lo), i32::from(hi)) as u8;
++                    }
+                 }
++                self.save_places();
+                 return;
+             }
+         } else {
+@@ -456,6 +692,7 @@ impl Game<'_> {
+                     .iter()
+                     .filter_map(|it| boxes.iter().find(|(b, ..)| b == it).map(|(_, r, _)| (*it, *r, self.peek_scale(*it))))
+                     .collect();
++                self.hud_editor_remember();
+                 if let Some(e) = &mut self.pvp.editor {
+                     e.selected = items;
+                     e.resize = Some(Resize { corner, start: self.cursor, primary: item, items: start });
+@@ -477,10 +714,14 @@ impl Game<'_> {
+             return;
+         };
+         if right {
++            self.hud_editor_remember();
+             *self.place_of(item) = Place::default();
+             self.save_places();
+         } else {
+             let toggle = kirana() && (self.has_shift_down() || self.has_control_down());
++            if !toggle {
++                self.hud_editor_remember();
++            }
+             let boxes = self.editor_boxes();
+             let cursor = self.cursor;
+             if let Some(e) = &mut self.pvp.editor {
+@@ -608,12 +849,90 @@ impl Game<'_> {
+         if save {
+             self.save_places();
+         }
++        // a click that moved nothing leaves nothing to undo
++        let now = (self.settings.extras.pvp.layout, self.kirana_hud.snapshot());
++        if let Some(e) = &mut self.pvp.editor
++            && e.undo.last() == Some(&now)
++        {
++            e.undo.pop();
++        }
++    }
++    /// Keeps every place as it is now, to go back to (before a change).
++    fn hud_editor_remember(&mut self) {
++        let now = (self.settings.extras.pvp.layout, self.kirana_hud.snapshot());
++        if let Some(e) = &mut self.pvp.editor {
++            e.touched = true;
++            if e.undo.last() != Some(&now) {
++                e.undo.push(now);
++                if e.undo.len() > 60 {
++                    e.undo.remove(0);
++                }
++            }
++        }
++    }
++    /// A small step (arrow, wheel): kept for undo only when the last one was a while ago.
++    fn hud_editor_remember_step(&mut self) {
++        let fresh = self.pvp.editor.as_ref().and_then(|e| e.last_step).is_none_or(|t| t.elapsed().as_secs_f32() > 0.8);
++        if fresh {
++            self.hud_editor_remember();
++        }
++        if let Some(e) = &mut self.pvp.editor {
++            e.last_step = Some(std::time::Instant::now());
++        }
++    }
++    /// Urungkan / Ctrl+Z: every place as it was before the last change.
++    fn hud_editor_undo(&mut self) {
++        let Some((layout, places)) = self.pvp.editor.as_mut().and_then(|e| e.undo.pop()) else {
++            return;
++        };
++        self.settings.extras.pvp.layout = layout;
++        self.kirana_hud.restore(places);
++        self.save_places();
++    }
++    /// A key in the editor: Ctrl+Z undoes, the arrows move the picked frames (Shift: 10 pixels),
++    /// Delete sends them back, Enter is Done. Escape closes it elsewhere.
++    pub(super) fn hud_editor_key(&mut self, event: &winit::event::KeyEvent) {
++        use winit::keyboard::{KeyCode, PhysicalKey};
++        let PhysicalKey::Code(key) = event.physical_key else { return };
++        let picked = self.pvp.editor.as_ref().map_or_else(Vec::new, |e| {
++            if e.selected.is_empty() { e.sticky.map(|(i, _)| vec![i]).unwrap_or_default() } else { e.selected.clone() }
++        });
++        let by = if self.has_shift_down() { 10.0 } else { 1.0 };
++        let (dx, dy) = match key {
++            KeyCode::KeyZ if self.has_control_down() => return self.hud_editor_undo(),
++            KeyCode::Enter | KeyCode::NumpadEnter => return self.close_hud_editor(),
++            KeyCode::Delete | KeyCode::Backspace if !picked.is_empty() => {
++                self.hud_editor_remember();
++                for it in picked {
++                    *self.place_of(it) = Place::default();
++                }
++                return self.save_places();
++            }
++            KeyCode::ArrowLeft => (-by, 0.0),
++            KeyCode::ArrowRight => (by, 0.0),
++            KeyCode::ArrowUp => (0.0, -by),
++            KeyCode::ArrowDown => (0.0, by),
++            _ => return,
++        };
++        if picked.is_empty() {
++            return;
++        }
++        self.hud_editor_remember_step();
++        let boxes = self.editor_boxes();
++        let screen = self.gui_size();
++        for it in picked {
++            let Some(&(_, [x, y, w, h], _)) = boxes.iter().find(|(b, ..)| *b == it) else { continue };
++            let (nx, ny) = ((x + dx).clamp(0.0, (screen.0 - w).max(0.0)), (y + dy).clamp(0.0, (screen.1 - h).max(0.0)));
++            self.place_of(it).at = Some(pvp_hud::to_fractions((nx, ny), (w, h), screen));
++        }
++        self.save_places();
+     }
+     /// The wheel over a widget resizes it by 10%.
+     pub(super) fn hud_editor_scroll(&mut self, amount: f64) {
+         let Some((item, _)) = self.item_under_cursor() else {
+             return;
+         };
++        self.hud_editor_remember_step();
+         let (lo, hi) = pvp_hud::SCALES;
+         for it in self.picked_with(item) {
+             let place = self.place_of(it);
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index 882c2ed2..dc5dd6c6 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -12,7 +12,7 @@ use horizon_client::hud::HudBatch;
+ use horizon_client::pvp_hud::{self, Place};
+ 
+ /// The layers the player can move: id, name in the editor.
+-pub(super) const MOVABLE: [(&str, &str); 22] = [
++pub(super) const MOVABLE: [(&str, &str); 24] = [
+     ("minecraft:hotbar", "Hotbar"),
+     ("minecraft:player_health", "Darah & lapar"),
+     ("minecraft:contextual_info_bar", "Bar XP"),
+@@ -35,6 +35,8 @@ pub(super) const MOVABLE: [(&str, &str); 22] = [
+     (JAM, "Jam"),
+     (STAT, "Ping & FPS"),
+     (super::kirana_live::LAYER, "LIVE"),
++    (KARAKTER, "Karakter"),
++    (PETA, "Minimap"),
+ ];
+ pub(super) const JAM: &str = "kirana:jam";
+ pub(super) const STAT: &str = "kirana:stat";
+@@ -43,6 +45,10 @@ pub(super) const LIRIK: &str = "kirana:lirik";
+ pub(super) const KOMPAS: &str = "kirana:kompas";
+ pub(super) const INFO: &str = "kirana:info";
+ pub(super) const MUSIC: &str = "kirana:musik";
++/// The player's model at the bottom left (`draw_kirana_karakter`).
++pub(super) const KARAKTER: &str = "kirana:karakter";
++/// The small minimap (`draw_extras`).
++pub(super) const PETA: &str = "kirana:peta";
+ /// The player's model at the far left, bottom (`draw_kirana_karakter`), in GUI pixels.
+ const KARAKTER_W: f32 = 46.0;
+ const KARAKTER_H: f32 = 92.0;
+@@ -90,10 +96,17 @@ pub(super) fn stand_in(id: &str, (w, h): (f32, f32)) -> [f32; 4] {
+         SISTEM => [6.0, 6.0, 150.0, 64.0],
+         super::kirana_live::LAYER => super::kirana_live::default_rect((w, h)),
+         INFO => [mid - 110.0, h - 66.0, 220.0, 14.0],
++        KARAKTER => karakter_home(h),
++        PETA => [w - 104.0, 4.0, 100.0, 100.0],
+         _ => [mid - 40.0, (h / 2.0) - 10.0, 80.0, 20.0],
+     }
+ }
+ 
++/// Where the player's model stands unless moved: the far left, at the bottom.
++fn karakter_home(h: f32) -> [f32; 4] {
++    [4.0, h - 4.0 - KARAKTER_H, KARAKTER_W, KARAKTER_H]
++}
++
+ static HUD_ALPHA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+ static HUD_ALPHA_READ: std::sync::Once = std::sync::Once::new();
+ 
+@@ -311,6 +324,15 @@ impl KiranaHud {
+         self.load();
+         self.places.clear();
+     }
++    /// Every place as it is now (the editor's undo).
++    pub(super) fn snapshot(&mut self) -> Vec<(String, Place)> {
++        self.load();
++        self.places.clone()
++    }
++    pub(super) fn restore(&mut self, places: Vec<(String, Place)>) {
++        self.load();
++        self.places = places;
++    }
+ 
+     /// Where a `[x, y, w, h]` box (vanilla's) goes at `place` on a `screen`: (from, to, scale).
+     pub(super) fn transform(place: Place, [x, y, w, h]: [f32; 4], screen: (f32, f32)) -> ([f32; 2], [f32; 2], f32) {
+@@ -584,22 +606,27 @@ impl Game<'_> {
+     /// vanilla's chat steps right to clear it, unless the player placed the chat somewhere.
+     pub(super) fn draw_kirana_karakter(&mut self, batch: &mut HudBatch) {
+         let on = horizon_client::level_loading::kirana_mode() && feature_on("karakter");
+-        let nudge = if on { KARAKTER_W + 16.0 } else { 0.0 };
++        let place = self.kirana_hud.get(KARAKTER);
++        // the chat steps right to clear the model only while the model stands in its corner
++        let nudge = if on && place == Place::default() { KARAKTER_W + 16.0 } else { 0.0 };
+         if self.kirana_hud.get("minecraft:chat") == Place::default() {
+             self.kirana_hud.set_offset("minecraft:chat", [nudge, 0.0]);
+         }
+         if !on {
+             return;
+         }
+-        let (gw, gh) = (batch.width, batch.height);
+-        let (x0, y1) = (4.0, gh - 4.0);
+-        let _ = gw;
++        let screen = (batch.width, batch.height);
++        let home = karakter_home(batch.height);
++        let (from, to, s) = KiranaHud::transform(place, home, screen);
++        let (w, h) = (KARAKTER_W * s, KARAKTER_H * s);
+         // The preview turns toward the cursor, which the game holds at the screen's middle (above
+         // this box): it would tilt back and look up. Aim it level, a little toward the screen.
+-        let (cx, cy) = (x0 + KARAKTER_W / 2.0, y1 - KARAKTER_H / 2.0);
+-        let cursor = std::mem::replace(&mut self.cursor, (cx + 24.0, cy));
+-        self.draw_player_preview(batch, x0, y1 - KARAKTER_H, x0 + KARAKTER_W, y1, KARAKTER_H * 0.44, 0.0625);
++        let (cx, cy) = (to[0] + w / 2.0, to[1] + h / 2.0);
++        let cursor = std::mem::replace(&mut self.cursor, (cx + 24.0 * s, cy));
++        self.draw_player_preview(batch, to[0], to[1], to[0] + w, to[1] + h, KARAKTER_H * 0.44 * s, 0.0625);
+         self.cursor = cursor;
++        self.kirana_hud.drawn.retain(|(k, ..)| k != KARAKTER);
++        self.kirana_hud.drawn.push((KARAKTER.to_owned(), [to[0], to[1], w, h], (from, to, s)));
+     }
+ 
+     /// M opens / closes the big map (Esc closes it too), − and = zoom it (the small one too): Kirana's minimap.
+diff --git a/crates/horizon-client/src/game/interface/kirana_live.rs b/crates/horizon-client/src/game/interface/kirana_live.rs
+index 756fe89b..f5c0d27f 100644
+--- a/crates/horizon-client/src/game/interface/kirana_live.rs
++++ b/crates/horizon-client/src/game/interface/kirana_live.rs
+@@ -1443,11 +1443,17 @@ impl Game<'_> {
+             })
+             .collect();
+         let ga = super::kirana_hud::glass_alpha();
++        // the minimap as it drew this frame, when it sits at the top right (GUI pixels)
++        let map = self.kirana_hud.drawn.iter().find(|(k, ..)| k == super::kirana_hud::PETA).map(|(_, r, _)| *r).filter(|r| r[0] + r[2] > batch.width * 0.6 && r[1] < batch.height * 0.3);
++        let gui_scale = batch.scale;
+         let mut ui = Ui::new(&self.gui.atlas, batch, (0.0, 0.0));
+         let w = 230.0;
+         let x = (ui.w - w - 10.0).round();
+-        // under the minimap in the top right corner
+-        let mut y = 128.0;
++        // under the minimap in the top right corner (with its coordinates)
++        let mut y: f32 = 128.0;
++        if let Some(r) = map {
++            y = y.max(((r[1] + r[3]) * gui_scale / ui.density + 8.0).round());
++        }
+         let t = since.map_or(0.0, |s| s.elapsed().as_secs_f32());
+ 
+         // the head: LIVE and how long, the likes; under it each platform's watchers
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index fbc559bf..ab4c9513 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -254,10 +254,6 @@ const SOUND_ROWS: &[Row] = &[
+     Row { section: Some("LAINNYA"), key: "showSubtitles", label: "Subtitle suara", hint: "tulisan untuk setiap suara di sekitar", default: "false", control: Control::Toggle },
+ ];
+ 
+-fn percent_i(v: i64) -> String {
+-    format!("{v}%")
+-}
+-
+ fn pct(v: f64) -> String {
+     format!("{:.0}%", v * 100.0)
+ }
+@@ -337,8 +333,10 @@ macro_rules! pvp_toggle {
+ 
+ /// "HUD & musik": where everything on the HUD sits, the extra widgets and the music bar.
+ const HUD_ROWS: &[Row] = &[
+-    Row { section: Some("TAMPILAN"), key: "kirana:hudAlpha", label: "Transparansi HUD", hint: "makin kecil makin bening (hotbar, bar musik, info, widget)", default: "1.0", control: Control::Float { min: 0.3, max: 1.0, step: 0.05, show: pct } },
+-    Row { section: Some("POSISI"), key: "aksi:hudEditor", label: "Atur posisi HUD", hint: "seret hotbar, scoreboard, chat, bar bos, musik… ke mana saja", default: "", control: Control::Action("Atur") },
++    Row { section: Some("LETAK & UKURAN"), key: "aksi:hudEditor", label: "Atur letak HUD", hint: "geser & ubah ukuran semua yang tampil: hotbar, chat, minimap, karakter, musik, scoreboard…", default: "", control: Control::Action("Buka editor") },
++    Row { section: None, key: "kirana:hudAlpha", label: "Transparansi HUD", hint: "makin kecil makin bening (hotbar, bar musik, info, widget)", default: "1.0", control: Control::Float { min: 0.3, max: 1.0, step: 0.05, show: pct } },
++    Row { section: None, key: "kirana:karakter", label: "Karakter di kiri bawah", hint: "badanmu sendiri, ikut gerak", default: "true", control: Control::Toggle },
++    Row { section: None, key: "kirana:peta", label: "Minimap", hint: "M membesarkan, N ganti gaya", default: "true", control: Control::Toggle },
+     Row { section: Some("MUSIK & LIRIK"), key: "kirana:musik", label: "Bar musik", hint: "lagu yang diputar di komputer (Spotify, YouTube…)", default: "false", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirik", label: "Lirik", hint: "satu baris di bawah bar, kata yang dinyanyikan menyala", default: "true", control: Control::Toggle },
+     Row { section: None, key: "kirana:lirikGaya", label: "Letak lirik", hint: "menyatu dengan bar musik, atau terpisah (dipindah sendiri di editor HUD)", default: "menyatu", control: Control::Choice(&[("menyatu", "Menyatu"), ("terpisah", "Terpisah")]) },
+@@ -352,30 +350,15 @@ const HUD_ROWS: &[Row] = &[
+         default: "alt",
+         control: Control::Choice(&[("alt", "Alt"), ("ctrlalt", "Ctrl+Alt"), ("off", "Mati")]),
+     },
+-    Row { section: Some("UKURAN"), key: "hud:minecraft:hotbar", label: "Hotbar", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:player_health", label: "Darah & lapar", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:contextual_info_bar", label: "Bar XP", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:selected_item_name", label: "Nama barang", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:effects", label: "Efek", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:boss_overlay", label: "Bar bos", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:vehicle_health", label: "Darah tunggangan", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:overlay_message", label: "Pesan aksi", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:title", label: "Judul", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:scoreboard_sidebar", label: "Scoreboard", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:subtitle_overlay", label: "Subtitle", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:chat", label: "Obrolan", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:crosshair", label: "Crosshair", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:minecraft:tab_list", label: "Daftar pemain", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    Row { section: None, key: "hud:kirana:musik", label: "Musik & lirik", hint: "", default: "100", control: Control::Int { min: 50, max: 200, step: 10, show: percent_i } },
+-    pvp_toggle!(Some("WIDGET TAMBAHAN"), "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
++    pvp_toggle!(Some("WIDGET"), "hud_keys", "Keystrokes", "tombol WASD & klik yang ditekan"),
+     pvp_toggle!(None, "hud_clock", "Jam", "waktu di komputer"),
+     pvp_toggle!(None, "hud_armour", "Armor", "zirah & ketahanannya"),
+     pvp_toggle!(None, "hud_effects", "Efek aktif", "dengan sisa waktunya"),
+     pvp_toggle!(None, "hud_held", "Jumlah barang dipegang", ""),
+     pvp_toggle!(None, "hud_speed", "Kecepatan", "blok per detik"),
+     pvp_toggle!(None, "hud_reach", "Jangkauan pukulan", ""),
+-    pvp_toggle!(Some("GAYA WIDGET"), "hud_background", "Kotak di belakang widget", ""),
+-    pvp_toggle!(None, "hud_shadow", "Bayangan teks", ""),
++    pvp_toggle!(None, "hud_background", "Kotak di belakang widget", "untuk semua widget di atas"),
++    pvp_toggle!(None, "hud_shadow", "Bayangan teks", "untuk semua widget di atas"),
+ ];
+ 
+ /// The pages Kirana draws itself: Video Settings and Music & Sound.
+@@ -928,9 +911,9 @@ fn draw_row(ui: &mut Ui<'_>, video: &mut KiranaVideo, values: &Values, i: usize,
+             let w = ui.measure(Face::SemiBold, 12.0, label) + 34.0;
+             let b = [right - w, mid - 15.0, w, 30.0];
+             let over = inside(cursor, b);
+-            ui.rounded(b[0], b[1], b[2], b[3], 15.0, col(0xffffff, if over { 0.2 } else { 0.11 }));
++            ui.rounded(b[0], b[1], b[2], b[3], 15.0, col(if over { 0xf38aa6 } else { 0xe8708f }, 1.0));
+             ui.rounded(b[0] + 10.0, b[1] + 1.0, b[2] - 20.0, 1.0, 0.5, col(0xffffff, 0.3));
+-            ui.text_centered(Face::SemiBold, 12.0, b[0] + w / 2.0, b[1] + 7.0, col(CREAM, 1.0), label);
++            ui.text_centered(Face::SemiBold, 12.0, b[0] + w / 2.0, b[1] + 7.0, col(0x16131c, 1.0), label);
+             video.hits.push((rect, Hit::Action(i)));
+         }
+         Control::Toggle => {
+-- 
+2.56.1
+
