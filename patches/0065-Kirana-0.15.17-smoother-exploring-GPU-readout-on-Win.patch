@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ClairePopol <ClairePopol@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 13:50:48 +0700
+Subject: [PATCH] Kirana 0.15.17: smoother exploring, GPU readout on Windows,
+ GUI scale
+
+- Far terrain shares at most eight threads and the diorama map bakes at idle priority: exploring
+  new land took 11 cores on a 16-thread laptop and the frame got its core late (1% low 80 -> ~95
+  fps, 0.1% low ~50 -> ~62 on an Intel iGPU at render distance 8, LOD 128; same far tiles).
+- GPU load and memory on Windows for any card (performance counters through PowerShell).
+- Kirana's panels follow the GUI scale, and 1 is a choice.
+---
+ crates/horizon-client-render/src/lod.rs       |   2 +-
+ crates/horizon-client-render/src/minimap.rs   |   2 +
+ .../src/game/interface/kirana_hud.rs          | 129 +++++++++++++++++-
+ .../src/game/interface/kirana_settings.rs     |   2 +-
+ crates/horizon-client/src/ui_theme.rs         |  35 ++++-
+ crates/horizon-client/src/vanillagen/lod.rs   |   2 +-
+ crates/horizon-threads/src/lib.rs             |  11 ++
+ 7 files changed, 178 insertions(+), 5 deletions(-)
+
+diff --git a/crates/horizon-client-render/src/lod.rs b/crates/horizon-client-render/src/lod.rs
+index e63cac5c..7ab4ad24 100644
+--- a/crates/horizon-client-render/src/lod.rs
++++ b/crates/horizon-client-render/src/lod.rs
+@@ -3340,7 +3340,7 @@ impl Lod {
+         let keeps_observed = source
+             .as_ref()
+             .is_some_and(|source| source.keeps_observed());
+-        let cores = horizon_threads::worker_count();
++        let cores = horizon_threads::far_worker_count();
+         let waiting = source.as_ref().and_then(|source| source.waiting_samplers());
+         let sampler_threads = sampler_threads(cores, waiting);
+         let shared = Arc::new(Shared {
+diff --git a/crates/horizon-client-render/src/minimap.rs b/crates/horizon-client-render/src/minimap.rs
+index 2d49bd12..ddc090b2 100644
+--- a/crates/horizon-client-render/src/minimap.rs
++++ b/crates/horizon-client-render/src/minimap.rs
+@@ -1310,6 +1310,8 @@ impl Minimap {
+             let (jobs, rx) = mpsc::channel::<DioJob>();
+             let (tx, done) = mpsc::channel();
+             let spawned = std::thread::Builder::new().name("kirana-diorama".into()).spawn(move || {
++                // a map picture can wait: the frame and the near chunks come first
++                horizon_threads::idle_current();
+                 while let Ok(job) = rx.recv() {
+                     let pixels = crate::diorama_bake::bake(job.key, &job.source, &job.looks, DEFAULT, true);
+                     if tx.send((job.key, pixels, job.chunks)).is_err() {
+diff --git a/crates/horizon-client/src/game/interface/kirana_hud.rs b/crates/horizon-client/src/game/interface/kirana_hud.rs
+index dc5dd6c6..36900e9f 100644
+--- a/crates/horizon-client/src/game/interface/kirana_hud.rs
++++ b/crates/horizon-client/src/game/interface/kirana_hud.rs
+@@ -197,6 +197,11 @@ fn gpu_watch(out: std::sync::Arc<std::sync::Mutex<Gpu>>) {
+                 g.name = q.get(5).map(|s| s.to_string()).unwrap_or_default();
+             }
+         }
++        // Windows without NVIDIA's tool (AMD, Intel, or no driver tool): Windows' own GPU counters
++        #[cfg(windows)]
++        if g.name.is_empty() {
++            windows_gpu_watch(&out);
++        }
+         if let Ok(mut slot) = out.lock() {
+             *slot = g;
+         }
+@@ -204,6 +209,100 @@ fn gpu_watch(out: std::sync::Arc<std::sync::Mutex<Gpu>>) {
+     }
+ }
+ 
++/// The PowerShell that reads Windows' GPU counters (what Task Manager shows, for any maker's
++/// card) every two seconds and prints `load;dedicated bytes;shared bytes;card memory bytes;name`.
++/// The WMI class names are the same in every Windows language. It ends when the game does.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn windows_gpu_script(game_pid: u32) -> String {
++    format!(
++        r#"$ErrorActionPreference='SilentlyContinue'
++$p={game_pid}
++$name=''; $tot=0
++$vc=Get-CimInstance Win32_VideoController | Where-Object {{ $_.Name -notlike '*Basic*' }} | Select-Object -First 1
++if ($vc) {{ $name=$vc.Name }}
++Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\0*' | ForEach-Object {{ $m=$_.'HardwareInformation.qwMemorySize'; if ($m -and [uint64]$m -gt $tot) {{ $tot=[uint64]$m }} }}
++while ($true) {{
++  if (-not (Get-Process -Id $p)) {{ break }}
++  $u=(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | Where-Object {{ $_.Name -like '*engtype_3D' }} | Measure-Object -Property UtilizationPercentage -Sum).Sum
++  $a=Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory
++  $d=($a | Measure-Object -Property DedicatedUsage -Sum).Sum
++  $s=($a | Measure-Object -Property SharedUsage -Sum).Sum
++  [Console]::Out.WriteLine("$u;$d;$s;$tot;$name")
++  [Console]::Out.Flush()
++  Start-Sleep -Seconds 2
++}}"#
++    )
++}
++
++/// PowerShell's `-EncodedCommand`: the script as UTF-16LE in base64 (no quoting to get wrong).
++#[cfg_attr(not(windows), allow(dead_code))]
++fn powershell_encoded(script: &str) -> String {
++    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
++    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
++    for c in bytes.chunks(3) {
++        let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
++        for i in 0..4 {
++            if i <= c.len() {
++                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
++            } else {
++                out.push('=');
++            }
++        }
++    }
++    out
++}
++
++/// One line of the counters: the card as the panel shows it. An integrated GPU (little or no
++/// memory of its own) counts what it borrows from the system, with no total.
++#[cfg_attr(not(windows), allow(dead_code))]
++fn windows_gpu_line(line: &str) -> Option<Gpu> {
++    let mut f = line.trim().splitn(5, ';');
++    let num = |v: Option<&str>| v.and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok());
++    let (util, dedicated, shared, total) = (num(f.next()), num(f.next()), num(f.next()), num(f.next()));
++    let name = f.next().unwrap_or("").trim().to_owned();
++    if util.is_none() && dedicated.is_none() && name.is_empty() {
++        return None;
++    }
++    const MB: f64 = 1024.0 * 1024.0;
++    let (dedicated, shared, total) = (dedicated.unwrap_or(0.0), shared.unwrap_or(0.0), total.unwrap_or(0.0));
++    let own = total >= 1024.0 * MB;
++    Some(Gpu {
++        name,
++        used: ((if own { dedicated } else { dedicated + shared }) / MB) as u64,
++        total: if own { (total / MB) as u64 } else { 0 },
++        util: util.map(|u| u.clamp(0.0, 100.0).round() as u32),
++    })
++}
++
++/// Windows: reads the counters' lines until the game ends (or PowerShell can't run, then returns).
++#[cfg(windows)]
++fn windows_gpu_watch(out: &std::sync::Arc<std::sync::Mutex<Gpu>>) {
++    use std::io::BufRead;
++    use std::os::windows::process::CommandExt;
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    let script = powershell_encoded(&windows_gpu_script(std::process::id()));
++    let Ok(mut child) = std::process::Command::new("powershell")
++        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &script])
++        .creation_flags(CREATE_NO_WINDOW)
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::piped())
++        .stderr(std::process::Stdio::null())
++        .spawn()
++    else {
++        return;
++    };
++    let Some(stdout) = child.stdout.take() else { return };
++    for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
++        if let Some(g) = windows_gpu_line(&line)
++            && let Ok(mut slot) = out.lock()
++        {
++            *slot = g;
++        }
++    }
++    let _ = child.wait();
++}
++
+ /// What the system panel and the music card show, read once a second.
+ #[derive(Default)]
+ pub(super) struct SysCache {
+@@ -532,7 +631,14 @@ impl Game<'_> {
+         // CPU and RAM
+         let gpu = sys_gpu;
+         let vfrac = if gpu.total > 0 { gpu.used as f32 / gpu.total as f32 } else { 0.0 };
+-        let vtext = if gpu.total > 0 { format!("{:.1}/{:.0} GB", gpu.used as f32 / 1024.0, gpu.total as f32 / 1024.0) } else { "berbagi".to_owned() };
++        let vtext = if gpu.total > 0 {
++            format!("{:.1}/{:.0} GB", gpu.used as f32 / 1024.0, gpu.total as f32 / 1024.0)
++        } else if gpu.used > 0 {
++            // an integrated GPU: what it borrows from the system's memory
++            format!("{:.1} GB bagi", gpu.used as f32 / 1024.0)
++        } else {
++            "berbagi".to_owned()
++        };
+         let rows = [
+             ("CPU", shown[0] / 100.0, format!("{:.0}%", shown[0])),
+             ("RAM", shown[1] / 100.0, format!("{ram:.1} GB")),
+@@ -804,6 +910,27 @@ impl Game<'_> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn windows_gpu_counters_read_as_the_panel_shows_them() {
++        // a card with 8 GB of its own: its own memory, out of its total
++        let g = windows_gpu_line("37;2147483648;104857600;8589934592;NVIDIA GeForce RTX 3060").unwrap();
++        assert_eq!((g.util, g.used, g.total, g.name.as_str()), (Some(37), 2048, 8192, "NVIDIA GeForce RTX 3060"));
++        // an integrated Radeon (512 MB carved out): what it borrows too, no total
++        let g = windows_gpu_line("55,5;268435456;1073741824;536870912;AMD Radeon(TM) Graphics").unwrap();
++        assert_eq!((g.util, g.used, g.total), (Some(56), 1280, 0));
++        // several 3D engines add past 100
++        assert_eq!(windows_gpu_line("140;0;0;0;x").unwrap().util, Some(100));
++        assert!(windows_gpu_line("").is_none());
++    }
++
++    #[test]
++    fn the_counters_script_goes_to_powershell_as_utf16_base64() {
++        // "hi" in UTF-16LE is 68 00 69 00
++        assert_eq!(powershell_encoded("hi"), "aABpAA==");
++        assert_eq!(powershell_encoded("a"), "YQA=");
++        assert!(windows_gpu_script(42).contains("$p=42"));
++    }
++
+     #[test]
+     fn a_placed_box_keeps_its_edge_as_it_grows() {
+         // put at the bottom right: a taller box still ends at the screen's bottom right
+diff --git a/crates/horizon-client/src/game/interface/kirana_settings.rs b/crates/horizon-client/src/game/interface/kirana_settings.rs
+index ab4c9513..9e81e610 100644
+--- a/crates/horizon-client/src/game/interface/kirana_settings.rs
++++ b/crates/horizon-client/src/game/interface/kirana_settings.rs
+@@ -152,7 +152,7 @@ const ROWS: &[Row] = &[
+         control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: |v| if v <= 0.0 { "suram".into() } else if v >= 1.0 { "terang".into() } else { format!("{:.0}%", v * 100.0) } },
+     },
+     Row { section: None, key: "fov", label: "Sudut pandang (FOV)", hint: "70 = normal", default: "70", control: Control::Int { min: 30, max: 110, step: 1, show: |n| if n == 70 { "70° normal".into() } else { format!("{n}°") } } },
+-    Row { section: None, key: "guiScale", label: "Ukuran tampilan", hint: "hotbar, menu, tulisan", default: "0", control: Control::Choice(&[("0", "Otomatis"), ("2", "2"), ("3", "3"), ("4", "4")]) },
++    Row { section: None, key: "guiScale", label: "Ukuran tampilan", hint: "hotbar, HUD Kirana, menu, tulisan · kecilkan kalau HUD kebesaran", default: "0", control: Control::Choice(&[("0", "Otomatis"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]) },
+     Row { section: None, key: "bobView", label: "Kamera goyang saat jalan", hint: "", default: "true", control: Control::Toggle },
+     Row { section: None, key: "fovEffectScale", label: "Efek FOV", hint: "saat lari, terbang, efek ramuan", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
+     Row { section: None, key: "screenEffectScale", label: "Efek distorsi", hint: "mual & portal", default: "1.0", control: Control::Float { min: 0.0, max: 1.0, step: 0.01, show: percent } },
+diff --git a/crates/horizon-client/src/ui_theme.rs b/crates/horizon-client/src/ui_theme.rs
+index 1aba4174..5a7b87ea 100644
+--- a/crates/horizon-client/src/ui_theme.rs
++++ b/crates/horizon-client/src/ui_theme.rs
+@@ -417,12 +417,29 @@ fn pack_layout(
+     }
+     pen
+ }
++/// The largest GUI scale a `pw` x `ph` window allows (`Window.calculateScale` with the scale
++/// on Auto: each GUI pixel step must leave at least 320 x 240).
++fn auto_gui_scale(pw: f32, ph: f32) -> f32 {
++    let (w, h) = (pw.max(1.0) as u32, ph.max(1.0) as u32);
++    let mut i = 1;
++    while i < w && i < h && w / (i + 1) >= 320 && h / (i + 1) >= 240 {
++        i += 1;
++    }
++    i as f32
++}
++
++/// Kirana's own panels follow the player's GUI scale ("Ukuran tampilan"): on Auto they are as
++/// designed, a smaller scale shrinks them by as much (never below 40 %).
++fn gui_scale_factor(pw: f32, ph: f32, scale: f32) -> f32 {
++    (scale / auto_gui_scale(pw, ph)).clamp(0.4, 1.0)
++}
++
+ impl<'a> Ui<'a> {
+     /// `cursor` is in GUI pixels, like every screen's input.
+     pub fn new(atlas: &'a HudAtlas, batch: &'a mut HudBatch, cursor: (f32, f32)) -> Self {
+         let scale = batch.scale;
+         let (pw, ph) = (batch.width * scale, batch.height * scale);
+-        let density = (pw / 1040.0).min(ph / 700.0).clamp(1.0, 4.0);
++        let density = (pw / 1040.0).min(ph / 700.0).clamp(1.0, 4.0) * gui_scale_factor(pw, ph, scale);
+         Self {
+             atlas,
+             w: pw / density,
+@@ -1231,3 +1248,19 @@ mod tests {
+         reset_atlas();
+     }
+ }
++
++#[cfg(test)]
++mod gui_scale_tests {
++    #[test]
++    fn kirana_panels_follow_a_smaller_gui_scale() {
++        // 1920x1080: Auto is 4 (1080 / 4 = 270 >= 240)
++        assert_eq!(super::auto_gui_scale(1920.0, 1080.0), 4.0);
++        assert_eq!(super::gui_scale_factor(1920.0, 1080.0, 4.0), 1.0);
++        assert_eq!(super::gui_scale_factor(1920.0, 1080.0, 2.0), 0.5);
++        // 1366x768: Auto is 3
++        assert_eq!(super::auto_gui_scale(1366.0, 768.0), 3.0);
++        assert!((super::gui_scale_factor(1366.0, 768.0, 2.0) - 2.0 / 3.0).abs() < 1e-6);
++        // never below 40 %
++        assert_eq!(super::gui_scale_factor(3840.0, 2160.0, 1.0), 0.4);
++    }
++}
+diff --git a/crates/horizon-client/src/vanillagen/lod.rs b/crates/horizon-client/src/vanillagen/lod.rs
+index 312002a1..5ea41372 100644
+--- a/crates/horizon-client/src/vanillagen/lod.rs
++++ b/crates/horizon-client/src/vanillagen/lod.rs
+@@ -96,7 +96,7 @@ impl Builder {
+         // ticks and the frame leave, so more cores can share it: a third of
+         // the threads, rounded up (a 4-thread machine's one thread left idle
+         // time while the far trees and structures came in).
+-        let count = horizon_threads::worker_count().div_ceil(3).clamp(1, 12);
++        let count = horizon_threads::far_worker_count().div_ceil(3).clamp(1, 12);
+         let threads = (0..count)
+             .map(|_| Self::spawn(terrain.clone(), shared.clone(), tx.clone(), background))
+             .collect();
+diff --git a/crates/horizon-threads/src/lib.rs b/crates/horizon-threads/src/lib.rs
+index 70085bd3..3832d2d4 100644
+--- a/crates/horizon-threads/src/lib.rs
++++ b/crates/horizon-threads/src/lib.rs
+@@ -58,6 +58,17 @@ pub fn worker_count() -> usize {
+     })
+ }
+ 
++/// Kirana: the far terrain's pools (sampling, meshing, decoration) share at most this many
++/// threads. More only burned cores (and a laptop's heat budget) for the same far terrain:
++/// on a 16-thread laptop the meshing alone took five cores and the frame got its core late,
++/// while eight threads filled the same tiles in the same time.
++pub const FAR_WORKERS_MAX: usize = 8;
++
++/// The threads the far terrain sizes its pools from: [`worker_count`], at most [`FAR_WORKERS_MAX`].
++pub fn far_worker_count() -> usize {
++    worker_count().min(FAR_WORKERS_MAX)
++}
++
+ /// The CPUs this process may use, for sizing a pool: `std::thread::available_parallelism`,
+ /// except while the server thread holds a core of its own ([`server_core`]), when the calling
+ /// thread's own mask is narrower than the process's (the server thread's is that core alone,
+-- 
+2.56.1
+
